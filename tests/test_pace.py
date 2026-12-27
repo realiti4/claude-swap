@@ -167,3 +167,18 @@ class TestAheadVsWillLastRelationship:
         assert result is not None
         assert result.ahead is False
         assert pace.will_last_to_reset(result) is False
+
+
+class TestObservedAt:
+    def test_window_observation_time_wins(self):
+        # A status-line reading served over a fetch from a day earlier: the
+        # figure was taken at NOW, so pace runs at NOW, not at the fetch.
+        window = {**_window(20.0, NOW + 5 * DAY), "observed_at": NOW}
+        result = pace.compute_pace(window, fetched_at=NOW - DAY)
+        assert result is not None
+        assert result.elapsed_s == 2 * DAY
+
+    def test_falls_back_to_fetched_at(self):
+        assert pace.observed_at(_window(20.0, NOW), NOW - 5) == NOW - 5
+        assert pace.observed_at({"observed_at": True}, NOW - 5) == NOW - 5
+        assert pace.observed_at(None, None) is None

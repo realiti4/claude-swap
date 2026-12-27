@@ -2027,3 +2027,196 @@ class TestAdopt:
         store.adopt({"2": (USAGE, 0.0)}, IDENT)
         row = json.loads(store.path.read_text(encoding="utf-8"))["accounts"]["2"]
         assert (row["email"], row["organizationUuid"]) == IDENT["2"]
+
+
+def _iso(ts: float) -> str:
+    from datetime import datetime, timezone
+
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+
+
+class TestLiveReading:
+    """Status-line readings (record_live) and the read model that serves them."""
+
+    def _fetched(self, clock, h5=20.0, d7=40.0, d7_reset=None, h5_reset=None):
+        d7_reset = d7_reset if d7_reset is not None else clock.now + 3 * 86400 + 0.94
+        h5_reset = h5_reset if h5_reset is not None else clock.now + 2 * 3600 + 0.96
+        return {
+            "five_hour": {"pct": h5, "resets_at": _iso(h5_reset)},
+            "seven_day": {"pct": d7, "resets_at": _iso(d7_reset)},
+            "scoped": [{"model": "Fable", "pct": 5.0, "resets_at": _iso(d7_reset)}],
+            "source": "endpoint",
+        }
+
+    def _live(self, clock, h5=30.0, d7=42.0, d7_reset=None, h5_reset=None):
+        # The status line's whole-second, on-the-hour resets (#575 example).
+        d7_reset = d7_reset if d7_reset is not None else clock.now + 3 * 86400
+        h5_reset = h5_reset if h5_reset is not None else clock.now + 2 * 3600
+        return {
+            "five_hour": {"pct": h5, "resets_at": _iso(h5_reset)},
+            "seven_day": {"pct": d7, "resets_at": _iso(d7_reset)},
+        }
+
+    def _seed(self, store, clock, **kw):
+        fetched = self._fetched(clock, **kw)
+        store.record({"1": FetchRecord(usage=fetched)}, IDENT)
+        return fetched
+
+    def test_overlay_serves_live_windows_and_keeps_the_rest(self, store, clock):
+        fetched = self._seed(store, clock)
+        clock.advance(120)
+        live = self._live(clock)
+        assert store.record_live("1", IDENT["1"], live, clock.now) == "recorded"
+        entry = store.entries(IDENT)["1"]
+        assert entry.live_at == clock.now
+        assert entry.last_good["five_hour"]["pct"] == 30.0
+        assert entry.last_good["seven_day"]["pct"] == 42.0
+        assert entry.last_good["seven_day"]["observed_at"] == clock.now
+        assert entry.last_good["scoped"] == fetched["scoped"]
+        assert entry.last_good["source"] == "endpoint"
+        # The fetched reading is untouched, for the poll planner.
+        assert entry.measured_usage == fetched
+        assert entry.fetched_at == clock.now - 120
+
+    def test_fetch_state_untouched(self, store, clock):
+        self._seed(store, clock)
+        before = json.loads(store.path.read_text(encoding="utf-8"))["accounts"]["1"]
+        clock.advance(60)
+        store.record_live("1", IDENT["1"], self._live(clock), clock.now)
+        after = json.loads(store.path.read_text(encoding="utf-8"))["accounts"]["1"]
+        live = after.pop("live")
+        assert after == before
+        assert live["observedAt"] == clock.now
+
+    def test_newer_fetch_wins(self, store, clock):
+        self._seed(store, clock)
+        clock.advance(60)
+        store.record_live("1", IDENT["1"], self._live(clock), clock.now)
+        clock.advance(60)
+        newer = self._fetched(clock, h5=31.0, d7=43.0)
+        store.record({"1": FetchRecord(usage=newer)}, IDENT)
+        entry = store.entries(IDENT)["1"]
+        assert entry.live_at is None
+        assert entry.last_good == newer
+        assert entry.measured_usage == newer
+
+    def test_needs_a_fetched_reading(self, store, clock):
+        assert store.record_live("1", IDENT["1"], self._live(clock), clock.now) == "no-reading"
+        assert not store.path.exists()
+
+    def test_identity_guard(self, store, clock):
+        self._seed(store, clock)
+        clock.advance(60)
+        other = ("c@x.com", "")
+        assert store.record_live("1", other, self._live(clock), clock.now) == "no-reading"
+
+    def test_not_older_than_fetch(self, store, clock):
+        self._seed(store, clock)
+        assert (
+            store.record_live("1", IDENT["1"], self._live(clock), clock.now - 1)
+            == "older"
+        )
+
+    def test_not_older_than_stored_live(self, store, clock):
+        self._seed(store, clock)
+        clock.advance(60)
+        store.record_live("1", IDENT["1"], self._live(clock), clock.now)
+        assert (
+            store.record_live("1", IDENT["1"], self._live(clock, h5=35.0), clock.now - 10)
+            == "older"
+        )
+
+    def test_other_weekly_window_refused(self, store, clock):
+        self._seed(store, clock)
+        clock.advance(60)
+        live = self._live(clock, d7_reset=clock.now + 5 * 86400)
+        assert store.record_live("1", IDENT["1"], live, clock.now) == "other-window"
+
+    def test_reset_within_match_tolerance(self, store, clock):
+        self._seed(store, clock)
+        clock.advance(60)
+        live = self._live(
+            clock,
+            d7_reset=clock.now - 60 + 3 * 86400 + usage_store.LIVE_RESET_MATCH_S - 1,
+        )
+        assert store.record_live("1", IDENT["1"], live, clock.now) == "recorded"
+
+    def test_lower_weekly_figure_refused(self, store, clock):
+        self._seed(store, clock, d7=40.0)
+        clock.advance(60)
+        assert (
+            store.record_live("1", IDENT["1"], self._live(clock, d7=38.0), clock.now)
+            == "lower"
+        )
+
+    def test_rounding_slack(self, store, clock):
+        self._seed(store, clock, d7=40.6)
+        clock.advance(60)
+        assert (
+            store.record_live("1", IDENT["1"], self._live(clock, d7=40.0), clock.now)
+            == "recorded"
+        )
+
+    def test_lower_than_stored_live_refused(self, store, clock):
+        self._seed(store, clock, d7=40.0)
+        clock.advance(60)
+        store.record_live("1", IDENT["1"], self._live(clock, d7=50.0), clock.now)
+        clock.advance(60)
+        assert (
+            store.record_live("1", IDENT["1"], self._live(clock, d7=45.0), clock.now)
+            == "lower"
+        )
+
+    def test_new_five_hour_window_may_start_lower(self, store, clock):
+        self._seed(store, clock, h5=80.0)
+        clock.advance(60)
+        live = self._live(clock, h5=2.0, h5_reset=clock.now + 5 * 3600)
+        assert store.record_live("1", IDENT["1"], live, clock.now) == "recorded"
+        assert store.entries(IDENT)["1"].last_good["five_hour"]["pct"] == 2.0
+
+    def test_lower_five_hour_in_same_window_refused(self, store, clock):
+        self._seed(store, clock, h5=80.0)
+        clock.advance(60)
+        assert (
+            store.record_live("1", IDENT["1"], self._live(clock, h5=50.0), clock.now)
+            == "lower"
+        )
+
+    def test_ended_weekly_window_refused(self, store, clock):
+        self._seed(store, clock, d7_reset=clock.now + 100)
+        clock.advance(200)
+        live = self._live(clock, d7_reset=clock.now - 100)
+        assert store.record_live("1", IDENT["1"], live, clock.now) == "window-ended"
+
+    def test_requires_weekly_window(self, store, clock):
+        self._seed(store, clock)
+        clock.advance(60)
+        live = {"five_hour": self._live(clock)["five_hour"]}
+        assert store.record_live("1", IDENT["1"], live, clock.now) == "no-window"
+
+    def test_trust_still_follows_the_fetch(self, store, clock):
+        self._seed(store, clock)
+        clock.advance(STALE_OK_S + 10)
+        store.record_live("1", IDENT["1"], self._live(clock), clock.now)
+        entry = store.entries(IDENT)["1"]
+        assert entry.last_good["seven_day"]["pct"] == 42.0
+        assert entry.decision_value() is None
+
+    def test_live_unchanged(self, store, clock):
+        self._seed(store, clock)
+        clock.advance(60)
+        live = self._live(clock)
+        assert not store.live_unchanged(live, clock.now)
+        store.record_live("1", IDENT["1"], live, clock.now)
+        assert store.live_unchanged(live, clock.now + 30)
+        assert not store.live_unchanged(live, clock.now + usage_store.LIVE_REWRITE_S)
+        assert not store.live_unchanged(self._live(clock, h5=31.0), clock.now + 30)
+
+    def test_identity_change_drops_live(self, store, clock):
+        self._seed(store, clock)
+        clock.advance(60)
+        store.record_live("1", IDENT["1"], self._live(clock), clock.now)
+        other = {"1": ("c@x.com", "")}
+        store.record({"1": FetchRecord(usage=USAGE)}, other)
+        raw = json.loads(store.path.read_text(encoding="utf-8"))["accounts"]["1"]
+        assert "live" not in raw

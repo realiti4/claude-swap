@@ -69,6 +69,7 @@ def _pace_fields(entry: dict, fetched_at: float | None) -> dict:
     ETA — wide error bars against real, bursty usage — so it's kept out of
     every human-facing surface and only ever appears here.
     """
+    fetched_at = pace.observed_at(entry, fetched_at)
     if fetched_at is None:
         return {}
     result = pace.compute_pace(entry, fetched_at=fetched_at)
@@ -320,6 +321,26 @@ def usage_freshness_fields(
     return fields
 
 
+def live_usage_fields(
+    live_at: float | None,
+    fetched_at: float | None,
+    age_s: float | None,
+    prefix: str = "usage",
+) -> dict:
+    """Additive ``usageLiveAt``/``usageLiveAgeSeconds`` fields: present when
+    the served 5h and 7d windows are the figures Claude Code last showed its
+    status line (``cswap statusline``) rather than the fetched ones, and when
+    those were taken. The fetch's own time stays in ``usageFetchedAt``, and
+    every other window (per-model, spend) is the fetch's. ``prefix`` is
+    ``lastGood`` for the null-``usage`` rows of ``last_good_usage_fields``."""
+    if live_at is None or fetched_at is None:
+        return {}
+    fields: dict = {f"{prefix}LiveAt": _timestamp(live_at)}
+    if age_s is not None:
+        fields[f"{prefix}LiveAgeSeconds"] = round(max(0.0, age_s - (live_at - fetched_at)), 1)
+    return fields
+
+
 def _timestamp(epoch_s: float) -> str:
     return (
         datetime.fromtimestamp(epoch_s, tz=timezone.utc)
@@ -345,7 +366,10 @@ def usage_failure_fields(
 
 
 def last_good_usage_fields(
-    usage: dict | None, fetched_at: float | None, age_s: float | None
+    usage: dict | None,
+    fetched_at: float | None,
+    age_s: float | None,
+    live_at: float | None = None,
 ) -> dict:
     """Display-grade last-good usage, separate from decision-grade ``usage``."""
     if not isinstance(usage, dict) or fetched_at is None:
@@ -357,6 +381,7 @@ def last_good_usage_fields(
     }
     if "usageAgeSeconds" in freshness:
         out["lastGoodAgeSeconds"] = freshness["usageAgeSeconds"]
+    out.update(live_usage_fields(live_at, fetched_at, age_s, prefix="lastGood"))
     return out
 
 
@@ -393,6 +418,7 @@ def account_row(
     *,
     usage_fetched_at: float | None = None,
     usage_age_s: float | None = None,
+    usage_live_at: float | None = None,
     last_good_usage: dict | None = None,
     last_error: str | None = None,
     backoff_until: float | None = None,
@@ -443,10 +469,11 @@ def account_row(
         row["usableAt"] = usable_at
     if usage is not None:
         row.update(usage_freshness_fields(usage_fetched_at, usage_age_s))
+        row.update(live_usage_fields(usage_live_at, usage_fetched_at, usage_age_s))
     else:
         row.update(
             last_good_usage_fields(
-                last_good_usage, usage_fetched_at, usage_age_s
+                last_good_usage, usage_fetched_at, usage_age_s, usage_live_at
             )
         )
         row.update(usage_failure_fields(status, last_error, backoff_until))

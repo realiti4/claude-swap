@@ -62,6 +62,17 @@ def _resets_at_ts(resets_at: object) -> float | None:
         return None
 
 
+def observed_at(window: dict | None, fetched_at: float | None) -> float | None:
+    """When ``window``'s figure was taken: its own ``observed_at`` when the
+    store served a status-line reading in place of the fetched one (see
+    ``usage_store._live_overlay``), else ``fetched_at``."""
+    if isinstance(window, dict):
+        own = window.get("observed_at")
+        if isinstance(own, (int, float)) and not isinstance(own, bool):
+            return float(own)
+    return fetched_at
+
+
 def compute_pace(
     window: dict | None,
     *,
@@ -78,12 +89,14 @@ def compute_pace(
     The current window's start is derived by rolling ``resets_at`` by whole
     ``period_s`` increments until it lands at or before ``fetched_at``; this
     is correct however many cycles old ``resets_at`` is, including a
-    not-yet-rolled-forward stale value.
+    not-yet-rolled-forward stale value. A window that carries its own
+    ``observed_at`` is paced at that time instead of ``fetched_at``.
 
     Returns None when: the window is missing/unparseable, ``pct``/``resets_at``
     aren't usable, or elapsed time since the window's start is inside
     ``suppress_after_reset_s``.
     """
+    fetched_at = observed_at(window, fetched_at)
     if not isinstance(window, dict) or fetched_at is None:
         return None
     pct = window.get("pct")
