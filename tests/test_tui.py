@@ -21,7 +21,7 @@ import pytest
 
 from claude_swap.autoswitch import NoSwitchEvent, SwitchEvent
 from claude_swap.json_output import USAGE_API_KEY, USAGE_TOKEN_EXPIRED
-from claude_swap.models import AccountSnapshot, AccountsSnapshot
+from claude_swap.models import AccountPolicy, AccountSnapshot, AccountsSnapshot
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.tui import data as tui_data
 from claude_swap.usage_store import UsageEntry
@@ -896,6 +896,23 @@ class TestDashboard:
             mini_part = panel.split("user2@example.com", 1)[1]
             assert "━" not in mini_part
 
+    async def test_the_active_cards_tick_is_at_the_accounts_own_line(self, tmp_path):
+        from claude_swap.tui.widgets import AccountsPanel
+        from claude_swap.usage_bars import bar_cells
+
+        active = dataclasses.replace(
+            make_account(1, active=True), policy=AccountPolicy(threshold=50.0)
+        )
+        app = make_app(FakeSwitcher([active, make_account(2)], tmp_path))
+        async with app.run_test(size=(80, 40)) as pilot:
+            await settle(pilot)
+            card = app.screen.query_one(AccountsPanel).render().plain
+        line = next(ln for ln in card.splitlines() if ln.strip().startswith("5h"))
+        bar = line.split()[1]
+        width = len(bar)
+        assert bar == bar_cells(25.0, width, threshold=50.0).plain
+        assert bar != bar_cells(25.0, width, threshold=90.0).plain
+
     async def test_disabled_marker_on_active_card_and_mini(self, tmp_path):
         # A disabled account is still shown; it's just annotated so the user
         # can see it's held out of auto-rotation — on the full card when it's
@@ -1736,6 +1753,33 @@ class TestAutoScreen:
 
             assert len(app.screen.query_one("#event-log", RichLog).lines) > 0
 
+    async def test_summary_shows_snapshot_age(self, tmp_path, fake_engine):
+        """An old snapshot, or a refresh running long, leads the summary line:
+        the auto screen only reads the store, so a hung read must show."""
+        from textual.widgets import Static
+
+        fake = FakeSwitcher(
+            [make_account(1, active=True), make_account(2)], tmp_path
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)  # on_mount starts a store worker
+            summary = app.screen.query_one("#auto-summary", Static)
+            assert "snapshot" not in summary.render().plain
+            app.snapshot = dataclasses.replace(
+                app.snapshot, taken_at=time.time() - app.SNAPSHOT_AGE_NOTE_S - 1.0
+            )
+            app._update_refresh_status()
+            await pilot.pause()
+            # leading: the title row is one line and clips the end of the text
+            assert summary.render().plain.startswith("snapshot 1m ago · auto-switch")
+            app._normal_refreshing = True
+            app._normal_started_at = time.time() - app.POLL_INTERVAL_S - 1.0
+            app._update_refresh_status()
+            await pilot.pause()
+            assert "refreshing" in summary.render().plain
+
     async def test_go_live_requires_confirmation(self, tmp_path, fake_engine):
         fake = FakeSwitcher(
             [make_account(1, active=True), make_account(2)], tmp_path
@@ -2249,3 +2293,45 @@ class TestWeeklyTick:
         assert with_weekly["Fable"] == with_weekly["7d"]
         without = ticks(threshold=85.0)
         assert without["5h"] == without["7d"] == without["Fable"] == with_weekly["5h"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("live", ["1", "3"])  # the card form, the mini form
+async def test_only_the_pinned_organization_is_marked(temp_home, monkeypatch, live):
+    from claude_swap.tui.widgets import AccountsPanel
+    from tests.test_pin import package
+
+    rows = {"1": ("same@example.com", "org-a"),
+            "2": ("same@example.com", "org-b"),
+            "3": ("other@example.com", "")}
+    accounts = {
+        num: {"email": email, "organizationUuid": org, "organizationName": org}
+        for num, (email, org) in rows.items()
+    }
+    package(monkeypatch, remembered_pin_identity=lambda certdir: {
+        "emailAddress": "same@example.com", "organizationUuid": "org-a",
+    })
+    switcher = ClaudeAccountSwitcher()
+    switcher._setup_directories()
+    (switcher.backup_dir / "pin-proxy").mkdir()
+    (switcher.backup_dir / "pin-proxy" / "pin-identity.json").write_text("{}")
+    switcher._write_json(switcher.sequence_file, {
+        "activeAccountNumber": int(live), "sequence": [1, 2, 3],
+        "accounts": accounts,
+    })
+    switcher._write_json(switcher._get_claude_config_path(), {"oauthAccount": {
+        "emailAddress": rows[live][0], "organizationUuid": rows[live][1],
+    }})
+    monkeypatch.setattr(
+        switcher, "_collect_usage_entries",
+        lambda info, **_: {str(row[0]): make_entry() for row in info},
+    )
+    monkeypatch.setattr(switcher, "_plans_for_pass", lambda *_: {})
+
+    app = make_app(switcher)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await settle(pilot)
+        panel = app.screen.query_one(AccountsPanel).render().plain
+
+    marked = [line for line in panel.splitlines() if "○ cloud" in line]
+    assert len(marked) == 1 and "[org-a]" in marked[0], panel

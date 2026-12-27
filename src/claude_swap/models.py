@@ -268,6 +268,8 @@ class AccountSnapshot:
     access_token_fp: str | None = None
     # The account id the account list records for the slot, "" for none.
     account_uuid: str = ""
+    #: The account the optional ``cswap_pin`` package has pinned.
+    cloud_pinned: bool = False
 
     @property
     def display_tag(self) -> str:

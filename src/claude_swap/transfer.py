@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from claude_swap import __version__
+from claude_swap import __version__, pin
 from claude_swap.credentials import looks_like_api_key
 from claude_swap.exceptions import (
     ConfigError,
@@ -188,10 +188,10 @@ def export_accounts(
         switcher: Initialized ClaudeAccountSwitcher.
         destination: File path, or "-" for stdout.
         account: Optional NUM|EMAIL to limit export to a single account.
-        full: When True, include the entire ~/.claude.json snapshot and the
-            entire credential object per account (same-PC backup). Default
-            False writes only oauthAccount and the account's own
-            claudeAiOauth login.
+        full: When True, include the entire ~/.claude.json snapshot, without
+            a pin's wiring, and the entire credential object per account
+            (same-PC backup). Default False writes only oauthAccount and the
+            account's own claudeAiOauth login.
 
     Raises:
         TransferError: malformed/missing data, unknown account.
@@ -273,10 +273,12 @@ def export_accounts(
                 )
                 continue
 
-        config_obj = _parse_payload(config_text, f"config for {email}")
+        config_obj = _parse_payload(
+            pin.without_wiring(switcher, config_text), f"config for {email}")
         if not full:
             config_obj = _slim_config(config_obj, f"config for {email}")
 
+        creds_text = pin.without_ids(switcher, creds_text)
         # API-key accounts store the credential as a raw ``sk-ant-…`` string,
         # not OAuth JSON — carry it verbatim (and tag the kind) so the JSON parse
         # below doesn't choke and import can restore it as-is.

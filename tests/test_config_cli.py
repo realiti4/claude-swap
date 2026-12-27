@@ -618,3 +618,17 @@ class TestDisableAccountDialogCli:
         assert code == 1
         assert "expects true or false" in err
         assert not claude_settings.exists()
+
+
+class TestConfigPinRecord:
+    """``remoteControl`` is another tool's section: no key in it is flagged."""
+
+    def test_no_key_in_it_is_called_ignored(self, temp_home, capsys):
+        path = _settings_file(capsys)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        record = {"pinnedEmail": "b@example.com", "pinnedOrganizationUuid": "org-b"}
+        path.write_text(json.dumps({"remoteControl": {**record, "futureKnob": True}}))
+        code, out, err = _run([], capsys)
+        assert code == 0
+        assert "remoteControl" not in out
+        assert "is not a key this version reads" not in err
