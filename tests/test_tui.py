@@ -2272,12 +2272,15 @@ class TestAutoScreen:
 
         refused = account(4, 45 * 60 + 30, 3600 + 30)
         refused.usage.last_good["rejected"] = {"resets_at": _iso_in(-60)}
+        idle = make_entry(0.0, 10.0)  # no 5h window is running, so it has no reset
+        del idle.last_good["five_hour"]["resets_at"]
         fake = FakeSwitcher(
             [
                 make_account(1, active=True),
                 account(2, 9 * 3600 + 59 * 60 + 30, None),
                 account(3, 10 * 3600 + 30, 3 * 86400 + 30),
                 refused,
+                make_account(5, entry=idle),
             ],
             tmp_path,
         )
@@ -2294,8 +2297,9 @@ class TestAutoScreen:
             for text in (panel, best):
                 rows = {
                     n: next(ln for ln in text.splitlines() if f"user{n}@" in ln)
-                    for n in (2, 3, 4)
+                    for n in (2, 3, 4, 5)
                 }
+                assert "5h(⟳?):0%" in rows[5], rows[5]
                 assert "5h(⟳9h59m):25% · 7d(⟳?):10%" in rows[2], rows[2]
                 assert "5h(⟳0d10h):25% · 7d(⟳3d00h):10%" in rows[3], rows[3]
                 assert "5h(⟳0h45m):25% · 7d(⟳1h00m):10%" in rows[4], rows[4]

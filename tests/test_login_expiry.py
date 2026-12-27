@@ -357,6 +357,21 @@ class TestDashboardFit:
         assert all(line.endswith(" · re-login in 5d 12h") for line in minis)
         assert lines[0].endswith("re-login in 5d 12h")
 
+    @pytest.mark.asyncio
+    async def test_an_over_wide_row_leaves_the_others_their_note(self, tmp_path):
+        # Spend beside healthy windows overflows 100 columns even without a note.
+        spend = {"used": 12.5, "limit": 50.0, "pct": 25.0, "currency": "USD", "resets_at": _iso_in(7200)}
+        accounts = [
+            make_account(1, active=True, email="active@example.com"),
+            make_account(2, email="spend@example.com", entry=make_entry(spend=spend)),
+            _replace_login(make_account(3, email="due@example.com"), time.time() + DUE),
+        ]
+        lines, size, _shown = await _dashboard(tmp_path, accounts, (100, 40))
+        wide, due = (next(line for line in lines if name in line) for name in ("spend@", "due@"))
+        assert cell_len(wide) > size.width
+        assert due.endswith("re-login in 5d 12h")
+        assert size.height > len(lines)  # the wide row wraps, so its figures are not cut
+
 
 # ---------------------------------------------------------------------------
 # TUI auto view: Next-best rows

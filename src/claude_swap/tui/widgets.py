@@ -518,6 +518,7 @@ class AccountsPanel(Static):
                     for acc in inactive
                 ],
                 panel_width,
+                wrapping=True,
             )
         )
         blocks: list[Text] = []
