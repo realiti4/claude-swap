@@ -345,6 +345,18 @@ def test_existing_strategies_ignore_configured_priorities(temp_home, strategy, t
     assert h.active_number() == target
 
 
+def test_priority_rotation_respects_per_account_weekly_line(temp_home):
+    h = fleet(temp_home)
+    h.switcher.set_account_priority("2", 200)
+    h.switcher.set_account_weekly_threshold("2", 50.0)
+    h.engine = h._make_engine()
+    # Account 2 is higher priority (200) but at 7d 55% (>= its 50% weekly line),
+    # so priority-consume-first must not land on 2.
+    values = usage(h, pcts=(95, 10, 10, 10), weekly=(10, 55, 10, 10))
+    assert h.tick_with_usage(values) is TickOutcome.SWITCHED
+    assert h.active_number() != 2
+
+
 class TestPriorityCli(PolicyCliBase):
     def test_set_by_email_list_unset_and_default_strategy(self, temp_home, capsys):
         s = self._fleet(temp_home)

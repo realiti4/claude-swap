@@ -225,6 +225,8 @@ def _policy_badges(acc: AccountSnapshot, gap: str) -> list[str]:
         # ``:g`` so 75.0 reads as "75%" and 82.5 keeps its fraction — the store
         # accepts one decimal place and the row shows back exactly what was set.
         badges.append(f"{gap}th {acc.policy.threshold:g}%")
+    if acc.policy.weekly_threshold is not None:
+        badges.append(f"{gap}wk {acc.policy.weekly_threshold:g}%")
     return badges
 
 
@@ -300,6 +302,16 @@ def account_card_text(
     stale = acc.usage.age_s is not None and acc.usage.age_s > STALE_OK_S
     label_width = max(len(label) for label, _pct, _suffix, _full in rows)
     bar_width = max(BAR_MIN, min(BAR_MAX, width - 42 - label_width))
+    eff_threshold = (
+        acc.policy.threshold
+        if threshold is not None and acc.policy.threshold is not None
+        else threshold
+    )
+    eff_weekly = (
+        acc.policy.weekly_threshold
+        if threshold is not None and acc.policy.weekly_threshold is not None
+        else weekly_threshold
+    )
     for label, pct, suffix, suffix_full in rows:
         # everything on a row except the suffix: indent, label, bar, " NNN%"
         # (or "  usage unknown" on a row without a figure), gap
@@ -308,7 +320,7 @@ def account_card_text(
         # spend row degrading doesn't cost the 5h/7d rows their clocks
         if suffix_full != suffix and row_overhead + len(suffix_full) <= width:
             suffix = suffix_full
-        row_line = switch_line(label, threshold, weekly_threshold)
+        row_line = switch_line(label, eff_threshold, eff_weekly)
         text.append("\n    ")
         text.append(
             usage_bar(

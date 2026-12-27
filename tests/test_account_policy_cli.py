@@ -234,3 +234,161 @@ class TestValidationAtTheWriteBoundary(PolicyCliBase):
         self._fleet(temp_home)
         self._threshold(["2", good])
         assert self._record(ClaudeAccountSwitcher(), "2")["threshold"] == float(good)
+
+
+class TestWeeklyThresholdCli(PolicyCliBase):
+    """`cswap threshold <account> --weekly <pct>` and clearing/listing it."""
+
+    def test_sets_weekly_only(self, temp_home: Path, capsys):
+        self._fleet(temp_home)
+        self._threshold(["2", "--weekly", "50"])
+        rec = self._record(ClaudeAccountSwitcher(), "2")
+        assert rec["weeklyThreshold"] == pytest.approx(50.0)
+        assert "threshold" not in rec
+        out = capsys.readouterr().out
+        assert "Account-2" in out and "50%" in out
+
+    def test_sets_both_threshold_and_weekly_together(self, temp_home: Path, capsys):
+        self._fleet(temp_home)
+        self._threshold(["2", "50", "--weekly", "85"])
+        rec = self._record(ClaudeAccountSwitcher(), "2")
+        assert rec["threshold"] == pytest.approx(50.0)
+        assert rec["weeklyThreshold"] == pytest.approx(85.0)
+
+    def test_bad_weekly_with_good_threshold_writes_neither(
+        self, temp_home: Path, capsys
+    ):
+        s = self._fleet(temp_home)
+        before = self._bytes(s)
+        with pytest.raises(SystemExit) as exc:
+            self._threshold(["2", "60", "--weekly", "45"])
+        assert exc.value.code != 0
+        assert self._bytes(s) == before
+        captured = capsys.readouterr()
+        assert "50" in (captured.out + captured.err)
+        assert "99.9" in (captured.out + captured.err)
+
+    def test_bad_threshold_with_good_weekly_writes_neither(
+        self, temp_home: Path, capsys
+    ):
+        s = self._fleet(temp_home)
+        before = self._bytes(s)
+        with pytest.raises(SystemExit) as exc:
+            self._threshold(["2", "30", "--weekly", "85"])
+        assert exc.value.code != 0
+        assert self._bytes(s) == before
+
+    @pytest.mark.parametrize(
+        "unset_argv",
+        [
+            ["2", "--weekly", "--unset"],
+            ["2", "--unset", "--weekly"],
+            ["2", "--unset-weekly"],
+        ],
+    )
+    def test_unsets_only_weekly_leaving_threshold_intact(
+        self, temp_home: Path, capsys, unset_argv
+    ):
+        self._fleet(temp_home)
+        self._threshold(["2", "60", "--weekly", "85"])
+        self._threshold(unset_argv)
+        rec = self._record(ClaudeAccountSwitcher(), "2")
+        assert "weeklyThreshold" not in rec
+        assert rec["threshold"] == pytest.approx(60.0)
+
+    def test_plain_unset_clears_only_threshold_leaving_weekly_intact(
+        self, temp_home: Path, capsys
+    ):
+        self._fleet(temp_home)
+        self._threshold(["2", "60", "--weekly", "85"])
+        self._threshold(["2", "--unset"])
+        rec = self._record(ClaudeAccountSwitcher(), "2")
+        assert "threshold" not in rec
+        assert rec["weeklyThreshold"] == pytest.approx(85.0)
+
+    def test_unset_and_unset_weekly_clears_both(self, temp_home: Path, capsys):
+        self._fleet(temp_home)
+        self._threshold(["2", "60", "--weekly", "85"])
+        self._threshold(["2", "--unset", "--unset-weekly"])
+        rec = self._record(ClaudeAccountSwitcher(), "2")
+        assert "threshold" not in rec
+        assert "weeklyThreshold" not in rec
+
+    def test_set_threshold_and_unset_weekly_together(self, temp_home: Path, capsys):
+        self._fleet(temp_home)
+        self._threshold(["2", "--weekly", "85"])
+        self._threshold(["2", "60", "--unset-weekly"])
+        rec = self._record(ClaudeAccountSwitcher(), "2")
+        assert rec["threshold"] == pytest.approx(60.0)
+        assert "weeklyThreshold" not in rec
+
+    @pytest.mark.parametrize(
+        "bad_argv",
+        [
+            ["2", "--weekly"],
+            ["--weekly", "85"],
+            ["--unset-weekly"],
+            ["2", "--weekly", "85", "--unset"],
+            ["2", "--weekly", "85", "--unset-weekly"],
+            ["2", "60", "--weekly", "--unset"],
+        ],
+    )
+    def test_contradictory_or_incomplete_calls_exit_nonzero(
+        self, temp_home: Path, capsys, bad_argv
+    ):
+        s = self._fleet(temp_home)
+        before = self._bytes(s)
+        with pytest.raises(SystemExit) as exc:
+            self._threshold(bad_argv)
+        assert exc.value.code != 0
+        assert self._bytes(s) == before
+
+    def test_listing_shows_global_and_per_account_weekly_lines(
+        self, temp_home: Path, capsys
+    ):
+        from claude_swap.settings import set_setting
+
+        s = self._fleet(temp_home)
+        set_setting(s.backup_dir, "autoswitch.weeklyThreshold", "97")
+        self._threshold(["1", "60"])
+        self._threshold(["2", "--weekly", "50"])
+        self._threshold(["3", "70", "--weekly", "85"])
+        capsys.readouterr()
+
+        self._threshold([])
+        out = capsys.readouterr().out
+        assert "90%" in out and "weekly 97%" in out
+        lines = out.splitlines()
+        row1 = next(line for line in lines if "Account-1" in line)
+        row2 = next(line for line in lines if "Account-2" in line)
+        row3 = next(line for line in lines if "Account-3" in line)
+        assert "60%" in row1 and "weekly" not in row1
+        assert "weekly 50%" in row2
+        assert "70%" in row3 and "weekly 85%" in row3
+
+    def test_setting_threshold_notes_global_weekly_line_when_active(
+        self, temp_home: Path, capsys
+    ):
+        from claude_swap.settings import set_setting
+
+        s = self._fleet(temp_home)
+        # Silent when no global weeklyThreshold is set.
+        self._threshold(["1", "60"])
+        assert "--weekly" not in capsys.readouterr().out
+
+        # Prints note when global weeklyThreshold is set and account has no own weekly.
+        set_setting(s.backup_dir, "autoswitch.weeklyThreshold", "98")
+        self._threshold(["2", "60"])
+        note_out = capsys.readouterr().out
+        assert "98%" in note_out and "--weekly" in note_out
+
+        # Silent once account already has its own weekly override.
+        self._threshold(["2", "--weekly", "80"])
+        capsys.readouterr()
+        self._threshold(["2", "65"])
+        assert "--weekly" not in capsys.readouterr().out
+
+    def test_reachable_through_main_dispatch(self, temp_home: Path, capsys):
+        self._fleet(temp_home)
+        self._main(["threshold", "2", "--weekly", "50"])
+        assert self._record(ClaudeAccountSwitcher(), "2")["weeklyThreshold"] == pytest.approx(50.0)

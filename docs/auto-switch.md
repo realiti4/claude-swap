@@ -25,7 +25,16 @@ One threshold compared against the busiest window forces the same number on wind
 
 ## Per-account threshold
 
-`cswap threshold <num|email> <pct>` gives one account its own switch-away line (40–99.9) in place of the global one: auto-switch leaves that account when *its* line is reached and prefers candidates still under *theirs*, with ranking and the hysteresis margin counting room under each account's own line rather than raw headroom. Like the global threshold it is a switch-away line, not a hard cap — with nothing under its line, or the active account at its limit, it still lands somewhere rather than stall (`priority-consume-first` is the exception: it holds, see below). With a weekly line set, the override applies to the 5-hour window only. Accounts without one keep the global threshold. `cswap threshold` alone lists the default and every override, `--unset` clears one, and the [TUI](../README.md#interactive-dashboard-tui) shows a `th 85%` badge.
+`cswap threshold <num|email> <pct>` gives one account its own switch-away line (40–99.9) in place of the global one, and `--weekly <pct>` (50–99.9) gives its 7-day and per-model weekly windows a separate line in place of `autoswitch.weeklyThreshold` (they can be set independently or together, e.g. `cswap threshold 2 50 --weekly 85`). Auto-switch leaves an account when *its* line is reached and prefers candidates still under *theirs*, with ranking and the hysteresis margin counting room under each account's own lines rather than raw headroom. Like the global threshold these are switch-away lines, not hard caps — with nothing under its line, or the active account at its limit, it still lands somewhere rather than stall (`priority-consume-first` is the exception: it holds, see below).
+
+How each account's lines resolve:
+
+- **Both set**: 5-hour window uses its threshold; weekly windows (7-day and per-model) use its weekly threshold.
+- **Threshold only**: 5-hour window uses its threshold; weekly windows use `autoswitch.weeklyThreshold` when set, else its threshold.
+- **Weekly only**: 5-hour window uses `autoswitch.threshold`; weekly windows use its weekly threshold.
+- **Neither set**: global `autoswitch.threshold` and `autoswitch.weeklyThreshold`.
+
+`cswap threshold` alone lists the global defaults and every override, `--unset` clears the threshold override, `--weekly --unset` (or `--unset-weekly`) clears the weekly override, and the [TUI](../README.md#interactive-dashboard-tui) shows `th 85%` / `wk 50%` badges.
 
 ## Account priority tiers
 
