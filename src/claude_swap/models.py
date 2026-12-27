@@ -279,7 +279,7 @@ class AccountSnapshot:
     @property
     def row(self) -> dict:
         """This account in the account list's keys: what a confirmation that
-        shows it hands to remove as ``shown``."""
+        shows it hands to remove or add-token as ``shown``."""
         return {
             "email": self.email,
             "organizationName": self.org_name,

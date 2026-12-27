@@ -27,6 +27,7 @@ from claude_swap.exceptions import (
     SessionError,
     SignInError,
     SwitchError,
+    TargetSlotError,
     ValidationError,
 )
 from claude_swap import oauth, pin, subscription
@@ -1318,9 +1319,11 @@ class ClaudeAccountSwitcher:
         # path re-reads the backup fresh before using it.
         if not self._read_account_credentials(str(account_num), email, cached=True):
             return False
-        if not self._read_account_config(str(account_num), email):
-            return False
-        return True
+        # An unreadable config counts as present: the switch names that slot's fault.
+        try:
+            return bool(self._read_account_config(str(account_num), email))
+        except (OSError, ValueError):
+            return True
 
     def _config_naming_slot(
         self, config: str, account_num: str, email: str
@@ -4122,14 +4125,18 @@ class ClaudeAccountSwitcher:
 
     def _init_sequence_file(self) -> None:
         """Initialize sequence.json if it doesn't exist."""
-        if not self.sequence_file.exists():
-            init_data = {
-                "activeAccountNumber": None,
-                "lastUpdated": get_timestamp(),
-                "sequence": [],
-                "accounts": {},
-            }
-            self._write_json(self.sequence_file, init_data)
+        if self.sequence_file.exists():
+            return
+        with FileLock(self.lock_file):
+            # Asked again: another command may have made the list and filled it.
+            if not self.sequence_file.exists():
+                init_data = {
+                    "activeAccountNumber": None,
+                    "lastUpdated": get_timestamp(),
+                    "sequence": [],
+                    "accounts": {},
+                }
+                self._write_json(self.sequence_file, init_data)
 
     def _get_sequence_data(self) -> dict | None:
         """Get sequence data. None ONLY when the roster does not exist yet.
@@ -4424,6 +4431,16 @@ class ClaudeAccountSwitcher:
             f"Slot {num} now holds {named(holds)}; it held {named(was)} when "
             "this command read it. This command changed nothing; run it again."
         )
+
+    def _sequence_data_still_there(self) -> dict:
+        """The account list, for a command that set it up before asking."""
+        data = self._get_sequence_data()
+        if data is None:
+            raise ConfigError(
+                "The account list was removed while this command was running. "
+                "This command changed nothing; run it again."
+            )
+        return data
 
     @staticmethod
     def _find_account_slot(
@@ -5424,6 +5441,7 @@ class ClaudeAccountSwitcher:
         email: str | None = None,
         slot: int | None = None,
         assume_yes: bool = False,
+        shown: dict | None = None,
     ) -> None:
         """Register a raw OAuth setup-token or managed API key as a new account.
 
@@ -5450,6 +5468,9 @@ class ClaudeAccountSwitcher:
                    priority.
             assume_yes: Skip the occupied-slot overwrite prompt (callers with
                    their own confirmation UI, e.g. the TUI, confirm first).
+            shown: Such a caller hands over ``slot``'s row of the account list
+                   as it showed it, ``{}`` for a slot shown as free. A slot
+                   that no longer matches is refused.
         """
         self._refuse_session_shell()
         import getpass
@@ -5477,38 +5498,26 @@ class ClaudeAccountSwitcher:
 
         self._setup_directories()
         self._init_sequence_file()
-        self._migrate_org_fields()
+        with FileLock(self.lock_file):
+            self._migrate_org_fields()
 
         # Synthesize a placeholder email when one isn't provided. These tokens
         # have no real email metadata, so requiring users to invent one is
         # noise. A swap or move leaves such an address on another slot, and
-        # that does not make the two tokens one account.
-        if not email:
-            given = slot is not None
-            if not given:
-                slot = self._get_next_account_number()
-            label = "api-key" if is_api_key else "setup-token"
-            roster = self._get_sequence_data() or {}
-            while True:
-                email = f"{label}-{slot}{TOKEN_PLACEHOLDER_DOMAIN}"
-                other = self._find_account_slot(roster, email, "")
-                if other in (None, str(slot)):
-                    break
-                if given:
-                    raise ClaudeSwitchError(
-                        f"Slot {other} already uses the address {email}; "
-                        "give an email (--email) to name this token."
-                    )
-                slot += 1
+        # that does not make the two tokens one account. Without a slot either,
+        # the locked part numbers and names it.
+        made_up = not email and slot is not None
+        if made_up:
+            email = self._placeholder_email(slot, is_api_key)
 
         # Don't silently overwrite/convert an existing account of the other kind:
         # identity is matched on (email, org) only, so an api-key and an OAuth
         # account sharing an email would be indistinguishable at switch time.
-        self._reject_cross_kind_collision(email, is_api_key)
+        if email:
+            self._reject_cross_kind_collision(email, is_api_key)
 
         # Build the credential payload by kind: a managed key is stored raw; an
-        # OAuth setup-token is wrapped in Claude Code's credential JSON. The
-        # synthesized config is identical for both (no real org metadata).
+        # OAuth setup-token is wrapped in Claude Code's credential JSON.
         if is_api_key:
             credentials = token
         else:
@@ -5518,6 +5527,90 @@ class ClaudeAccountSwitcher:
                     "scopes": list(SETUP_TOKEN_SCOPES),
                 }
             })
+        # Ask before anything is written. The locked part reads the list again
+        # and refuses when a slot the question was about has changed.
+        asked = None
+        if slot is not None:
+            if slot < 1:
+                raise ConfigError("Slot number must be >= 1")
+            asked = self._sequence_data_still_there()
+            if made_up:
+                other = self._find_account_slot(asked, email, "")
+                if other not in (None, str(slot)):
+                    raise ClaudeSwitchError(
+                        f"Slot {other} already uses the address {email}; "
+                        "give an email (--email) to name this token."
+                    )
+            existing = asked.get("accounts", {}).get(str(slot))
+            if existing is not None and not (
+                existing.get("email") == email
+                and existing.get("organizationUuid", "") == ""
+            ):
+                existing_email = existing.get("email", "unknown")
+                existing_tag = self._get_display_tag(
+                    existing_email,
+                    existing.get("organizationName", ""),
+                    existing.get("organizationUuid", ""),
+                )
+                warning(f"Slot {slot} already occupied")
+                print(f"{existing_email} {muted(f'[{existing_tag}]')}")
+                if not assume_yes:
+                    try:
+                        answer = input(f"Overwrite slot {slot}? [y/N] ").strip().lower()
+                    except KeyboardInterrupt:
+                        print(f"\n{dimmed('Cancelled')}")
+                        return
+                    except (EOFError, RuntimeError):  # RuntimeError: stdin closed
+                        print()
+                        raise ClaudeSwitchError(
+                            "Nothing was changed: this add needs a yes, and no "
+                            "answer could be read."
+                        ) from None
+                    if answer not in ("y", "yes"):
+                        print(dimmed("Cancelled"))
+                        return
+
+        with FileLock(self.lock_file):
+            self._add_token_locked(
+                credentials, email, slot, is_api_key, asked, shown
+            )
+
+    @staticmethod
+    def _placeholder_email(slot: int, is_api_key: bool) -> str:
+        label = "api-key" if is_api_key else "setup-token"
+        return f"{label}-{slot}{TOKEN_PLACEHOLDER_DOMAIN}"
+
+    def _add_token_locked(
+        self,
+        credentials: str,
+        email: str | None,
+        slot: int | None,
+        is_api_key: bool,
+        asked: dict | None,
+        shown: dict | None,
+    ) -> None:
+        """Rest of :meth:`add_account_from_token`; the caller holds
+        ``self.lock_file``.
+
+        ``asked`` is the account list read for ``--slot``, before any
+        question. Without ``--slot`` the slot is chosen here, and so is the
+        address of an account given neither.
+        """
+        data = self._sequence_data_still_there()
+        if slot is not None and shown is not None:
+            self._reject_changed_slot(
+                str(slot), {"accounts": {str(slot): shown}}, data
+            )
+        if not email:
+            slot = self._get_next_account_number()
+            while self._find_account_slot(
+                data, self._placeholder_email(slot, is_api_key), ""
+            ):
+                slot += 1
+            email = self._placeholder_email(slot, is_api_key)
+        self._reject_cross_kind_collision(email, is_api_key)
+
+        # The same for both kinds (no real org metadata).
         config = json.dumps({
             "oauthAccount": {
                 "emailAddress": email,
@@ -5529,8 +5622,7 @@ class ClaudeAccountSwitcher:
 
         # If the account already exists (same email, personal), refresh in place.
         if slot is None and self._account_exists(email, ""):
-            seq = self._get_sequence_data()
-            account_num = self._find_account_slot(seq, email, "")
+            account_num = self._find_account_slot(data, email, "")
             if account_num is None:
                 raise ConfigError(
                     f"Existing account metadata for {email} is inconsistent"
@@ -5544,8 +5636,8 @@ class ClaudeAccountSwitcher:
             self._usage_store.clear_dead_token(
                 [account_num], {account_num: (email, "")}
             )
-            seq["lastUpdated"] = get_timestamp()
-            self._write_json(self.sequence_file, seq)
+            data["lastUpdated"] = get_timestamp()
+            self._write_json(self.sequence_file, data)
             kind_label = "API key" if is_api_key else "token"
             self._logger.info(f"Updated {kind_label} for account {account_num}: {email}")
             print(
@@ -5558,45 +5650,29 @@ class ClaudeAccountSwitcher:
         migrate_from = None
 
         if slot is not None:
-            if slot < 1:
-                raise ConfigError("Slot number must be >= 1")
             account_num = str(slot)
-            data = self._get_sequence_data()
 
             if self._account_exists(email, ""):
                 old_num = self._find_account_slot(data, email, "")
                 if old_num and old_num != account_num:
                     migrate_from = old_num
 
-            if account_num in data.get("accounts", {}):
-                existing = data["accounts"][account_num]
-                existing_email = existing.get("email", "unknown")
-                is_same = (
-                    existing_email == email
-                    and existing.get("organizationUuid", "") == ""
+            if asked is not None:
+                asked_from = self._find_account_slot(asked, email, "")
+                for num in (asked_from, account_num, migrate_from):
+                    if num:
+                        self._reject_changed_slot(num, asked, data)
+
+            existing = data.get("accounts", {}).get(account_num)
+            if existing is not None and not (
+                existing.get("email") == email
+                and existing.get("organizationUuid", "") == ""
+            ):
+                displace_slot = (
+                    account_num,
+                    existing.get("email", "unknown"),
+                    existing.get("organizationUuid", "") or "",
                 )
-                if not is_same:
-                    existing_tag = self._get_display_tag(
-                        existing_email,
-                        existing.get("organizationName", ""),
-                        existing.get("organizationUuid", ""),
-                    )
-                    warning(f"Slot {slot} already occupied")
-                    print(f"{existing_email} {muted(f'[{existing_tag}]')}")
-                    if not assume_yes:
-                        try:
-                            answer = input(f"Overwrite slot {slot}? [y/N] ").strip().lower()
-                        except (EOFError, KeyboardInterrupt):
-                            print(f"\n{dimmed('Cancelled')}")
-                            return
-                        if answer not in ("y", "yes"):
-                            print(dimmed("Cancelled"))
-                            return
-                    displace_slot = (
-                        account_num,
-                        existing_email,
-                        existing.get("organizationUuid", "") or "",
-                    )
         else:
             account_num = str(self._get_next_account_number())
 
@@ -9824,7 +9900,7 @@ class ClaudeAccountSwitcher:
             return False
 
     def _read_target_credentials(self, account_num: str, email: str) -> str:
-        """The switch target's stored credential, or a SwitchError naming why.
+        """The switch target's stored credential, or a TargetSlotError naming why.
 
         One helper because `_perform_switch` reads the target twice: in the
         direct-activation branch (fresh machine, post-import, --force) and in
@@ -9841,15 +9917,34 @@ class ClaudeAccountSwitcher:
             # The backup may exist but the Keychain cannot be read right now
             # (locked / non-GUI session) — a re-add would needlessly burn the
             # stored grant.
-            raise SwitchError(
+            raise TargetSlotError(
                 f"Account-{account_num}'s backup is in the macOS Keychain "
                 f"but it is unreadable right now (locked or no GUI "
                 f"session). Retry from a GUI terminal; do not re-add."
             )
-        raise SwitchError(
+        raise TargetSlotError(
             f"Account-{account_num} has no stored credentials. "
             f"Sign in again with: cswap login {account_num}"
         )
+
+    def _parsed_target_config(
+        self, account_num: str, email: str
+    ) -> tuple[dict, dict]:
+        """The switch target's config backup, parsed, and its ``oauthAccount``."""
+        try:
+            text = self._read_account_config(account_num, email)
+            if not text:
+                raise TargetSlotError(
+                    f"Account-{account_num} has no stored config backup. "
+                    f"Sign in again with: cswap login {account_num}"
+                )
+            config = json.loads(text)
+        except (OSError, ValueError) as exc:
+            raise TargetSlotError(f"Invalid backup config: {exc}")
+        oauth_section = config.get("oauthAccount") if isinstance(config, dict) else None
+        if not oauth_section:
+            raise TargetSlotError("Invalid oauthAccount in backup")
+        return config, oauth_section
 
     def _refuse_session_shell(self) -> None:
         """Refuse live-store mutation from inside a ``cswap run`` shell.
@@ -10065,7 +10160,7 @@ class ClaudeAccountSwitcher:
                         if pids
                         else f"{unreadable} session record(s) that could not be read"
                     )
-                    raise SwitchError(
+                    raise TargetSlotError(
                         f"Account-{target_account} ({pre_email}) has {who}, and "
                         "its session profile's credential has rotated past the "
                         "stored backup: the backup is a consumed generation, and "
@@ -10101,7 +10196,7 @@ class ClaudeAccountSwitcher:
                     # scan above). Either way the backup is a consumed
                     # generation, and proceeding would activate it silently
                     # -- the very landmine adoption exists to defuse.
-                    raise SwitchError(
+                    raise TargetSlotError(
                         f"Account-{target_account} ({pre_email}) has a session "
                         "profile whose credential has rotated past the stored "
                         "backup, and it could not be adopted into the backup: "
@@ -10242,6 +10337,18 @@ class ClaudeAccountSwitcher:
                     provenance, data,
                     disputed=candidate_slot != str(active_account),
                 )
+                # An unusable target is refused before the outgoing login is
+                # handled, or that login's stash row stays behind. Not on a
+                # switch to the current slot: only some verdicts rewrite its
+                # config in step 1, the others can stash and then fail. The
+                # target's own live login may refill its stored one: read later.
+                target_creds = None
+                if target_account != current_account:
+                    if target_account != foreign_slot:
+                        target_creds = self._read_target_credentials(
+                            target_account, target_email
+                        )
+                    self._parsed_target_config(target_account, target_email)
                 if foreign_slot is not None:
                     # The login being left is that slot's, whichever account
                     # the config names.
@@ -10465,16 +10572,15 @@ class ClaudeAccountSwitcher:
                     self._logger.info(f"Backed up account {current_account}{note}")
 
                 # Step 2: Retrieve target account
-                target_creds = self._read_target_credentials(
+                if target_creds is None:
+                    target_creds = self._read_target_credentials(
+                        target_account, target_email
+                    )
+                # Parsed before the live login is written: a torn one costs no
+                # write and no rollback.
+                target_config_data, oauth_section = self._parsed_target_config(
                     target_account, target_email
                 )
-                target_config = self._read_account_config(target_account, target_email)
-
-                if not target_config:
-                    raise SwitchError(
-                        f"Account-{target_account} has no stored config backup. "
-                        f"Sign in again with: cswap login {target_account}"
-                    )
 
                 # Step 3: Activate target account - credentials
                 self._write_credentials(
@@ -10486,11 +10592,6 @@ class ClaudeAccountSwitcher:
                 self._logger.info("Wrote target credentials")
 
                 # Step 4: Update config with target oauthAccount
-                target_config_data = json.loads(target_config)
-                oauth_section = target_config_data.get("oauthAccount")
-
-                if not oauth_section:
-                    raise SwitchError("Invalid oauthAccount in backup")
                 # A pinned account is the one the config names.
                 oauth_section = pinned_oauth or oauth_section
                 target_config_data["oauthAccount"] = oauth_section
@@ -10603,19 +10704,9 @@ class ClaudeAccountSwitcher:
         target_creds = self._read_target_credentials(
             target_account, target_email
         )
-        target_config = self._read_account_config(target_account, target_email)
-        if not target_config:
-            raise SwitchError(
-                f"Account-{target_account} has no stored config backup. "
-                f"Sign in again with: cswap login {target_account}"
-            )
-        try:
-            target_config_data = json.loads(target_config)
-        except json.JSONDecodeError as exc:
-            raise SwitchError(f"Invalid backup config: {exc}")
-        target_oauth = target_config_data.get("oauthAccount")
-        if not target_oauth:
-            raise SwitchError("Invalid oauthAccount in backup")
+        target_config_data, target_oauth = self._parsed_target_config(
+            target_account, target_email
+        )
         # A pinned account is the one the config names; the login stays the
         # target's.
         target_oauth = pin.pinned_account(self) or target_oauth
