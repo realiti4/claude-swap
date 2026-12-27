@@ -5311,13 +5311,13 @@ class ClaudeAccountSwitcher:
         organization_uuid = oauth_data.get("organizationUuid", "") or ""
         organization_name = oauth_data.get("organizationName", "") or ""
 
-        seq = self._sequence_data_still_there()
-        held = self._find_account_slot(seq, current_email, current_org_uuid)
+        fresh = self._sequence_data_still_there()
+        held = self._find_account_slot(fresh, current_email, current_org_uuid)
 
         # When no slot specified and account already exists, refresh credentials in place
         if slot is None and held is not None:
             account_num = held
-            matched_org_name = seq["accounts"][account_num].get("organizationName", "") if account_num else ""
+            matched_org_name = fresh["accounts"][account_num].get("organizationName", "")
 
             if alias is not None:
                 conflict = self._alias_in_use(alias, exclude_num=account_num)
@@ -5333,11 +5333,11 @@ class ClaudeAccountSwitcher:
             )
 
             if alias is not None:
-                seq["accounts"][account_num]["alias"] = alias
+                fresh["accounts"][account_num]["alias"] = alias
 
-            seq["activeAccountNumber"] = int(account_num)
-            seq["lastUpdated"] = get_timestamp()
-            self._write_json(self.sequence_file, seq)
+            fresh["activeAccountNumber"] = int(account_num)
+            fresh["lastUpdated"] = get_timestamp()
+            self._write_json(self.sequence_file, fresh)
 
             tag = self._get_display_tag(current_email, matched_org_name, current_org_uuid)
             self._logger.info(f"Updated credentials for account {account_num}: {current_email}")
@@ -5356,7 +5356,7 @@ class ClaudeAccountSwitcher:
         else:
             account_num = str(slot)
             migrate_from = held if held != account_num else None
-            existing = seq["accounts"].get(account_num)
+            existing = fresh["accounts"].get(account_num)
             if existing and not (
                 existing.get("email") == current_email
                 and existing.get("organizationUuid", "") == current_org_uuid
@@ -5382,7 +5382,7 @@ class ClaudeAccountSwitcher:
                 listed, current_email, current_org_uuid
             )
             for num in filter(None, (listed_in, account_num, migrate_from)):
-                self._reject_changed_slot(num, listed, seq)
+                self._reject_changed_slot(num, listed, fresh)
 
             # Capture the settings the user put on the slot before the
             # destructive cleanup below deletes the old record (same account
@@ -5393,14 +5393,14 @@ class ClaudeAccountSwitcher:
             # drop it back onto the global policy. Only a record belonging to
             # the SAME account is read: a displaced occupant's lineage ends with
             # it, and the newcomer must not inherit its state.
-            prior = seq["accounts"].get(account_num) or {}
+            prior = fresh["accounts"].get(account_num) or {}
             if (
                 prior.get("email") == current_email
                 and prior.get("organizationUuid", "") == current_org_uuid
             ):
                 carried = self._carried_settings(prior)
             if migrate_from:
-                carried.update(self._carried_settings(seq["accounts"][migrate_from]))
+                carried.update(self._carried_settings(fresh["accounts"][migrate_from]))
 
         # Both slots are checked before the first delete: a refusal removes nothing.
         if displace_slot:
