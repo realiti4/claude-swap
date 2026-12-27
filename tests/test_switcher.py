@@ -8023,6 +8023,23 @@ class TestAccountListUnderTheLock:
         assert switcher._get_sequence_data() == meanwhile
         assert "Slot 4 now holds c@x.com" in refusal
 
+    def test_add_refuses_an_alias_taken_during_the_lookup(self, temp_home):
+        switcher = _managing(_TWO)
+        _sign_in(temp_home, "a2", "a@x.com")
+        meanwhile = {}
+
+        def alias_during_lookup(_token):
+            ClaudeAccountSwitcher().set_alias("2", "dev")
+            meanwhile.update(switcher._get_sequence_data())
+            return _owner("a@x.com")
+
+        with patch("claude_swap.oauth.fetch_oauth_profile", alias_during_lookup), \
+             pytest.raises(ValidationError, match="already used by account 2"):
+            switcher.add_account(alias="dev")
+
+        assert switcher._get_sequence_data() == meanwhile
+        assert _tokens(switcher) == {"1": "at-a", "2": "at-b"}
+
     @pytest.mark.parametrize("slot", [None, 2])
     def test_add_holds_the_lock_to_write_and_not_to_ask(self, temp_home, slot):
         switcher = _managing(_TWO_ORGS)
