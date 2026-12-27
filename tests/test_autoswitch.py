@@ -2431,8 +2431,9 @@ class TestAdaptiveScheduler:
         assert self._tick(h, counts, usage, errors) is TickOutcome.BLOCKED
         assert counts == {"1": 1, "2": 1, "3": 1}
 
-        # Its backoff has lapsed and every account is exhausted again: the
-        # escalation must not spend a fetch on the slot that has no plan.
+        # Every account is exhausted again. An ordinary failure's backoff would
+        # have lapsed by now; the day-long one still holds the row back from
+        # the escalation.
         h.clock.advance(NO_RESET_FALLBACK_S)
         assert self._tick(h, counts, usage, errors) is TickOutcome.BLOCKED
         assert counts["2"] == 1
@@ -2440,7 +2441,7 @@ class TestAdaptiveScheduler:
     def test_an_enabled_no_plan_slot_is_re_asked_once_a_day(
         self, temp_home, monkeypatch
     ):
-        # A sub-day re-ask draws an hour-long 429, so each 403 backs off a
+        # Frequent re-asks draw an hour-long 429, so each 403 backs off a
         # day again.
         h = self._harness(temp_home, monkeypatch, accounts=2)
         h.switcher._usage_store.record(
@@ -2462,7 +2463,7 @@ class TestAdaptiveScheduler:
         self, temp_home, monkeypatch
     ):
         # Its day-long backoff keeps the fetch path from renewing the token,
-        # so an idle hold would have nothing to end it.
+        # so an idle hold would only delay the failover until its cap.
         h = self._harness(temp_home, monkeypatch, unhealthy_ticks=1)
         (h.temp_home / ".claude" / ".credentials.json").write_text(json.dumps({
             "claudeAiOauth": {
