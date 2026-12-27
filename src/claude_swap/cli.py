@@ -1541,12 +1541,12 @@ Defaults live in settings.json in the backup root; flags override them.
             # after the last is a second request, which aborts the check.
             nonlocal sigterm_at
             now = _time.monotonic()
-            if sigterm_at is not None and now - sigterm_at < 1:
-                return
-            first, sigterm_at = sigterm_at is None, now
-            if not first:
+            if sigterm_at is None:
+                sigterm_at = now
+                _stop(signal.SIGTERM)
+            elif now - sigterm_at >= 1:
+                sigterm_at = now
                 raise KeyboardInterrupt(signal.SIGTERM)
-            _stop(signal.SIGTERM)
 
         signal.signal(signal.SIGTERM, _terminate)
         signal.signal(signal.SIGINT, _interrupt)

@@ -2348,7 +2348,11 @@ class TestAutoCommand:
         assert excinfo.value.code == code
 
     def _about_to_switch(self, temp_home, monkeypatch):
-        """A harness whose next `cswap auto` check switches from 1 to 2."""
+        """A harness whose next `cswap auto` check switches from 1 to 2, and a
+        list whose sum moves ``time.monotonic`` forward."""
+        clock = time.monotonic
+        later = []
+        monkeypatch.setattr(time, "monotonic", lambda: clock() + sum(later))
         harness = EngineHarness(temp_home)
         harness.seed(1, "a@example.com")
         harness.seed(2, "b@example.com")
@@ -2361,24 +2365,25 @@ class TestAutoCommand:
             harness.switcher, "usage_entries_by_account", lambda **_: entries
         )
         monkeypatch.setattr(cli, "ClaudeAccountSwitcher", lambda **_: harness.switcher)
-        return harness
+        return harness, later
 
     @pytest.mark.parametrize(
         "names",
         [["SIGINT"], ["SIGTERM", "SIGTERM"]],
-        ids=["sigint", "sigterm-twice-at-once"],
+        ids=["sigint", "sigterm-twice-within-a-second"],
     )
     def test_once_signalled_during_the_switch_records_it_and_exits_0(
         self, temp_home, monkeypatch, names
     ):
         import signal as signal_mod
 
-        harness = self._about_to_switch(temp_home, monkeypatch)
+        harness, later = self._about_to_switch(temp_home, monkeypatch)
         switch_to = harness.switcher.switch_to
 
         def signalled_switch(*args, **kwargs):
             for name in names:
                 signal_mod.raise_signal(getattr(signal_mod, name))
+                later.append(0.8)
             return switch_to(*args, **kwargs)
 
         monkeypatch.setattr(harness.switcher, "switch_to", signalled_switch)
@@ -2400,15 +2405,12 @@ class TestAutoCommand:
         import signal as signal_mod
 
         signum = getattr(signal_mod, name)
-        harness = self._about_to_switch(temp_home, monkeypatch)
-        clock = time.monotonic
-        later = []
-        monkeypatch.setattr(time, "monotonic", lambda: clock() + sum(later))
+        harness, later = self._about_to_switch(temp_home, monkeypatch)
         unwound = []
 
         def stuck_switch(*args, **kwargs):
             signal_mod.raise_signal(signum)
-            later.append(1.0)
+            later.append(1.1)
             try:
                 signal_mod.raise_signal(signum)
             finally:
