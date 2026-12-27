@@ -1356,6 +1356,7 @@ Exit codes with --once:
   1  error (network trouble, lock contention, ...)
   2  no action needed
   3  blocked: wanted to switch but no viable target / all exhausted
+  130/143  the check was stopped by Ctrl-C/SIGTERM
 
 Examples:
   cswap auto                       # foreground loop, switch at 90% used
@@ -1455,7 +1456,12 @@ Defaults live in settings.json in the backup root; flags override them.
     )
     args = parser.parse_args(argv)
 
-    from claude_swap.autoswitch import AutoSwitchEngine, AutoSwitchEvent, pct_label
+    from claude_swap.autoswitch import (
+        AutoSwitchEngine,
+        AutoSwitchEvent,
+        TickOutcome,
+        pct_label,
+    )
     from claude_swap.paths import get_claude_settings_path
     from claude_swap.printer import accent, yellowed
     from claude_swap.settings import (
@@ -1477,6 +1483,13 @@ Defaults live in settings.json in the backup root; flags override them.
         elif event.kind in ("poll", "no-switch", "sleep"):
             line = dimmed(line)
         print(f"{stamp}  {line}", flush=True)
+
+    def _say_stopped():
+        with contextlib.suppress(OSError):
+            print(
+                f"\n{dimmed('Auto-switch stopped')}",
+                file=sys.stderr if args.json else sys.stdout,
+            )
 
     def exit_auto(code: int) -> None:
         # Text a failed write left buffered would make Python's exit flush exit 120.
@@ -1502,11 +1515,51 @@ Defaults live in settings.json in the backup root; flags override them.
             dry_run=args.dry_run,
         )
 
-        if args.once:
-            exit_auto(engine.tick().value)
+        # ARMED BEFORE THE `--once` BRANCH, not after. SIGTERM (systemd stop,
+        # a cron wrapper's timeout) and SIGINT (the Ctrl-C the loop banner
+        # promises) must be handled wherever `_perform` can run, and `--once`
+        # runs it. KeyboardInterrupt is a BaseException: neither `except
+        # ClaudeSwitchError` nor `except Exception` in `tick()` catches it, so
+        # it propagates out of `_perform` between `switch_to` and the state
+        # write: the account switched, `lastSwitchAt` never recorded. The next
+        # engine then sees no cooldown and can switch again immediately.
+        stopped_by = []
 
-        # Loop mode: SIGTERM (systemd stop) exits the loop cleanly.
-        signal.signal(signal.SIGTERM, lambda *_: engine.stop())
+        def _stop(signum):
+            stopped_by.append(signum)
+            engine.stop()
+
+        def _interrupt(*_):
+            # ESCALATE. `stop()` again would do nothing. Restoring the default
+            # makes a second Ctrl-C abort the check with KeyboardInterrupt.
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+            _stop(signal.SIGINT)
+
+        sigterm_at = None
+
+        def _terminate(*_):
+            # `timeout` sends its SIGTERM twice at once, so only one 1 s or more
+            # after the last is a second request, which aborts the check.
+            nonlocal sigterm_at
+            now = _time.monotonic()
+            if sigterm_at is None:
+                sigterm_at = now
+                _stop(signal.SIGTERM)
+            elif now - sigterm_at >= 1:
+                sigterm_at = now
+                raise KeyboardInterrupt(signal.SIGTERM)
+
+        signal.signal(signal.SIGTERM, _terminate)
+        signal.signal(signal.SIGINT, _interrupt)
+
+        if args.once:
+            outcome = engine.tick()
+            if outcome is TickOutcome.NO_ACTION and stopped_by:
+                # The check may have been cut short, so report the signal as a
+                # shell does and not "no action needed".
+                exit_auto(128 + stopped_by[0])
+            exit_auto(outcome.value)
+
         if not args.json:
             weekly = (
                 f", weekly {pct_label(settings.weekly_threshold)}%"
@@ -1537,7 +1590,11 @@ Defaults live in settings.json in the backup root; flags override them.
                         ),
                         file=sys.stderr,
                     )
-        exit_auto(engine.run_loop())
+        code = engine.run_loop()
+        if signal.SIGINT in stopped_by:
+            # Said here, not in the handler, which may run inside a print.
+            _say_stopped()
+        exit_auto(code)
     except ClaudeSwitchError as e:
         with contextlib.suppress(OSError):
             if args.json:
@@ -1545,13 +1602,10 @@ Defaults live in settings.json in the backup root; flags override them.
             else:
                 error(f"Error: {e}")
         exit_auto(1)
-    except KeyboardInterrupt:
-        with contextlib.suppress(OSError):
-            print(
-                f"\n{dimmed('Auto-switch stopped')}",
-                file=sys.stderr if args.json else sys.stdout,
-            )
-        exit_auto(130)
+    except KeyboardInterrupt as e:
+        _say_stopped()
+        # A SIGTERM abort carries its number; Python's Ctrl-C carries none.
+        exit_auto(128 + (e.args[0] if e.args else signal.SIGINT))
 
 
 def _config_command(argv: list[str]) -> None:
