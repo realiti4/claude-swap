@@ -2435,6 +2435,8 @@ class ClaudeAccountSwitcher:
         seq_data = self._get_sequence_data() or {}
         active_number: str | None = None
         accounts: list[AccountSnapshot] = []
+        cloud = pin.pinned_account(self) or {}
+        pinned = (cloud.get("emailAddress"), cloud.get("organizationUuid") or "")
         for num, email, org_name, org_uuid, is_active, creds, alias in accounts_info:
             n = str(num)
             if is_active:
@@ -2458,6 +2460,7 @@ class ClaudeAccountSwitcher:
                     account_uuid=(
                         seq_data.get("accounts", {}).get(n) or {}
                     ).get("uuid") or "",
+                    cloud_pinned=(email, org_uuid) == pinned,
                 )
             )
         return AccountsSnapshot(
@@ -10104,6 +10107,10 @@ class ClaudeAccountSwitcher:
                     original_config, current_account, current_email
                 )
 
+            # Asked before anything is written: a Ctrl+C during the package's
+            # first import must not leave the login switched and the config not.
+            pinned_oauth = pin.pinned_account(self)
+
             try:
                 # Step 1: Backup current account. ~/.claude.json names the
                 # outgoing slot; only the classification says who
@@ -10360,6 +10367,9 @@ class ClaudeAccountSwitcher:
 
                 if not oauth_section:
                     raise SwitchError("Invalid oauthAccount in backup")
+                # A pinned account is the one the config names.
+                oauth_section = pinned_oauth or oauth_section
+                target_config_data["oauthAccount"] = oauth_section
 
                 # `is not None`, not truthiness — same conflation the direct-
                 # activation branch above (:6148-6165) already guards
@@ -10482,6 +10492,10 @@ class ClaudeAccountSwitcher:
         target_oauth = target_config_data.get("oauthAccount")
         if not target_oauth:
             raise SwitchError("Invalid oauthAccount in backup")
+        # A pinned account is the one the config names; the login stays the
+        # target's.
+        target_oauth = pin.pinned_account(self) or target_oauth
+        target_config_data["oauthAccount"] = target_oauth
 
         # Snapshot live state so a mid-operation failure can be
         # undone, config identity or not: a wiped or half-written
