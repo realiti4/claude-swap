@@ -2942,14 +2942,14 @@ class AutoSwitchEngine:
         Phase A fetches the active account (when its persisted poll plan says
         it is due — poll_policy's urgent mode is what tightens that cadence
         near the band) plus every due candidate (stalest data first:
-        never-fetched, then oldest fetch; a due row has no decision value, so
-        one left queued would drop out of the ranking); everyone else is
-        served from the usage store. Phase B refetches the active account and
-        ALL candidates, less those parked at their limit, and recomputes
-        before any switch decision when a switch could be near: one of the
-        active account's windows within ``ESCALATION_MARGIN_PCT`` of its own
-        switch line, or active usage unknown (failover must not run on stale
-        candidate data). Not while the active account is blind below its
+        never-fetched, then oldest fetch; a due row left queued would lose its
+        trust after one more poll interval and drop out of the ranking);
+        everyone else is served from the usage store. Phase B refetches the
+        active account and ALL candidates, less those parked at their limit,
+        and recomputes before any switch decision when a switch could be near:
+        one of the active account's windows within ``ESCALATION_MARGIN_PCT``
+        of its own switch line, or active usage unknown (failover must not run
+        on stale candidate data). Not while the active account is blind below its
         lines (``_active_reading_blind``): its reading cannot move, and the
         tick reads the landings itself once it may leave.
         At-limit, proactive, and ordinary unknown-usage failover selection
