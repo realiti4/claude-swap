@@ -1861,7 +1861,7 @@ class AutoSwitchEngine:
                 )
                 # At its weekly cap with no tier to take over, staying would
                 # pass the cap: rank as any other escape does.
-                if ranked[0] or trigger != "weekly-capped":
+                if ranked[0] or trigger != "weekly-capped" or current not in capped:
                     return ranked
             # Recomputed per snapshot, never once per tick: the consume-first
             # two-phase commit replaces `headroom` and `active_headroom` and

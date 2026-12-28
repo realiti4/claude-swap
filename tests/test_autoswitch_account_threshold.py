@@ -1436,11 +1436,13 @@ class TestWeeklyCap:
                            "3": _usage7(92, 10)})
         assert h.active_number() == 3, _reasons(h)
 
-    def test_a_refetch_below_the_cap_does_not_pause_on_a_walled_peer(self, temp_home):
+    @pytest.mark.parametrize("refetched", [100, 10], ids=["walled-peers", "peers-with-room"])
+    def test_a_refetch_below_the_cap_stays(self, temp_home, refetched):
         h = _fleet(temp_home, strategy="priority-consume-first")
         h.switcher.set_account_weekly_cap("1", 90)
+        h.switcher.set_account_priority("1", 10)
         reads = [{n: _entry_for(_usage7(10, own if n == "1" else peer), h.clock.now)
-                  for n in "123"} for own, peer in ((91, 10), (10, 100))]
+                  for n in "123"} for own, peer in ((91, 10), (10, refetched))]
         with patch.object(h.switcher, "usage_entries_by_account",
                           side_effect=reads[:1] * 3 + reads[1:]):  # 4th: the refetch
             h.engine.tick()
@@ -1469,12 +1471,10 @@ class TestWeeklyCap:
         entries = {n: _entry_for(_usage7(10, 10), now) for n in ("2", "3")}
         entries["1"] = UsageEntry(
             last_good=_usage7(10, 65), fetched_at=now - 3600, age_s=3600,
-            last_error=error, consecutive_failures=int(bool(error)),
-            trust_extended=True,
+            last_error=error, consecutive_failures=int(bool(error)), trust_extended=True,
         )
-        with patch.object(
-            h.switcher, "usage_entries_by_account", return_value=entries
-        ) as read:
+        with patch.object(h.switcher, "usage_entries_by_account",
+                          return_value=entries) as read:
             h.engine.tick()
         assert {"fetch": {"1", "2", "3"}} in [c.kwargs for c in read.call_args_list]
         assert (h.active_number(), _trigger(h)) == (2, "weekly-capped")
