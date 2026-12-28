@@ -1942,6 +1942,21 @@ class AutoSwitchEngine:
                 thresholds=thresholds,
             )
 
+        if settings.strategy == "org-first" and len(ordered) > 1:
+            # Reorder only eligible OAuth targets, including verified stale-
+            # active landings. Keep best's order within each group and across
+            # all fallbacks, so a failed refresh can still escape the org.
+            orgs = self.switcher.account_organizations()
+            active_org = orgs.get(current)
+            if active_org:
+                def preferred(num: str) -> bool:
+                    if orgs.get(num) != active_org:
+                        return False
+                    room = self._room(usage.get(num), settings, thresholds[num])
+                    return room is not None and room > 0 and room >= settings.hysteresis_pct
+
+                ordered.sort(key=lambda num: not preferred(num))
+
         priority_active_ready = priority_mode and current in switchable and self._priority_ready(
             usage.get(current), headroom.get(current), settings, thresholds[current]
         )

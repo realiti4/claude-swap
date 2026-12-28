@@ -109,6 +109,7 @@ Claude Code may pause an open session after an account switch. If you want it to
 | Strategy | Switches | Lands on |
 |---|---|---|
 | `best` (default) | when the active account reaches its threshold | the account with the most quota left |
+| `org-first` | same as `best` | prefer the current organization when there is room under every switch line, then fall back to `best` |
 | `weekly-first` | same as `best` | the account whose weekly window resets soonest |
 | `consume-first` | at the threshold, and earlier whenever an account that resets sooner has room | the account whose weekly window resets soonest |
 | `priority-consume-first` | whenever a higher-tier account is usable | your highest tier (`cswap priority`), then the soonest weekly reset |

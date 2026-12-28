@@ -1437,6 +1437,8 @@ Defaults live in settings.json in the backup root; flags override them.
         default=None,
         help=(
             "Target selection: 'best' (most quota left; default), "
+            "'org-first' (prefer accounts in the active organization with "
+            "the hysteresis margin below every switch line), "
             "'weekly-first' (switch at the threshold like best, onto the "
             "account whose weekly window resets soonest), "
             "'consume-first' (proactively use the account whose weekly window "

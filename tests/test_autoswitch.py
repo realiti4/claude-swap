@@ -10153,3 +10153,73 @@ class TestEndedLoginHeldOutOfSelection:
         (temp_home / ".claude.json").unlink()
         with pytest.raises(ConfigError, match="cswap login"):
             harness.switcher.switch()
+
+
+class TestOrgFirst:
+    def fleet(self, home, orgs=("A", "A", "B"), strategy="org-first", **settings):
+        h = EngineHarness(home, strategy=strategy, threshold=80, **settings)
+        for num in range(1, len(orgs) + 1):
+            h.seed(num, f"{num}@example.com")
+        h.make_live("1@example.com", 1)
+        data = h.switcher._get_sequence_data()
+        for num, org in enumerate(orgs, 1):
+            data["accounts"][str(num)]["organizationUuid"] = org
+        h.switcher._write_json(h.switcher.sequence_file, data)
+        return h
+
+    def test_setting(self, tmp_path):
+        from claude_swap.settings import load_settings, set_setting
+
+        set_setting(tmp_path, "autoswitch.strategy", "org-first")
+        assert load_settings(tmp_path).strategy == "org-first"
+
+    @pytest.mark.parametrize("active,peer,expected", [
+        (79, 35, 1), (80, 35, 2), (100, 70, 2), (100, 71, 3),
+        (100, 100, 3), (99, 98, 3),
+    ])
+    def test_threshold_and_limit(self, temp_home, active, peer, expected):
+        h = self.fleet(temp_home)
+        h.tick_with_usage({"1": _usage(active), "2": _usage(peer), "3": _usage(5)})
+        assert h.active_number() == expected
+
+    def test_best_in_org(self, temp_home):
+        h = self.fleet(temp_home, ("B", "B", "A", "B"))
+        h.tick_with_usage({"1": _usage(82), "2": _usage(50),
+                           "3": _usage(5), "4": _usage(30)})
+        assert h.active_number() == 4
+
+    @pytest.mark.parametrize("case", [
+        "missing", "disabled", "weekly", "override", "best", "over", "busy",
+    ])
+    def test_fallback(self, temp_home, case):
+        h = self.fleet(
+            temp_home, ("", "", "B") if case == "missing" else ("A", "A", "B"),
+            strategy="best" if case == "best" else "org-first",
+            weekly_threshold=60 if case == "weekly" else None,
+            hysteresis_pct=0 if case == "over" else 10,
+        )
+        if case == "disabled":
+            h.switcher.set_account_disabled("2", True)
+        if case == "override":
+            h.switcher.set_account_threshold("2", 55)
+        peer = _usage7(50, 51) if case == "weekly" else _usage(50)
+        if case == "over":
+            peer = _usage(80)
+        with patch.object(h.engine, "_freshen_target",
+                          side_effect=["skip-live-session", "ok"] if case == "busy" else ["ok"]) as check:
+            outcome = h.tick_with_usage({"1": _usage(100), "2": peer, "3": _usage(5)})
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+        assert [c.args[0] for c in check.call_args_list] == (["2", "3"] if case == "busy" else ["3"])
+
+    def test_rotation_follows_new_org_after_crossing(self, temp_home):
+        h = self.fleet(temp_home, ("A", "A", "B", "B"))
+        for readings, target in [
+            ((82, 35, 5, 30), 2),    # stay in A
+            ((99, 82, 5, 30), 3),    # out of room in A
+            ((1, 99, 82, 30), 4),    # A recovered, stay in B
+        ]:
+            usage = {str(i): _usage(p) for i, p in enumerate(readings, 1)}
+            assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
+            assert h.active_number() == target
+            h.clock.advance(301)
