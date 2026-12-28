@@ -534,8 +534,8 @@ def import_accounts(
                 )
             elif switcher._slot_token_dead(existing_slot, entry["email"]):
                 # Narrow auto-heal (issue #136): a plain import replaces a
-                # slot iff its identity-matched usage row is quarantined as
-                # refresh-token-dead. The verdict normally postdates the
+                # slot iff its identity-matched usage row holds a refusal of
+                # the stored login, even one. The verdict normally postdates the
                 # slot's last credential write, so the heal targets creds that
                 # failed after being stored (known exception and full
                 # trade-off: INVESTIGATION-import-dead-token.md). Identity-

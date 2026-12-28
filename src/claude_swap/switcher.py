@@ -3468,9 +3468,9 @@ class ClaudeAccountSwitcher:
         self, account_num: str, email: str, org_uuid: str, refused_fp: str | None
     ) -> None:
         """Strike the slot in the usage store for a stored login the token
-        endpoint refused, so every surface sees "re-login needed" and
-        auto-switch passes over the slot, whichever caller asked for the
-        refresh and however long the stored access token still has to run.
+        endpoint refused: auto-switch passes over the slot at once ("re-login
+        needed" waits for a second refusal if it has a reading), whoever asked
+        for the refresh and however long the access token still has to run.
 
         Only while the slot still stores the refused login, and not while a
         session runs in its profile: that claude rotates its own copy, so a
@@ -7772,14 +7772,14 @@ class ClaudeAccountSwitcher:
         return slot in cleared
 
     def _slot_token_dead(self, num: str, email: str) -> bool:
-        """Is this slot quarantined as refresh-token-dead, right now?
+        """Has this slot's stored login been refused as refresh-token-dead?
 
-        The same question :meth:`_entry_token_dead` answers for the collectors,
-        reachable from a caller that has only a slot number — `cswap import`'s
-        auto-heal, which must agree with them: the heal exists to release a
-        quarantine the collectors imposed, so a different verdict means the
-        remedy the "re-login may be needed" message names silently does
-        nothing.
+        The question :meth:`_entry_token_dead` answers for the collectors,
+        reachable from a caller that has only a slot number: `cswap login`,
+        `cswap switch` and `cswap import`'s auto-heal. It answers True after one
+        refusal, also while the collectors still doubt that one. It must cover
+        every quarantine they impose, or the remedy the "re-login may be
+        needed" message names silently does nothing.
 
         In particular the ACTIVE slot has two stored sources, and a strike may
         be bound to either (see :meth:`_entry_token_dead`). Comparing only the
@@ -10113,6 +10113,8 @@ class ClaudeAccountSwitcher:
             return False
         identity = (email, account["organizationUuid"])
         row = self._usage_store.entries({account_num: identity})[account_num]
+        # Without the reading: one refusal is enough here.
+        row = dataclasses.replace(row, fetched_at=None)
         if row.token_dead(stored_fp=fingerprint):
             return False
         return True

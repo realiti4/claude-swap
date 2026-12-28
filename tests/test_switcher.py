@@ -17630,9 +17630,12 @@ class TestActiveReloginRecovery:
             data["refreshToken"] = f"rt-{name}"
         return json.dumps({"claudeAiOauth": data})
 
-    def _quarantined(self, temp_home, monkeypatch, old, *, fingerprint=True):
+    def _quarantined(
+        self, temp_home, monkeypatch, old, *, fingerprint=True, reading=False
+    ):
         """Slot 1 is the active account and ``old`` (live and backup) was
-        refused. Returns the switcher and one mock per endpoint."""
+        refused. With ``reading`` the row had usage first, so the one refusal
+        is still doubted. Returns the switcher and one mock per endpoint."""
         (temp_home / ".claude.json").write_text(json.dumps({"oauthAccount": {
             "emailAddress": self.EMAIL, "accountUuid": self.UUID,
             "organizationUuid": self.ORG,
@@ -17648,6 +17651,15 @@ class TestActiveReloginRecovery:
         })
         s._write_account_credentials("1", self.EMAIL, old)
         s._write_credentials(old)
+        if reading:
+            claims = s._usage_store.reserve(
+                ["1"], self.IDENT, respect_plans=False
+            )
+            s._usage_store.record(
+                {"1": FetchRecord(usage=self.USAGE)}, self.IDENT, claims
+            )
+            stale = s._usage_store.clock() + 600  # claimable again
+            s._usage_store.clock = lambda: stale
         claims = s._usage_store.reserve(["1"], self.IDENT, respect_plans=False)
         s._usage_store.record(
             {"1": FetchRecord(
@@ -17702,6 +17714,20 @@ class TestActiveReloginRecovery:
         # Ownership is settled and the backup saved before the usage request.
         assert [c[0] for c in net.mock_calls] == ["profile", "usage"]
         net.profile.assert_called_once_with("at-new")
+
+    def test_one_refusal_never_blocks_a_new_login(
+        self, temp_home: Path, monkeypatch
+    ):
+        old = self._cred("old", 7200)
+        s, _ = self._quarantined(temp_home, monkeypatch, old, reading=True)
+        assert self._row(s).auth_dead_strikes == 1
+        assert not self._row(s).token_dead()  # premise: still doubted
+
+        new = self._cred("new")
+        s._write_credentials(new)  # Claude Code's /login
+        self._collect(s)
+
+        assert s._read_account_credentials("1", self.EMAIL) == new
 
     def test_no_attempt_inside_the_backoff(self, temp_home: Path, monkeypatch):
         from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
