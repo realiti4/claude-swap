@@ -1062,6 +1062,21 @@ class UsageStore:
                 mutator(num, rows[num])
             self._write_rows(rows)
 
+    def relocate(self, old: str, new: str) -> None:
+        """Exchange the rows of slots ``old`` and ``new``; either may have
+        none. Rows are keyed by slot number, so a renumbered account needs its
+        reading, poll plan, backoff and attempts moved with it."""
+        with self._lock():
+            rows = self._read_rows()
+            old_row, new_row = rows.pop(old, None), rows.pop(new, None)
+            if old_row is None and new_row is None:
+                return
+            if old_row is not None:
+                rows[new] = old_row
+            if new_row is not None:
+                rows[old] = new_row
+            self._write_rows(rows)
+
     def claim(
         self, nums: Iterable[str], identities: dict[str, Identity]
     ) -> dict[str, str]:

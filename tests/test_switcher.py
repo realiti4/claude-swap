@@ -7843,6 +7843,57 @@ _TWO_ORGS = {"1": ("a", "me@x.com", "org-one"), "2": ("b", "me@x.com", "org-two"
 _TWO = {"1": ("a", "a@x.com", ""), "2": ("b", "b@x.com", "")}
 
 
+class TestUsageRowsFollowTheRoster:
+    """A renumbered account keeps its usage row."""
+
+    @pytest.mark.parametrize("command, args, new", [
+        ("swap_accounts", ("1", "2"), "2"),
+        ("move_account", ("1", "5"), "5"),
+    ])
+    def test_a_renumbered_account_keeps_its_reading_and_backoff(
+        self, temp_home, command, args, new
+    ):
+        switcher = _managing(_TWO)
+        store = switcher._usage_store
+        usage = {"five_hour": {"pct": 30.0}}
+        old = {"1": ("a@x.com", "")}
+        store.record({"1": FetchRecord(usage=usage)}, old)
+        store.record({"1": FetchRecord(error="http-429", retry_after_s=600)}, old)
+
+        getattr(switcher, command)(*args)
+
+        moved = {new: ("a@x.com", "")}
+        assert store.reserve([new], moved, respect_plans=False) == {}
+        assert store.entries(moved)[new].last_good == usage
+
+    def test_an_add_that_moves_an_account_takes_the_row_and_lifts_the_strike(
+        self, temp_home
+    ):
+        switcher = _managing({"1": ("a", "a@x.com", "")})
+        store = switcher._usage_store
+        usage = {"five_hour": {"pct": 30.0}}
+        old = {"1": ("a@x.com", "")}
+        store.record({"1": FetchRecord(usage=usage)}, old)
+        store.record({"1": FetchRecord(error="invalid_grant")}, old)
+
+        switcher.add_account_from_token("sk-ant-oat01-new", "a@x.com", slot=5)
+
+        entry = store.entries({"5": ("a@x.com", "")})["5"]
+        assert entry.last_good == usage
+        assert not entry.token_dead()
+
+    def test_a_failed_row_move_does_not_fail_the_move(self, temp_home, caplog):
+        switcher = _managing(_TWO)
+
+        with patch.object(
+            switcher._usage_store, "relocate", side_effect=OSError("disk full")
+        ):
+            switcher.move_account("1", "5")
+
+        assert "5" in _rows(switcher)
+        assert "Usage row 1 -> 5 not moved: disk full" in caplog.text
+
+
 class TestAccountListUnderTheLock:
     """remove and add-token decide and write from one read, made under the lock."""
 
@@ -8648,8 +8699,9 @@ class TestAddAfterTheListIsWritten:
         self, temp_home, capsys, failing
     ):
         switcher = _move_onto(temp_home, "another-email")
+        # The mark is on the slot the account leaves; it goes where it goes.
         switcher._usage_store.record(
-            {"2": FetchRecord(error="invalid_grant")}, {"2": ("a@x.com", "")}
+            {"1": FetchRecord(error="invalid_grant")}, {"1": ("a@x.com", "")}
         )
         owner = switcher if failing == "_prune_mappings" else switcher._usage_store
 

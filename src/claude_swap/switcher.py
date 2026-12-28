@@ -1799,6 +1799,8 @@ class ClaudeAccountSwitcher:
             )
             raise
 
+        self._move_usage_row(num_a, num_b)
+
         # Post-commit cleanup, all best-effort: the records already reference
         # the new keys only. A failure here leaks a stale file, never a wrong
         # read — logged loudly because a stale key under a freed slot would
@@ -2151,6 +2153,14 @@ class ClaudeAccountSwitcher:
         )
         return max(99, max_slot)
 
+    def _move_usage_row(self, old: str, new: str) -> None:
+        """Carry a renumbered account's usage row to its new slot. Called once
+        the account list names the new slot, so a failure is only logged."""
+        try:
+            self._usage_store.relocate(old, new)
+        except Exception as e:
+            self._logger.warning(f"Usage row {old} -> {new} not moved: {e}")
+
     def _relocate_locked(self, num_src: str, target: str) -> None:
         """Move one account from ``num_src`` to the empty slot ``target``.
 
@@ -2251,6 +2261,8 @@ class ClaudeAccountSwitcher:
             except Exception as e:
                 self._logger.error(f"Cleanup after failed move incomplete: {e}")
             raise
+
+        self._move_usage_row(num_src, target)
 
         # Post-commit: clear the old keys, best effort — the records now
         # reference the target slot only. _delete_account_files drops the
@@ -5960,6 +5972,9 @@ class ClaudeAccountSwitcher:
                 self._logger.error(
                     f"Directory mappings of {displaced[1]} not removed: {e}"
                 )
+        # Before the clear: the new login lifts a strike the moved row carries.
+        if migrate_from:
+            self._move_usage_row(migrate_from, num)
         try:
             self._usage_store.clear_dead_token(
                 [num], {num: (email, record["organizationUuid"])}

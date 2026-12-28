@@ -935,6 +935,26 @@ class TestIdentityGuard:
         assert store.entries(IDENT)["2"].last_good == USAGE
 
 
+class TestRelocate:
+    def test_rows_trade_places(self, store):
+        store.record(
+            {"1": FetchRecord(usage=USAGE), "2": FetchRecord(error="timeout")}, IDENT
+        )
+        store.relocate("1", "2")
+        swapped = {"1": IDENT["2"], "2": IDENT["1"]}
+        entries = store.entries(swapped)
+        assert entries["1"].consecutive_failures == 1
+        assert entries["2"].last_good == USAGE
+
+    def test_one_row_moves_and_no_row_writes_nothing(self, store):
+        store.relocate("1", "3")
+        assert not store.path.exists()
+        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
+        store.relocate("1", "3")
+        assert store.entries({"3": IDENT["1"]})["3"].last_good == USAGE
+        assert store.entries(IDENT)["1"] == UsageEntry()
+
+
 class TestClaims:
     def test_claim_marks_in_flight(self, store, clock):
         claims = store.claim(["1"], IDENT)
