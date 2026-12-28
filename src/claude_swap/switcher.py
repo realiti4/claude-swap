@@ -23,6 +23,7 @@ from claude_swap.exceptions import (
     ClaudeSwitchError,
     ConfigError,
     CredentialReadError,
+    CredentialWriteError,
     LockError,
     SessionError,
     SignInError,
@@ -245,6 +246,10 @@ ERROR_NOTES = {
     "stash-unreadable": (
         "this slot's stashed successor is unreadable — unlock the keychain "
         "or fix the file, then retry; `cswap unclaimed` inspects it"
+    ),
+    "stash-write-failed": (
+        "a refreshed login set aside for this slot could not be written "
+        "back; fix the storage failure, then retry"
     ),
     "foreign-lineage": (
         "this slot's stored login is confirmed another account's: log in to "
@@ -1587,6 +1592,12 @@ class ClaudeAccountSwitcher:
                 f"so whether Account-{account_num} has a newer login waiting "
                 "cannot be told. Nothing was changed. Retry once they are "
                 "readable again, or see `cswap unclaimed`."
+            ) from e
+        except CredentialWriteError as e:
+            raise ConfigError(
+                f"A login set aside for Account-{account_num} by an earlier "
+                "refresh could not be saved to it. Nothing was changed. Fix "
+                "the storage failure, then retry."
             ) from e
         return adopted or creds
 
@@ -3081,6 +3092,9 @@ class ClaudeAccountSwitcher:
         """Body of ``consume_backup_grant``; caller holds the consume lock."""
         from claude_swap.session import (
             is_session_stale,
+            mark_session_stale,
+            profile_is_quiescent,
+            read_config_dir_credentials,
             read_session_credentials,
             session_dir_for,
             session_identity_drifted,
@@ -3129,6 +3143,18 @@ class ClaudeAccountSwitcher:
                         "deferring the refresh.", account_num, exc_info=True,
                     )
                     return oauth.RefreshOutcome(None, "stash-unreadable")
+                except CredentialWriteError:
+                    # Distinct from the read failure above: the successor
+                    # IS readable, it just could not be written
+                    # back to the store. A keychain-unlock remedy would be
+                    # the wrong advice here: the fault is the write, not
+                    # the read.
+                    self._logger.info(
+                        "Account %s's set-aside successor could not be "
+                        "written back; deferring the refresh.",
+                        account_num, exc_info=True,
+                    )
+                    return oauth.RefreshOutcome(None, "stash-write-failed")
                 if adopted_creds is not None:
                     current = adopted_creds
                 if not current:
@@ -3333,6 +3359,7 @@ class ClaudeAccountSwitcher:
             self._logger.warning(note, account_num)
 
         outcome_creds = result.credentials
+        slot_took_successor = False
         try:
             try:
                 with FileLock(self.lock_file):
@@ -3382,6 +3409,7 @@ class ClaudeAccountSwitcher:
                         self._write_account_credentials(
                             account_num, email, result.credentials
                         )
+                        slot_took_successor = True
                         self._logger.info(
                             "Refresh for account %s saved its successor (%s).",
                             account_num,
@@ -3426,6 +3454,50 @@ class ClaudeAccountSwitcher:
                     "storage failure, then `cswap login %s` if the slot "
                     "strikes.", account_num, account_num, exc_info=True,
                 )
+        finally:
+            # Neither the slot nor the stash holds the successor, which only
+            # an interrupt leaves behind: set it aside on the way out.
+            if not (slot_took_successor or stashed_reason):
+                try:
+                    stash_successor(
+                        "consume-gate-interrupted",
+                        "Account %s's refresh grant was consumed but an "
+                        "interrupt raced the persist; successor stashed for "
+                        "the next pass.",
+                    )
+                except BaseException:
+                    # A second interrupt must not replace the first.
+                    self._logger.error(
+                        "Account %s's consumed successor could not be "
+                        "stashed before an interrupt propagated. Run `cswap "
+                        "login %s` if the slot strikes.",
+                        account_num, account_num, exc_info=True,
+                    )
+            # The slot missed the successor, and `setup_session` checks a
+            # profile for reuse before the gate that would adopt it.
+            if not slot_took_successor:
+                fault = None
+                try:
+                    sdir = session_dir_for(self.backup_dir, account_num, email)
+                    unmarked = (
+                        oauth.credential_fingerprint(result.credentials)
+                        != consumed_fp
+                        and profile_is_quiescent(sdir)
+                        and oauth.credential_fingerprint(
+                            read_config_dir_credentials(
+                                str(sdir), strict_keychain=True
+                            )
+                        ) == consumed_fp
+                        and not mark_session_stale(sdir)
+                    )
+                except Exception as e:
+                    unmarked, fault = True, e
+                if unmarked:
+                    self._logger.error(
+                        "Account %s's session profile could not be marked "
+                        "stale; it may be reused on a spent grant.",
+                        account_num, exc_info=fault,
+                    )
         if stashed_reason in _DEMOTING_STASH_REASONS:
             # The successor is parked, not persisted: the slot still holds the
             # generation whose grant we just spent. Callers read `error is
@@ -3687,7 +3759,13 @@ class ClaudeAccountSwitcher:
             # cannot raise past its own store write. Open-coding the split
             # here made this one call site safe and left the other two — the
             # resync and the post-POST persist — carrying the defect.
-            self._write_account_credentials(account_num, email, creds)
+            try:
+                self._write_account_credentials(account_num, email, creds)
+            except Exception as e:
+                raise CredentialWriteError(
+                    f"account {account_num}'s stashed successor could not be "
+                    "written back; it stays stashed"
+                ) from e
             # Housekeeping, and non-fatal for the same reason: the slot is
             # advanced, so a raise would report a failed refresh for a
             # credential the store holds. A stale row is retried next pass or
