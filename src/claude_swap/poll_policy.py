@@ -106,6 +106,12 @@ CANDIDATE_MAX_INTERVAL_S = 600.0
 # forward.
 EXHAUSTED_INTERVAL_S = 600.0
 
+# The usage endpoint answers 403 with this kind for a slot whose organization
+# has no plan to read. Asking every few minutes draws a few 403s and then an
+# hour-long 429 on the same token, so such a row backs off for a day.
+NO_PLAN_ERROR = "oauth_not_allowed_for_organization"
+NO_PLAN_BACKOFF_S = 86_400.0
+
 # An account whose binding (max) pct moved at least this much between polls
 # is being consumed somewhere (this machine, another PC, session mode) →
 # tighten; an unmoved one backs off toward its ceiling. Urgent mode reads the
@@ -115,6 +121,13 @@ MOVEMENT_DELTA_PCT = 1.0
 # ±fraction applied to each scheduled interval so independent processes
 # (watch + menu bar + auto) drift apart instead of fetching in lockstep.
 JITTER_FRAC = 0.1
+
+# Cap on fetch attempts per identity per trailing hour, on top of every cadence
+# and backoff rule, so no caller can push a burst past what the endpoint admits
+# (30 from a rested identity, see the module docstring). The steady cadence
+# stays well under it.
+ATTEMPTS_PER_HOUR_MAX = 28
+ATTEMPT_WINDOW_S = 3600.0
 
 # Reaction to a 429 with ``Retry-After: 0`` (the saturated-window edge):
 # probe at most every 5 minutes (≤12/hour) so aging-out — up to ~30/hour —

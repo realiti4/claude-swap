@@ -12,6 +12,7 @@ import math
 from datetime import datetime, timezone
 
 from claude_swap import oauth, pace, subscription
+from claude_swap.exceptions import SwitchError, TargetSlotError
 from claude_swap.models import AccountPolicy
 from claude_swap.poll_policy import parse_reset_ts
 
@@ -455,7 +456,9 @@ def account_row(
 
 def error_envelope(exc: Exception) -> dict:
     """The structured error payload emitted on a handled ClaudeSwitchError."""
+    # ``error.type`` is a contract: a TargetSlotError stays the SwitchError it is.
+    kind = SwitchError if isinstance(exc, TargetSlotError) else type(exc)
     return {
         "schemaVersion": SCHEMA_VERSION,
-        "error": {"type": type(exc).__name__, "message": str(exc)},
+        "error": {"type": kind.__name__, "message": str(exc)},
     }
