@@ -1554,9 +1554,9 @@ class SessionManager:
                     self._logger.warning(
                         f"Could not remove the login in {session_dir}: {e}"
                     )
-                # A login that could not be removed is still there. A marked
-                # profile's login is not taken for this account's.
-                mark_session_stale(session_dir)
+                    # The login is still there. A marked profile's login is
+                    # not saved as this account's stored login.
+                    mark_session_stale(session_dir)
                 raise SessionError(
                     f"Session profile for Account-{account_num} ({email}) failed "
                     f"validation. Log in with that account and re-add it: "

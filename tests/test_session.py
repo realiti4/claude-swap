@@ -6582,6 +6582,21 @@ class TestAConsumedGrantIsNotSpentOnAProfileThatWonBootstrap:
         )
         assert session_mod.is_session_stale(session_dir)
 
+        # Storing a new login for the slot invalidates the profile once more.
+        # A setup token has no expiresAt, so any login would read as newer.
+        data = seeded_switcher._get_sequence_data()
+        data["accounts"][ACCOUNT_NUM]["organizationUuid"] = ""
+        seeded_switcher._write_json(seeded_switcher.sequence_file, data)
+        seeded_switcher.add_account_from_token("sk-ant-oat01-new", email=ACCOUNT_EMAIL)
+
+        assert "sk-ant-oat01-new" in seeded_switcher.read_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        assert (
+            seeded_switcher._session_profile_ahead(ACCOUNT_NUM, ACCOUNT_EMAIL, "")
+            is None
+        )
+
     def test_a_failed_persist_does_not_seed_the_profile_from_a_spent_grant(
         self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch
     ):

@@ -3980,19 +3980,24 @@ class ClaudeAccountSwitcher:
         The next `cswap run` fails the reuse check and re-bootstraps from
         backup; the bootstrap merges .claude.json, so the profile's own
         projects/history survive. Used when the backup changes under a profile
-        (e.g. --import --force) or a seeded one fails validation.
+        (e.g. --import --force) or a seeded one fails validation. The profile is
+        left marked stale when its Keychain item could not be deleted.
         """
         from claude_swap.session import (
             clear_session_stale,
             delete_macos_keychain_entry,
+            mark_session_stale,
         )
 
         session_dir = self._session_dir(account_num, email)
         if not session_dir.exists():
             return
-        delete_macos_keychain_entry(session_dir)
+        item_gone = delete_macos_keychain_entry(session_dir)
         (session_dir / ".credentials.json").unlink(missing_ok=True)
-        clear_session_stale(session_dir)
+        if item_gone:
+            clear_session_stale(session_dir)
+        else:
+            mark_session_stale(session_dir)
         self._logger.info(
             f"Invalidated session credentials for account {account_num}"
         )
