@@ -1824,7 +1824,9 @@ class ClaudeAccountSwitcher:
         self._discard_staging(staging)
         # After the cleanup: this can wait for the usage lock, and an interrupt
         # during that wait must leave no old copy behind.
-        self._move_usage_row(num_a, num_b)
+        self._move_usage_row(
+            num_a, num_b, {num_a: (email_b, org_b), num_b: (email_a, org_a)}
+        )
 
         self._logger.info(
             f"Swapped slots: {num_a} ({email_a}) <-> {num_b} ({email_b})"
@@ -2154,11 +2156,13 @@ class ClaudeAccountSwitcher:
         )
         return max(99, max_slot)
 
-    def _move_usage_row(self, old: str, new: str) -> None:
+    def _move_usage_row(
+        self, old: str, new: str, identities: dict[str, tuple[str, str]]
+    ) -> None:
         """Carry a renumbered account's usage row to its new slot. Called once
         the account list names the new slot, so a failure is only logged."""
         try:
-            self._usage_store.relocate(old, new)
+            self._usage_store.relocate(old, new, identities)
         except Exception as e:
             self._logger.warning(f"Usage row {old} -> {new} not moved: {e}")
 
@@ -2283,7 +2287,7 @@ class ClaudeAccountSwitcher:
             # that stale material, not this account's history.
             self._store.delete_previous_backup(target, email)
         # After the cleanup, as in the swap.
-        self._move_usage_row(num_src, target)
+        self._move_usage_row(num_src, target, {target: (email, org_uuid)})
 
         self._logger.info(f"Moved slot: {num_src} ({email}) -> {target}")
 
@@ -5973,13 +5977,12 @@ class ClaudeAccountSwitcher:
                 self._logger.error(
                     f"Directory mappings of {displaced[1]} not removed: {e}"
                 )
+        identities = {num: (email, record["organizationUuid"])}
         # Before the clear: the new login lifts a strike the moved row carries.
         if migrate_from:
-            self._move_usage_row(migrate_from, num)
+            self._move_usage_row(migrate_from, num, identities)
         try:
-            self._usage_store.clear_dead_token(
-                [num], {num: (email, record["organizationUuid"])}
-            )
+            self._usage_store.clear_dead_token([num], identities)
         except Exception as e:
             self._logger.error(f"Could not clear slot {num}'s re-login mark: {e}")
             try:

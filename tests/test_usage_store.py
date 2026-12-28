@@ -940,19 +940,33 @@ class TestRelocate:
         store.record(
             {"1": FetchRecord(usage=USAGE), "2": FetchRecord(error="timeout")}, IDENT
         )
-        store.relocate("1", "2")
         swapped = {"1": IDENT["2"], "2": IDENT["1"]}
+        store.relocate("1", "2", swapped)
         entries = store.entries(swapped)
         assert entries["1"].consecutive_failures == 1
         assert entries["2"].last_good == USAGE
 
     def test_one_row_moves_and_no_row_writes_nothing(self, store):
-        store.relocate("1", "3")
+        moved = {"3": IDENT["1"]}
+        store.relocate("1", "3", moved)
         assert not store.path.exists()
         store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
-        store.relocate("1", "3")
-        assert store.entries({"3": IDENT["1"]})["3"].last_good == USAGE
+        store.relocate("1", "3", moved)
+        assert store.entries(moved)["3"].last_good == USAGE
         assert store.entries(IDENT)["1"] == UsageEntry()
+
+    def test_rows_claimed_under_the_new_numbers_stay(self, store, clock):
+        store.record({num: FetchRecord(usage=USAGE) for num in IDENT}, IDENT)
+        swapped = {"1": IDENT["2"], "2": IDENT["1"]}
+        store.reserve(["1", "2"], swapped, respect_plans=False)
+        store.relocate("1", "2", swapped)
+        entries = store.entries(swapped)
+        assert entries["1"].claimed(clock.now) and entries["2"].claimed(clock.now)
+
+    def test_an_account_row_already_under_its_number_stays(self, store):
+        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
+        store.relocate("5", "1", {"1": IDENT["1"]})
+        assert store.entries(IDENT)["1"].last_good == USAGE
 
 
 class TestClaims:

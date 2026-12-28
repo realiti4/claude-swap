@@ -899,14 +899,12 @@ class UsageStore:
     """The ``cache/usage.json`` table. All writes go read-modify-write under
     ``cache/.usage.lock``; reads are lock-free (writes are atomic replaces).
 
-    Every method but :meth:`relocate` takes the caller's current
-    ``identities`` map (slot number → ``(email, organizationUuid)``) and only
-    ever touches rows for those slots: a row whose stored identity differs is
-    invisible to reads and replaced on write, so slot reuse never serves the
-    previous account's usage. Rows for slots outside the map are left alone
-    (callers like ``--status`` operate on a single slot). :meth:`relocate`
-    moves rows by slot number with no identity check; the guard applies when
-    a moved row is next read.
+    Every method takes the caller's current ``identities`` map (slot number →
+    ``(email, organizationUuid)``) and only ever touches rows for those slots:
+    a row whose stored identity differs is invisible to reads and replaced on
+    write, so slot reuse never serves the previous account's usage. Rows for
+    slots outside the map are left alone (callers like ``--status`` operate
+    on a single slot).
     """
 
     def __init__(self, cache_dir: Path, clock: Callable[[], float] = time.time):
@@ -1064,19 +1062,26 @@ class UsageStore:
                 mutator(num, rows[num])
             self._write_rows(rows)
 
-    def relocate(self, old: str, new: str) -> None:
-        """Exchange the rows of slots ``old`` and ``new``; either may have
-        none. Rows are keyed by slot number, so a renumbered account needs its
-        reading, poll plan, backoff and attempts moved with it."""
+    def relocate(
+        self, old: str, new: str, identities: dict[str, Identity]
+    ) -> None:
+        """Bring renumbered accounts' rows (reading, poll plan, backoff and
+        attempts) to their numbers, ``old`` or ``new``. ``identities`` is the
+        map after the renumber. A number that holds no row of its account
+        takes the other number's row, if that one is the account's."""
         with self._lock():
             rows = self._read_rows()
-            old_row, new_row = rows.pop(old, None), rows.pop(new, None)
-            if old_row is None and new_row is None:
+            sources = {
+                num: source
+                for num, source in ((old, new), (new, old))
+                if num in identities
+                and not self._matches(rows.get(num), identities[num])
+                and self._matches(rows.get(source), identities[num])
+            }
+            if not sources:
                 return
-            if old_row is not None:
-                rows[new] = old_row
-            if new_row is not None:
-                rows[old] = new_row
+            # Every source is taken out before any is put in: a swap crosses.
+            rows.update({num: rows.pop(source) for num, source in sources.items()})
             self._write_rows(rows)
 
     def claim(
