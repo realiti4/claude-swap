@@ -2191,9 +2191,8 @@ class TestAStampFromAClockSetBack:
         self._write_ahead(clock, lambda: store.record(
             {"1": FetchRecord(usage=USAGE)}, IDENT,
             plans={"1": (clock.now + 360, 360.0)}))
-        entry = store.entries(IDENT)["1"]
-        assert entry.decision_value() is None
         assert store.reserve(["1"], IDENT, respect_plans=True)
+        assert store.entries(IDENT)["1"].decision_value() is None
 
     def test_a_backoff_and_a_hold_are_dropped(self, store, clock):
         def write():
