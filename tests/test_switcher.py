@@ -5893,6 +5893,8 @@ class TestPerformSwitchPostDisplay:
             patch.object(switcher, "_write_account_config", side_effect=write_cfg),
             patch.object(switcher, "_read_credentials", side_effect=read_live),
             patch.object(switcher, "_write_credentials", side_effect=write_live),
+            # The double is one live store: no login stands beside it.
+            patch.object(switcher, "_keep_unserved_login", return_value=False),
         ]
         for p in patches:
             p.start()
