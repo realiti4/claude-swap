@@ -89,16 +89,16 @@ _logger = logging.getLogger("claude-swap")
 # the wrong one is how a cause needing a human hides behind one that clears
 # itself. store-unmirrored and invalid_client stay until somebody unsets an env
 # var or fixes a client registration, stash-unreadable until they unlock a
-# keychain, fix a mode, or purge the row, live-store-unreadable until they
-# unlock a keychain or fix a file, live-store-current until they log in to that
-# account in Claude Code and store its login, stash-write-failed until they fix
-# the storage failure, and foreign-lineage until a login to the slot's own
-# account replaces the stored one (or this process ends, the verdict being in
-# memory); consume-busy is gone by the next pass. stash-unreadable,
-# live-store-current, stash-write-failed and foreign-lineage are per-SLOT rather
-# than global, which costs nothing here: this message is only ever emitted when
-# NO candidate freshened, so naming the real cause of a slot that had one beats
-# "(network?)".
+# keychain, fix a mode, or purge the row, stash-write-failed until they fix the
+# storage failure, and foreign-lineage until a login to the slot's own account
+# replaces the stored one (or this process ends, the verdict being in memory);
+# consume-busy is gone by the next pass. stash-unreadable, stash-write-failed
+# and foreign-lineage are per-SLOT rather than global, which costs nothing
+# here: this message is only ever emitted when NO candidate freshened, so
+# naming the real cause of a slot that had one beats "(network?)".
+# live-store-unreadable stays until somebody unlocks a keychain or fixes a
+# file, and live-store-current, per-SLOT too, until a login to that account is
+# stored in its slot.
 _SYSTEMIC_MESSAGES = {
     "store-unmirrored": "CLAUDE_SECURESTORAGE_CONFIG_DIR is set — unset it or "
                         "run cswap from a normal shell",
