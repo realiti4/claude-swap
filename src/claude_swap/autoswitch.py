@@ -2238,6 +2238,11 @@ class AutoSwitchEngine:
         `_left_account_recovered` and shared with the leaves-nothing retry in
         `_rank` so the two cannot disagree.
 
+        ALSO RELEASED for a `consume-first` move, `recovered` or not, after a
+        switch onto a week with no reset reported (`landedUnreported`), once the
+        account left is known to reset more than `RECOVERY_HYSTERESIS_S` sooner
+        than the active one.
+
         THE LEAVES-NOTHING RELEASE IS NOT HERE. It used to be, and it was
         rewritten twice for the same reason both times: this function cannot
         see the gates that decide. `lastSwitchFrom` is rewritten only by a
@@ -2756,8 +2761,7 @@ class AutoSwitchEngine:
         # a proactive move picks the eligible account whose weekly window
         # resets soonest, since its unused weekly quota is lost first.
         weekly_first = settings.strategy == "weekly-first"
-        # consume-first ranks by soonest weekly reset; a proactive (below-
-        # threshold) target must reset strictly sooner than where we are.
+        # consume-first ranks by soonest weekly reset.
         active_reset_ts = (
             _seven_day_reset_ts(usage.get(current), now) if consume_first else None
         )
