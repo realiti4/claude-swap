@@ -707,8 +707,8 @@ class ClaudeAccountSwitcher:
         self._probe_verdicts: dict[
             tuple[str, str, str, str, str, str], bool
         ] = {}
-        # The profile answered for a live login, by refresh-token fingerprint
-        # (_save_unplaced_login).
+        # The profile answered for a live login that had to be placed, by
+        # refresh-token fingerprint, so that it is asked once.
         self._login_owners: dict[str | None, dict] = {}
         # Fingerprints already logged by `_log_ignored_degraded_login`.
         self._ignored_logins: set[str | None] = set()
@@ -7424,6 +7424,16 @@ class ClaudeAccountSwitcher:
             if profile is None:
                 return None
             self._login_owners[fingerprint] = profile
+        num = self._resync_named_slot(live, profile)
+        if num is None:
+            return None
+        email = self.account_identity(num)["email"]
+        stored = self._read_account_credentials(num, email)
+        return num if oauth.credential_fingerprint(stored) == fingerprint else None
+
+    def _resync_named_slot(self, live: str, profile: dict) -> str | None:
+        """Resync the slot of the account ``profile`` names to the login
+        ``live``, asking nothing; that slot, or None when no slot has it."""
         data = self._get_sequence_data() or {}
         owner = self._slot_for_login_ids(
             data, profile["uuid"], profile.get("organizationUuid") or ""
@@ -7443,14 +7453,14 @@ class ClaudeAccountSwitcher:
         if num is None:
             return None
         own = self.account_identity(num)
+        fingerprint = oauth.credential_fingerprint(live)
         self._probe_verdicts[
             self._lineage_key(num, own["email"], fingerprint)
         ] = True
         self._resync_rotated_backup(
             num, own["email"], own["organizationUuid"], live
         )
-        stored = self._read_account_credentials(num, own["email"])
-        return num if oauth.credential_fingerprint(stored) == fingerprint else None
+        return num
 
     def _resync_rotated_backup(
         self, account_num: str, email: str, org_uuid: str, creds: str
@@ -7477,11 +7487,13 @@ class ClaudeAccountSwitcher:
         forbidden), while the access token is known-fresh (the usage
         endpoint just accepted it). Definitive verdicts are memoized per
         lineage so a persistent drift state doesn't re-probe every pass.
+        A login the oracle gives another account is never stored here; the
+        slot of that account is resynced to it (:meth:`_resync_named_slot`).
 
         :meth:`_save_active_login` calls this before any usage request, for a
         quarantined slot's new login. The probe is then that token's first
         request, and a refused one leaves the backup alone like any other
-        unresolved probe. :meth:`_save_unplaced_login` calls this with the
+        unresolved probe. :meth:`_resync_named_slot` calls this with the
         verdict already recorded, so nothing is asked here.
 
         Best-effort: any failure (lock contention, read error, login
@@ -7506,10 +7518,8 @@ class ClaudeAccountSwitcher:
             verdict = self._probe_verdicts.get(
                 self._lineage_key(account_num, email, fp)
             )
-            if verdict is False:
-                return  # known-foreign lineage; already warned
             if verdict is not True:
-                resolved = oauth.fetch_oauth_profile(
+                resolved = self._login_owners.get(fp) or oauth.fetch_oauth_profile(
                     oauth.extract_access_token(creds) or ""
                 )
                 if resolved is None:
@@ -7537,6 +7547,11 @@ class ClaudeAccountSwitcher:
                     self._lineage_key(account_num, email, fp)
                 ] = match
                 if not match:
+                    # Another account's login: its slot takes it, from this
+                    # answer on every pass until it is stored.
+                    self._login_owners[fp] = resolved
+                    if self._resync_named_slot(creds, resolved) is not None:
+                        return
                     key = (account_num, email, "resync")
                     if key not in self._provenance_warned:
                         self._provenance_warned.add(key)

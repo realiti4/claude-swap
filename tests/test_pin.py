@@ -1478,7 +1478,7 @@ def test_a_dry_run_saves_no_login(temp_home, lookups):
     lookups.assert_not_called()
 
 
-@pytest.mark.parametrize("config", ["d"], ids=["unmanaged-name"])
+@pytest.mark.parametrize("config", ["d", "a"], ids=["unmanaged-name", "managed"])
 def test_a_renewal_of_a_saved_login_is_saved_too(temp_home, lookups, config):
     machine = signed_in(config)
     usage_pass(machine)
@@ -1489,6 +1489,26 @@ def test_a_renewal_of_a_saved_login_is_saved_too(temp_home, lookups, config):
     usage_pass(machine)
 
     assert machine.holders(RENEWED) == "3"
+
+
+@pytest.mark.parametrize("struck", [False, True], ids=["working", "struck"])
+def test_a_login_the_config_gives_another_account_is_saved_in_its_own(
+    temp_home, lookups, struck
+):
+    machine = signed_in("a")
+    if struck:
+        strike(machine, "c")
+    before = machine.backup("1")
+
+    usage_pass(machine)
+
+    assert machine.holders(NEW) == "3"
+    assert machine.backup("1") == before
+    assert machine.s._get_sequence_data()["activeAccountNumber"] == 1
+    machine.later()
+    entry = usage_pass(machine)["3"]
+    assert (entry.sentinel, entry.auth_dead_strikes) == (None, 0)
+    assert lookups.call_count == 1
 
 
 def test_a_login_whose_ids_name_another_account_is_saved_in_its_own(
@@ -1530,9 +1550,11 @@ def test_a_failed_lookup_is_asked_again(temp_home, lookups):
     assert machine.holders(NEW) == "3"
 
 
-@pytest.mark.parametrize("config", ["d"], ids=["unmanaged-name"])
+@pytest.mark.parametrize(
+    "config, later", [("d", "d"), ("a", "a"), ("d", "a")],
+    ids=["unmanaged-name", "managed", "named-since"])
 def test_a_login_that_could_not_be_saved_is_saved_later_with_no_request(
-    temp_home, lookups, config
+    temp_home, lookups, config, later
 ):
     machine = signed_in(config)
     with patch("claude_swap.switcher.claude_credentials_lock",
@@ -1540,6 +1562,7 @@ def test_a_login_that_could_not_be_saved_is_saved_later_with_no_request(
         usage_pass(machine)
     assert machine.holders(NEW) == ""
 
+    machine.name_in_config(later)
     machine.later()
     usage_pass(machine)
 
