@@ -59,7 +59,8 @@ class CswapApp(App):
     ) -> None:
         super().__init__()
         self.switcher = switcher
-        self._start = start  # "dashboard" | "watch" (`cswap watch`)
+        # "dashboard" | "watch" (`cswap watch`) | "auto" (`cswap tui --auto`)
+        self._start = start
         self._detected = detected  # terminal background sensed pre-driver, or None
         self.source = SnapshotSource(switcher)
         self._store_only = False
@@ -72,8 +73,8 @@ class CswapApp(App):
         self._last_refresh_error = ""
         # The auto-switch lines, drawn as ticks on the status strip's bars
         # everywhere: the threshold on the 5h row, the weekly line (when
-        # set) on the 7d and per-model rows. Missing/invalid settings fall
-        # back to the default.
+        # set) on the 7d and per-model rows. An account's own threshold goes
+        # before the global one. Missing/invalid settings fall back to the default.
         try:
             loaded = load_settings(switcher.backup_dir)
             self.threshold_pct: float | None = loaded.threshold
@@ -98,6 +99,9 @@ class CswapApp(App):
         if self._start == "watch":
             # Stacked over the dashboard so Esc lands there, not on exit.
             self.push_screen(WatchScreen())
+        elif self._start == "auto":
+            # Only `cswap tui --auto` goes LIVE; the menu route stays dry-run.
+            self.push_screen(AutoScreen(start_live=True))
         self.set_interval(self.POLL_INTERVAL_S, self._tick)
         self.set_interval(1.0, self._update_refresh_status)
         self._tick()
@@ -317,24 +321,33 @@ class CswapApp(App):
             partial(self.switcher.set_account_disabled, number, target),
         )
 
-    def confirm_remove(self, number: str, email: str) -> None:
+    def confirm_remove(self, acc: AccountSnapshot) -> None:
+        """``acc`` is the account as the picked line showed it."""
+        number = acc.number
         desktop_note = self.switcher.desktop_removal_note(number)
         self.push_screen(
             ConfirmModal(
-                f"Remove account {number} ({email})?\n\n"
+                f"Remove account {number} ({acc.email} [{acc.display_tag}])?\n\n"
                 "Its stored credentials and config backup are deleted."
                 + (f"\n\n{desktop_note}" if desktop_note else ""),
                 title="Remove account",
                 yes_label="Remove",
             ),
-            partial(self._on_remove_confirm, number),
+            partial(self._on_remove_confirm, number, acc.row),
         )
 
-    def _on_remove_confirm(self, number: str, confirmed: bool | None) -> None:
+    def _on_remove_confirm(
+        self, number: str, shown: dict, confirmed: bool | None
+    ) -> None:
         if confirmed:
             self._start_action(
                 f"Remove account {number}",
-                partial(self.switcher.remove_account, number, assume_yes=True),
+                partial(
+                    self.switcher.remove_account,
+                    number,
+                    assume_yes=True,
+                    shown=shown,
+                ),
             )
 
     def action_add_current(self) -> None:
@@ -384,14 +397,25 @@ class CswapApp(App):
         if self.busy:
             self.notify("Another action is still running", severity="warning")
             return
+        error: Exception | None = None
         try:
             with self.suspend():
-                result = run_action(self.switcher.login_account)
+                # Caught in here: ``suspend`` takes the terminal back only
+                # when its body returns.
+                try:
+                    result = run_action(self.switcher.login_account)
+                except Exception as exc:
+                    error = exc
         except SuspendNotSupported:
             self.notify(
                 "This terminal cannot be handed over. Run: cswap login",
                 severity="warning",
             )
+            return
+        if error is not None:
+            # The other actions run in a worker, and on_worker_state_changed
+            # reports what it raised. Raised here, it would end the app.
+            self.notify(f"Action failed: {error}", severity="error")
             return
         self._action_done("Sign in to another account", result, True)
 
@@ -401,6 +425,14 @@ class CswapApp(App):
     def _on_token_form(self, form: TokenForm | None) -> None:
         if form is None:
             return
+        if form.slot is not None and self.snapshot is None:
+            # Nothing has shown yet what the slot holds.
+            self.notify(
+                "The account list is still loading. Try again in a moment.",
+                severity="warning",
+            )
+            return
+        occupant = self._shown_row(str(form.slot))
         run = partial(
             self._start_action,
             "Add account from token",
@@ -410,14 +442,15 @@ class CswapApp(App):
                 email=form.email,
                 slot=form.slot,
                 assume_yes=True,
+                # A slot with no occupant was taken as free: checked as free.
+                shown=None if form.slot is None else occupant or {},
             ),
             show_output=True,
         )
-        occupant = self._slot_occupant(form.slot)
         if occupant is not None:
             self.push_screen(
                 ConfirmModal(
-                    f"Slot {form.slot} is occupied by {occupant}. Overwrite?",
+                    f"Slot {form.slot} is occupied by {occupant['email']}. Overwrite?",
                     title="Overwrite slot",
                     yes_label="Overwrite",
                 ),
@@ -426,13 +459,10 @@ class CswapApp(App):
         else:
             run()
 
-    def _slot_occupant(self, slot: int | None) -> str | None:
-        if slot is None or self.snapshot is None:
-            return None
-        for acc in self.snapshot.accounts:
-            if acc.number == str(slot):
-                return acc.email
-        return None
+    def _shown_row(self, number: str) -> dict | None:
+        """The row the screen shows for slot ``number``, None without one."""
+        accounts = self.snapshot.accounts if self.snapshot else ()
+        return next((a.row for a in accounts if a.number == number), None)
 
     # -- navigation -------------------------------------------------------------
 

@@ -298,6 +298,9 @@ class TestCliShouldProbe:
         # Both spellings exec claude, which takes over the terminal.
         assert appearance.cli_should_probe([verb, "2"], colors_enabled=True) is False
 
+    def test_pin_never_probes(self):
+        assert appearance.cli_should_probe(["pin", "2"], colors_enabled=True) is False
+
     def test_json_flag_never_probes(self):
         # --json must stay machine-readable; the OSC query can't precede it.
         assert appearance.cli_should_probe(["list", "--json"], colors_enabled=True) is False

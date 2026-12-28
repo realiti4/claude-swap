@@ -8,6 +8,7 @@ import ipaddress
 import json
 import os
 import shutil
+import signal
 import socket
 import sys
 import tempfile
@@ -501,6 +502,8 @@ def _isolate_real_home(request, tmp_path_factory, monkeypatch):
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     monkeypatch.delenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", raising=False)
     monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    # A pinned session exports it, and it decides an API call's certificate.
+    monkeypatch.delenv("CSWAP_PIN_PORT", raising=False)
     # The menu bar's wrapper .app lives in /Applications, outside $HOME, and
     # launch_agent.uninstall() deletes it: on a developer's Mac the real one
     # may be the very app drawing the menu bar while the suite runs.
@@ -817,6 +820,15 @@ def real_open_no_redirect(monkeypatch):
     monkeypatch.setattr(_oauth, "open_no_redirect", _real_open_no_redirect)
     yield
     _oauth._no_redirect_opener.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def _restore_signal_handlers():
+    """``cswap auto`` run in this process leaves its handlers behind."""
+    saved = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+    yield
+    for signum, handler in saved.items():
+        signal.signal(signum, handler)
 
 
 @pytest.fixture(autouse=True)
