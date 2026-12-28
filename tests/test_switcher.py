@@ -34,7 +34,12 @@ from claude_swap.exceptions import (
     ValidationError,
 )
 from claude_swap.locking import FileLock
-from claude_swap.usage_store import FetchRecord, UsageEntry, UsageStore
+from claude_swap.usage_store import (
+    STALE_OK_S,
+    FetchRecord,
+    UsageEntry,
+    UsageStore,
+)
 from claude_swap.macos_keychain import KeychainError
 from claude_swap.models import Platform, normalize_alias
 from claude_swap.paths import (
@@ -9854,23 +9859,33 @@ class TestUsageAwareSwitch:
 
         assert s._get_sequence_data()["activeAccountNumber"] == 3
 
-    def test_best_counts_no_window_past_its_reset(self, temp_home: Path):
+    @pytest.mark.parametrize("strategy", ["best", "next-available"])
+    def test_a_window_past_its_reset_counts_as_unused(
+        self, temp_home: Path, strategy: str
+    ):
         s = self._setup(temp_home)
         self._seed(s, 1, "a@example.com")
         self._seed(s, 2, "b@example.com")
+        self._seed(s, 3, "c@example.com")
         self._make_live(temp_home, "a@example.com", 1)
 
-        ended = self._usage(100)
-        ended["five_hour"]["resets_at"] = "2020-01-01T00:00:00Z"
+        past = "2020-01-01T00:00:00Z"
+        week_full, five_ended = self._usage(50), self._usage(100)
+        week_full["five_hour"]["resets_at"] = past
+        week_full["seven_day"]["pct"] = 100.0
+        five_ended["five_hour"]["resets_at"] = past
         entries = {
             "1": UsageEntry(last_good=self._usage(50), age_s=0.0),
-            "2": UsageEntry(last_good=ended, age_s=0.0),
+            "2": UsageEntry(
+                last_good=week_full, age_s=STALE_OK_S + 60, trust_extended=True
+            ),
+            "3": UsageEntry(last_good=five_ended, age_s=0.0),
         }
         with patch.object(s, "_collect_usage_entries", return_value=entries), \
              patch.object(s, "list_accounts"):
-            s.switch(strategy="best")
+            s.switch(strategy=strategy)
 
-        assert s._get_sequence_data()["activeAccountNumber"] == 2
+        assert s._get_sequence_data()["activeAccountNumber"] == 3
 
     def test_best_stays_when_current_is_already_best(self, temp_home: Path, capsys):
         """Regression: strategy "best" must NOT move you onto a worse account when you

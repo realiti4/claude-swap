@@ -1872,7 +1872,8 @@ class AutoSwitchEngine:
                     )
                 }
             )
-            if not _active_reading_blind(entries.get(current), self.clock()):
+            read_at = self.clock()
+            if not _active_reading_blind(entries.get(current), read_at):
                 # Another surface read the active account while this tick
                 # ran. The reason to leave is gone; the next tick decides on
                 # the new reading.
@@ -1884,7 +1885,7 @@ class AutoSwitchEngine:
                     )
                 )
                 return TickOutcome.NO_ACTION
-            usage = self._ranking_usage(entries)
+            usage = {n: e.ranking_value(read_at) for n, e in entries.items()}
             headroom = _headroom_by_account(usage, self._models)
             active_headroom = headroom.get(current)
 
@@ -1926,10 +1927,10 @@ class AutoSwitchEngine:
             entries = self.switcher.usage_entries_by_account(
                 fetch={current, *candidates}
             )
-            usage = self._ranking_usage(entries)
+            decided_now = self.clock()
+            usage = {n: e.ranking_value(decided_now) for n, e in entries.items()}
             headroom = _headroom_by_account(usage, self._models)
             active_headroom = headroom.get(current)
-            decided_now = self.clock()
             ordered, any_known, active_reset_ts = _rank(
                 trigger=trigger,
                 consume_first=consume_first,
@@ -2032,7 +2033,7 @@ class AutoSwitchEngine:
                 )
                 return TickOutcome.BLOCKED
             self._blocked_wait_long = True
-            earliest = self._earliest_recovery(entries)
+            earliest = self._earliest_recovery(usage)
             if earliest is not None:
                 self._sleep_until_ts = earliest.timestamp() + RESET_SLACK_S
             self._emit(
@@ -3061,7 +3062,7 @@ class AutoSwitchEngine:
             # nomination preserves a valid future plan under the store lock.
             scheduled=not stale_candidate_plan,
         )
-        usage = self._ranking_usage(entries)
+        usage = {num: entry.ranking_value(now) for num, entry in entries.items()}
 
         active_value = usage.get(current)
         active_headroom = oauth.account_headroom(
@@ -3114,19 +3115,10 @@ class AutoSwitchEngine:
             entries = self.switcher.usage_entries_by_account(
                 fetch=escalation_fetch
             )
-            usage = self._ranking_usage(entries)
+            usage = {num: entry.ranking_value(now) for num, entry in entries.items()}
 
         headroom = _headroom_by_account(usage, self._models)
         return entries, usage, headroom
-
-    def _ranking_usage(
-        self, entries: Mapping[str, UsageEntry]
-    ) -> dict[str, dict | str | None]:
-        now = self.clock()
-        return {
-            num: entry.ranking_value(now, self._models)
-            for num, entry in entries.items()
-        }
 
     def _perform(
         self,
@@ -3313,7 +3305,7 @@ class AutoSwitchEngine:
             )
 
     def _earliest_recovery(
-        self, entries: Mapping[str, UsageEntry]
+        self, usage: dict[str, dict | str | None]
     ) -> datetime | None:
         """Earliest moment any account becomes usable again (UTC), or None
         when that moment can't be proven.
@@ -3326,19 +3318,12 @@ class AutoSwitchEngine:
         reset time at all could recover at any moment, so it makes the whole
         answer unprovable: return None and let the bounded blocked-cadence
         fallback re-check, rather than sleeping toward another account's
-        later known reset.
-
-        Read from the stored figures, so a full window already past its reset
-        counts as unprovable too, as does an account whose ended windows leave
-        nothing to rank it on."""
+        later known reset."""
         earliest: float | None = None
         now = self.clock()
-        for entry in entries.values():
-            value = entry.decision_value()
+        for value in usage.values():
             if not isinstance(value, dict):
                 continue
-            if entry.ranking_value(now, self._models) is None:
-                return None
             blocked = [
                 resets_at
                 for _, pct, resets_at in oauth.relevant_windows(value, self._models)

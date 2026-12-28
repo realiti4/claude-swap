@@ -125,41 +125,27 @@ class TestRankingValue:
     ENDED = "1970-01-01T00:00:00Z"
     AHEAD = "2030-01-01T00:00:00Z"
 
-    def _ranked(self, reading, *, age_s=0.0, models=()):
-        entry = UsageEntry(last_good=reading, age_s=age_s, trust_extended=True)
-        return entry.ranking_value(self.NOW, models)
+    def _ranked(self, reading):
+        entry = UsageEntry(
+            last_good=reading, age_s=STALE_OK_S + 1, trust_extended=True
+        )
+        return entry.ranking_value(self.NOW)
 
-    def _reading(self, five, seven, **more):
-        return {
-            "five_hour": {"pct": 100.0, "resets_at": five},
-            "seven_day": {"pct": 20.0, "resets_at": seven},
-            **more,
-        }
-
-    def test_an_ended_window_does_not_count(self):
+    def test_an_ended_window_counts_as_unused(self):
         scoped = {"name": "Fable", "pct": 100.0, "resets_at": self.ENDED}
-        reading = self._reading(self.ENDED, self.AHEAD, scoped=[scoped])
-        ranked = self._ranked(reading, models=("fable",))
-        assert oauth.account_headroom(ranked, ("fable",)) == 80.0
-        assert ranked["scoped"][0]["name"] == "Fable"
+        reading = {
+            "five_hour": {"pct": 100.0, "resets_at": self.ENDED},
+            "seven_day": {"pct": 20.0, "resets_at": self.AHEAD},
+            "scoped": [scoped],
+        }
+        ranked = self._ranked(reading)
+        assert ranked["five_hour"]["pct"] == ranked["scoped"][0]["pct"] == 0.0
+        assert ranked["seven_day"]["pct"] == 20.0
         assert reading["five_hour"]["pct"] == scoped["pct"] == 100.0
 
-    def test_nothing_left_or_an_older_reading_is_unknown(self):
-        assert self._ranked(self._reading(self.ENDED, self.ENDED)) is None
-        older = self._reading(self.ENDED, self.AHEAD)
-        assert self._ranked(older, age_s=STALE_OK_S + 1) is None
-
-    def test_an_ended_refusal_is_no_ended_window(self):
-        reading = self._reading(
-            self.AHEAD, self.AHEAD, rejected={"resets_at": self.ENDED}
-        )
-        ranked = self._ranked(reading, age_s=STALE_OK_S + 1)
-        assert "rejected" not in ranked
-        assert oauth.account_headroom(ranked) == 0.0
-
-    def test_a_header_reading_stays_known_once_its_week_ends(self):
-        reading = self._reading(self.AHEAD, self.ENDED, source="headers")
-        assert oauth.account_headroom(self._ranked(reading)) == 0.0
+    def test_a_reading_that_was_only_an_ended_refusal_is_unknown(self):
+        reading = {"rejected": {"resets_at": self.ENDED}}
+        assert oauth.account_headroom(self._ranked(reading)) is None
 
 
 class TestExtendedTrust:

@@ -356,7 +356,7 @@ class TestStrategyBehaviour:
         monkeypatch.setattr(
             s,
             "_usage_by_account",
-            lambda models: {"1": {"five_hour": {"pct": 100.0}}, "2": USAGE_API_KEY},
+            lambda: {"1": {"five_hour": {"pct": 100.0}}, "2": USAGE_API_KEY},
         )
         target, _ = s._select_best_switchable("1")
         assert target is None
