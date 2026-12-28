@@ -5087,6 +5087,53 @@ class TestConsumeFirstStrategy:
         reasons = [e.reason for e in h.events if isinstance(e, NoSwitchEvent)]
         assert reasons == ["reset-unknown"]
 
+    @pytest.mark.parametrize(
+        "second,third_reset,lands_on",
+        [
+            (_usage7(0, 0), _R_LATEST, 2),
+            (_usage7(0, 0), _R_SOON, 3),            # a known sooner reset first
+            (_usage7(0, 10), _R_LATEST, 1),         # used, reset unknown
+            (_usage7(0, 0, _R_PAST), _R_LATEST, 1),
+            ({"five_hour": {"pct": 0}}, _R_LATEST, 1),
+        ],
+    )
+    def test_an_unused_week_with_no_reset_is_taken_after_the_known_ones(
+        self, temp_home, second, third_reset, lands_on
+    ):
+        h = self._harness(temp_home)
+        h.tick_with_usage({
+            "1": _usage7(20, 20, _R_LATER),
+            "2": second,
+            "3": _usage7(10, 10, third_reset),
+        })
+        assert h.active_number() == lands_on
+
+    def test_unused_weeks_are_entered_one_at_a_time(self, temp_home):
+        h = self._harness(temp_home)
+        unused = _usage7(0, 0)
+        active = _usage7(20, 20, _R_SOON)
+        reported = _usage7(5, 5, _R_LATER)
+        walk = []
+        for second in (unused, unused, reported, reported):
+            h.tick_with_usage({"1": active, "2": second, "3": unused})
+            walk.append(h.active_number())
+            h.clock.advance(h.settings.cooldown_seconds + 1)
+        # Held on 2 until it reports, then back to the sooner reset, then 3.
+        assert walk == [2, 2, 1, 3]
+
+    def test_reset_jitter_does_not_lift_the_no_return_bar(self, temp_home):
+        h = self._harness(temp_home)
+        early = _usage7(20, 20, "2024-01-05T00:00:00Z")
+        late = _usage7(5, 5, "2024-01-05T00:00:00.400000Z")
+        spent = _usage7(100, 100, _R_LATEST)
+        h.tick_with_usage({"1": early, "2": _usage7(0, 0), "3": spent})
+        assert h.active_number() == 2
+        # 2 reports the same reset as 1, a fraction of a second either side.
+        for first, second in ((early, late), (late, early)):
+            h.clock.advance(h.settings.cooldown_seconds + 1)
+            h.tick_with_usage({"1": first, "2": second, "3": spent})
+            assert h.active_number() == 2
+
     def _two_phase_tick(
         self, h: EngineHarness, stored: dict, fresh: dict
     ) -> tuple[TickOutcome, list[set]]:
