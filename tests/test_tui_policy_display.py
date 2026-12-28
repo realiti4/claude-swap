@@ -109,6 +109,28 @@ class TestThresholdBadge:
         assert "60%" in row
 
 
+class TestWeeklyCapBadge:
+    """``cap N%``, and ``at cap N%`` once a weekly window has reached it."""
+
+    @pytest.mark.parametrize(
+        ("entry", "at_cap"),
+        [
+            (make_entry(95.0, 89.0), False),  # the 5h window never counts
+            (make_entry(10.0, 90.0), True),
+            (make_entry(10.0, 5.0, scoped=[("Fable", 90.0)]), True),
+        ],
+        ids=["below", "7d", "model"],
+    )
+    def test_both_rows_show_the_cap_after_the_threshold(self, entry, at_cap):
+        acc = with_policy(
+            make_account(2, entry=entry), threshold=75.0, weekly_cap=90.0
+        )
+        for row in (card(acc).splitlines()[0], mini(acc)):
+            assert ("  at cap 90%" if at_cap else "  cap 90%") in row
+            assert ("at cap" in row) is at_cap
+            assert row.index("th 75%") < row.index("cap 90%")
+
+
 class TestUnpolicedAccountsRenderExactlyAsBefore:
     """The negative half, and the reason this file has goldens.
 
