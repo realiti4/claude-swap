@@ -1828,6 +1828,9 @@ class _FakeEngine:
         self.settings = dataclasses.replace(self.settings, threshold=threshold)
         self.applied_thresholds.append(threshold)
 
+    def apply_strategy(self, strategy: str) -> None:
+        self.settings = dataclasses.replace(self.settings, strategy=strategy)
+
     def wake(self) -> None:
         self.wakes += 1
 
@@ -2040,6 +2043,43 @@ class TestAutoScreen:
             screen.action_threshold_step(-60.0)
             await pilot.pause()
             assert screen._settings.threshold == 40.0  # spec's lower bound
+
+    async def test_strategy_key_is_session_only(self, tmp_path, fake_engine):
+        import json as _json
+
+        from textual.widgets import Static
+
+        from claude_swap.settings import AUTOSWITCH_STRATEGIES
+
+        # The last of the tuple, so the first press has to wrap.
+        configured = AUTOSWITCH_STRATEGIES[-1]
+        saved = _json.dumps({
+            "schemaVersion": 1, "autoswitch": {"strategy": configured},
+        })
+        (tmp_path / "settings.json").write_text(saved)
+        fake = FakeSwitcher(
+            [make_account(1, active=True), make_account(2)], tmp_path
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            summary = app.screen.query_one("#auto-summary", Static)
+            engine = fake_engine.instances[0]
+            assert f"90% · {configured} · poll" in summary.render().plain
+            for presses, strategy in enumerate(AUTOSWITCH_STRATEGIES, start=1):
+                await pilot.press("s")
+                await pilot.pause()
+                mark = "" if strategy == configured else " (session)"
+                assert f"90% · {strategy}{mark} · poll" in summary.render().plain
+                assert engine.settings.strategy == strategy
+                assert engine.wakes == presses
+            await pilot.press("s")
+            await pilot.press("l")
+            await pilot.pause()
+            await pilot.press("y")
+            await settle(pilot)
+            assert fake_engine.instances[1].settings.strategy == AUTOSWITCH_STRATEGIES[0]
+            assert (tmp_path / "settings.json").read_text() == saved
 
     async def test_candidates_ranked_by_headroom(self, tmp_path, fake_engine):
         fake = FakeSwitcher(

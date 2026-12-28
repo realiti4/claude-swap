@@ -4,7 +4,7 @@ Reference for `cswap auto`, and for the menu bar's auto-switch, which runs the s
 
 ## Strategies
 
-Set with `--strategy`, or `cswap config set autoswitch.strategy`.
+Set with `--strategy`, or `cswap config set autoswitch.strategy`. In the TUI's auto-switch view, `s` changes it for that session.
 
 - `best` (default) stays put until the active account nears its limit, then moves to the account with the most quota left.
 - `weekly-first` switches at the same lines as `best`, with the same landing rules and hysteresis margin, but among the accounts that qualify it lands on the one whose **weekly window resets soonest** (most quota left breaks ties), so weekly quota that would otherwise expire unused gets spent first. Its at-limit and failover escapes, and the all-over-the-lines case, rank by quota left exactly as `best` does.
