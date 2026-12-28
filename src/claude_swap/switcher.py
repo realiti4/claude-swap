@@ -7609,9 +7609,14 @@ class ClaudeAccountSwitcher:
         # Claude Code's own lock protocol, owner or not).
         if is_active:
             # A read-only switcher cannot renew a refused token, so it does
-            # not ask with it again.
-            if self._read_only and rejected_fp and (
-                rejected_fp == oauth.access_token_fingerprint(creds)
+            # not ask with it again, unless _fetch_active_usage would not
+            # renew it either and has its own answer.
+            if (
+                self._read_only
+                and rejected_fp
+                and rejected_fp == oauth.access_token_fingerprint(creds)
+                and not self._active_read_degraded
+                and not os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR")
             ):
                 return FetchRecord(sentinel=USAGE_TOKEN_EXPIRED)
             return self._fetch_active_usage(
@@ -7649,7 +7654,7 @@ class ClaudeAccountSwitcher:
             )
             session_creds = None
             has_live_session = False
-        if session_creds and not has_live_session and not self._read_only:
+        if session_creds and not has_live_session:
             # The session has exited, so its family is nobody's to rotate but
             # the store's: adopt the profile head into the backup (which is a
             # consumed generation until then) and take the idle path below,
@@ -7664,8 +7669,16 @@ class ClaudeAccountSwitcher:
             # a grant the profile may already have consumed (invalid_grant,
             # and a healthy slot struck), or rotate a family that a claude
             # behind the unreadable record still owns.
+            # A read-only switcher adopts nothing: its profile serves only
+            # where it is ahead of the backup, else the backup does.
             try:
-                adopted = self._adopt_session_credential(str(num), email, org_uuid)
+                if self._read_only:
+                    ahead = self._session_profile_ahead(str(num), email, org_uuid)
+                    adopted = None if ahead else False
+                else:
+                    adopted = self._adopt_session_credential(
+                        str(num), email, org_uuid
+                    )
             except LockError:
                 adopted = None
             except Exception as e:

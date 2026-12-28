@@ -80,7 +80,7 @@ This behaviour is recent and still changing; Claude Code's [changelog](https://g
 
 ## Dry run
 
-A dry run (`cswap auto --dry-run`) never switches and never changes a login or the account list; it still asks usage and caches the answers, and shows an expired or refused token as expired instead of renewing it.
+A dry run (`cswap auto --dry-run`) never switches and never changes a login or the account list; it still asks usage and caches the answers, and shows an expired or refused token as expired instead of renewing it. It may therefore report a switch that a live run would not make, because the live run renews the token and stays.
 
 ## Cron and systemd timers
 

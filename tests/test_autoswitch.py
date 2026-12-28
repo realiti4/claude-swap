@@ -49,6 +49,7 @@ from claude_swap.menubar import should_surface_engine_error
 from claude_swap.usage_store import BACKOFF_CAP_S, FetchRecord, UsageEntry
 from claude_swap.models import Platform
 from claude_swap.process_detection import ClaudeSession
+from claude_swap.session import mark_session_stale
 from claude_swap.settings import AutoSwitchSettings, settings_path
 from claude_swap.switcher import ClaudeAccountSwitcher
 
@@ -10179,11 +10180,13 @@ class TestADryRunWritesNoLogin:
         h.engine = h._make_engine(dry_run=True)
         return h
 
-    def _session(self, h: EngineHarness, num: str, email: str) -> None:
-        """A `cswap run` profile that has exited with a newer login."""
+    def _session(
+        self, h: EngineHarness, num: str, email: str, login: str = _NEWER
+    ) -> None:
+        """A `cswap run` profile that has exited, by default with a newer login."""
         session_dir = h.switcher._session_dir(num, email)
         session_dir.mkdir(parents=True)
-        (session_dir / ".credentials.json").write_text(self._NEWER)
+        (session_dir / ".credentials.json").write_text(login)
         (session_dir / ".claude.json").write_text(json.dumps({
             "oauthAccount": {"emailAddress": email, "accountUuid": f"uuid-{num}"},
         }))
@@ -10257,15 +10260,41 @@ class TestADryRunWritesNoLogin:
         h.switcher._write_json(h.switcher.sequence_file, data)
         before = self._logins(h)
 
-        with self._server() as posted:
+        asked: list[str] = []
+
+        with self._server(asked=asked) as posted:
             assert h.engine.tick() is not TickOutcome.ERROR
 
         assert self._logins(h) == before
         assert posted == []
+        assert "sk-newer" in asked  # slot 3 is asked with its profile
         entry = h.switcher._usage_store.entries(
             {"1": ("a@example.com", "")}
         )["1"]
         assert entry.last_good["five_hour"]["pct"] == 95.0
+
+    def test_a_stale_session_profile_gives_way_to_the_backup(
+        self, temp_home: Path
+    ):
+        h = self._harness(temp_home)
+        h.seed(1, "a@example.com", expires_at=self._FRESH)
+        h.seed(2, "b@example.com", expires_at=self._FRESH)
+        h.make_live("a@example.com", 1)
+        self._session(h, "2", "b@example.com", json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-old", "refreshToken": "rt-old",
+            "expiresAt": self._EXPIRED,
+        }}))
+        # A login stored while the session ran marked its profile stale.
+        assert mark_session_stale(h.switcher._session_dir("2", "b@example.com"))
+        before = self._logins(h)
+
+        with self._server() as posted:
+            entry = h.switcher.usage_entries_by_account()["2"]
+
+        assert self._logins(h) == before
+        assert posted == []
+        assert entry.sentinel is None
+        assert entry.last_good["five_hour"]["pct"] == 10.0
 
     @pytest.mark.parametrize("rejected", [False, True], ids=["expired", "rejected"])
     def test_an_expired_active_login_stays_as_it_is(
@@ -10307,37 +10336,46 @@ class TestADryRunWritesNoLogin:
     @pytest.mark.parametrize(
         "degraded", [True, False], ids=["keychain", "redirected-store"]
     )
+    @pytest.mark.parametrize("refused", [False, True], ids=["expired", "refused"])
     def test_an_unrenewable_login_is_not_called_expired(
-        self, temp_home: Path, monkeypatch, degraded: bool
+        self, temp_home: Path, monkeypatch, degraded: bool, refused: bool
     ):
         h = self._harness(temp_home)
         h.seed(1, "a@example.com")
         h.make_live("a@example.com", 1)
-        stale = json.dumps({"claudeAiOauth": {
+        login = json.dumps({"claudeAiOauth": {
             "accessToken": "sk-1", "refreshToken": "rt-1",
-            "expiresAt": self._EXPIRED,
+            "expiresAt": self._FRESH if refused else self._EXPIRED,
         }})
-        # degraded: the Keychain read failed and the plaintext fallback answered.
+        read = [ActiveCredentials(login, False, False)]
         monkeypatch.setattr(
-            h.switcher._store, "_read_active_credentials",
-            lambda: ActiveCredentials(stale, False, degraded),
+            h.switcher._store, "_read_active_credentials", lambda: read[0]
         )
-        if not degraded:
-            monkeypatch.setenv(
-                "CLAUDE_SECURESTORAGE_CONFIG_DIR", str(temp_home / ".claude")
-            )
         before = self._logins(h)
 
-        with self._server() as posted:
+        with self._server(rejected="sk-1") as posted:
+            if refused:
+                # A clean pass stamps the refused token on the row.
+                h.switcher.usage_entries_by_account()
+                h.clock.now += 3600
+            # degraded: the Keychain read failed and the fallback file answered.
+            if degraded:
+                read[0] = ActiveCredentials(login, False, True)
+            else:
+                monkeypatch.setenv(
+                    "CLAUDE_SECURESTORAGE_CONFIG_DIR", str(temp_home / ".claude")
+                )
             # A fetching pass: one that fetches nothing never reads why.
             entry = h.switcher.usage_entries_by_account()["1"]
 
         assert self._logins(h) == before
         assert posted == []
-        if degraded:
-            assert entry.sentinel == USAGE_KEYCHAIN_UNAVAILABLE
-        else:
+        if not degraded:
             assert entry.last_error == "store-unmirrored"
+        elif refused:
+            assert entry.last_error == "http-401"
+        else:
+            assert entry.sentinel == USAGE_KEYCHAIN_UNAVAILABLE
 
     def test_a_login_no_backup_holds_is_asked_whose_it_is(self, temp_home: Path):
         """Its own account's login: the usage is cached, and neither the
