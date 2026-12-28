@@ -127,6 +127,9 @@ FRESHEN_BUFFER_MS = 10 * 60 * 1000
 MAX_SLEEP_S = poll_policy.EXHAUSTED_INTERVAL_S
 NO_RESET_FALLBACK_S = 300.0
 
+# How often a sleep looks for a usage store written by another process.
+STORE_CHECK_S = 5.0
+
 # Idle-hold cap (elapsed, not ticks — the hold itself slows the cadence to
 # NO_RESET_FALLBACK_S): an owned-and-expired token normally means Claude Code
 # is idle and will self-heal on next use, but a *dead* refresh token with an
@@ -3451,6 +3454,43 @@ class AutoSwitchEngine:
         except Exception:
             return delay
 
+    def _full_active(self) -> str | None:
+        """The active slot if its stored reading has no headroom left."""
+        try:
+            num = self.switcher.current_account_number()
+            entry = self.switcher.usage_entries_by_account(fetch=set()).get(num)
+            if entry is None:
+                return None
+            left = oauth.account_headroom(entry.decision_value(), self._models)
+        except Exception:
+            return None  # best effort: the sleep then runs its length
+        return num if left is not None and left <= 0 else None
+
+    def _sleep(self, delay: float) -> None:
+        """Wait ``delay`` seconds, or until woken, or until the store shows the
+        active account full. One already full as the sleep begins does not end
+        it: the tick has decided on that."""
+
+        def written() -> int | None:
+            try:
+                return self.switcher._usage_store.path.stat().st_mtime_ns
+            except OSError:
+                return None
+
+        stamp = written()  # before the read, so no write falls between them
+        full = self._full_active()
+        # Counted down rather than timed, so a stubbed wait still ends the sleep.
+        while delay > 0:
+            if self._wake.wait(min(delay, STORE_CHECK_S)):
+                return
+            delay -= STORE_CHECK_S
+            if (new := written()) == stamp:
+                continue
+            stamp = new
+            was, full = full, self._full_active()
+            if full not in (None, was):
+                return
+
     def run_loop(self) -> int:
         """Tick forever (until :meth:`stop`); a failing tick never kills it.
 
@@ -3492,7 +3532,7 @@ class AutoSwitchEngine:
                     delay = self.settings.interval_seconds * (
                         0.9 + 0.2 * random.random()
                     )
-                self._wake.wait(delay)
+                self._sleep(delay)
         except Exception:
             failed = True
             raise
