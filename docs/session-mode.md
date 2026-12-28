@@ -86,7 +86,7 @@ A bare `cswap run` in a directory with no mapping also starts plain `claude` on 
 
 A session refreshes its own copy of the account's token while it runs. After it exits, cswap captures the refreshed login back into the account's stored backup before a switch, swap, move or usage check uses it, so the two do not drift apart.
 
-When a new stored login replaces the profile's, a profile login that may be the only copy is first saved to `cswap unclaimed`: one that is dated or ends later than the stored one, or another account's that no slot stores. A login that cannot be saved stays in the profile and `cswap run` stops until that is fixed.
+When a new stored login replaces the profile's, a profile login that may be the only copy is first saved to `cswap unclaimed`: one that no slot stores and that is dated or ends later than the login stored for its account, or whose account has none stored. A login that cannot be saved stays in the profile and `cswap run` stops until that is fixed. A login that cannot be read does not stop the run, which starts from the stored one.
 
 While a session is running, switching your default login onto the same account is allowed with a warning: two live copies of one login can invalidate each other. `cswap switch` refuses outright when the session has already refreshed past the stored backup, because activating that backup could only fail. Exit the session first, or pick another account.
 

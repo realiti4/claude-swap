@@ -1279,7 +1279,8 @@ class ClaudeAccountSwitcher:
                 self._logger.warning(
                     "Stored account %s's credential but could not invalidate "
                     "its session profile; marked it stale so the next run "
-                    "re-bootstraps.", account_num, exc_info=True,
+                    "re-bootstraps, or stops if the profile's login still "
+                    "cannot be copied or removed.", account_num, exc_info=True,
                 )
             else:
                 # Nothing recorded the superseded profile: the marker is what
@@ -3887,7 +3888,8 @@ class ClaudeAccountSwitcher:
         """Internal safety copies preserved at switch time (diagnostics only).
 
         Write-only storage: entries are created when a switch replaces live
-        credential bytes without storing them in the slot it leaves, and are
+        credential bytes without storing them in the slot it leaves, or a
+        session profile's login is set aside before it is dropped, and are
         never consumed automatically — recovery from any such state is the
         documented ``cswap login N``.
         """
@@ -3981,14 +3983,16 @@ class ClaudeAccountSwitcher:
         """Keep a safety copy (`cswap unclaimed`) of a session profile's login
         before it is dropped, where it may be the only one.
 
-        Of the slot's own account that is a login that ends or is dated later
-        than the stored one: a later sign-in can end sooner. Dates do not
-        order two accounts, so another account's login, or one whose account
-        cannot be read, is kept whatever its dates. A login some slot stores
-        needs no copy.
+        A login some slot stores needs no copy. Any other is compared with the
+        stored login of the account the profile names (email and organisation),
+        whatever slot holds it, and needs none unless it ends or is dated
+        later: a later sign-in can end sooner. With no such slot, nothing
+        stored there, or no identity to read, there is nothing to order it by,
+        so it is kept whatever its dates.
 
         Raises, and the caller must then delete nothing.
-        ``CredentialReadError``: the profile's own login cannot be read.
+        ``CredentialReadError``: the profile's Keychain item cannot be read. A
+        credentials file that cannot be read counts as absent.
         ``CredentialWriteError``: the stored login cannot be read, so no copy
         can be decided on, or the copy cannot be listed. Any other failure to
         make the copy passes through.
@@ -3996,20 +4000,27 @@ class ClaudeAccountSwitcher:
         from claude_swap.session import (
             read_config_dir_credentials,
             read_session_identity,
-            session_identity_drifted,
         )
 
         login = read_config_dir_credentials(str(session_dir), strict_keychain=True)
         if not login or not self._has_oauth_token_pair(login):
             return
+        fingerprint = oauth.credential_fingerprint(login)
+        data = self._get_sequence_data() or {}
+        for num, account in data.get("accounts", {}).items():
+            stored, _ = self._read_account_credentials_ex(
+                num, account.get("email", "")
+            )
+            if oauth.credential_fingerprint(stored) == fingerprint:
+                return
         identity = read_session_identity(session_dir)
-        org_uuid = self.account_identity(account_num)["organizationUuid"]
-        if identity and not session_identity_drifted(session_dir, email, org_uuid):
-            stored, unreadable = self._read_account_credentials_ex(account_num, email)
+        owner = identity and self._find_account_slot(data, *identity)
+        if owner:
+            stored, unreadable = self._read_account_credentials_ex(owner, identity[0])
             if unreadable:
                 raise CredentialWriteError(
-                    f"Account-{account_num}'s stored login cannot be read, so "
-                    "the session profile's login cannot be compared with it."
+                    f"Account-{owner}'s stored login cannot be read, so the "
+                    "session profile's login cannot be compared with it."
                 )
             old, new = (oauth.extract_oauth_data(c) or {} for c in (login, stored))
             later = any(
@@ -4023,17 +4034,11 @@ class ClaudeAccountSwitcher:
                     ("refreshTokenExpiresAt", _LINEAGE_STAMP_JITTER_MS),
                 )
             )
-            if not later:
+            if stored and not later:
                 return
-        fingerprint = oauth.credential_fingerprint(login)
-        accounts = (self._get_sequence_data() or {}).get("accounts", {})
-        for num, account in accounts.items():
-            stored, _ = self._read_account_credentials_ex(
-                num, account.get("email", "")
-            )
-            if oauth.credential_fingerprint(stored) == fingerprint:
-                return
-        named_email, named_org = identity or (email, org_uuid)
+        named_email, named_org = identity or (
+            email, self.account_identity(account_num)["organizationUuid"]
+        )
         try:
             entry_id = self._store._write_unclaimed_credential(
                 login,

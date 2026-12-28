@@ -1467,19 +1467,23 @@ class SessionManager:
             self._resolve_expecting(account_num, identity)
             # Re-evaluate the marker under the lock, then re-check validity:
             # another `cswap run` may have bootstrapped while we waited.
+            login_unreadable = False
             if is_session_stale(session_dir) and profile_is_quiescent(session_dir):
                 try:
                     self.switcher._invalidate_session_credentials(account_num, email)
                 except CredentialReadError:
-                    pass  # unreadable, so no copy can be made: the run seeds over it
+                    login_unreadable = True  # no copy can be made: always seed over it
                 except (ClaudeSwitchError, OSError) as e:
                     raise SessionError(
                         f"Account-{account_num} ({email}): the login in its "
                         "session profile could not be copied or removed, so it "
                         f"was left there: {e}. Fix that and run this again."
                     ) from e
-                clear_session_stale(session_dir)
-            if self._is_session_valid(session_dir, email, org_uuid):
+                else:
+                    clear_session_stale(session_dir)
+            if not login_unreadable and self._is_session_valid(
+                session_dir, email, org_uuid
+            ):
                 # Valid, but possibly not on the generation WE just paid for.
                 # The consume above runs outside this lock (it POSTs), so a
                 # peer `cswap run` can bootstrap while we wait — and its
@@ -1531,6 +1535,8 @@ class SessionManager:
                         "and remove or repair them, then run this again."
                     )
             self._bootstrap(session_dir, account_num, email, org_uuid)
+            if login_unreadable:
+                clear_session_stale(session_dir)
             self._sync_sharing(session_dir, share, share_history)
 
             verdict = self._session_validity(session_dir, email, org_uuid)

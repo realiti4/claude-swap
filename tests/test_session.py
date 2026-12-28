@@ -3476,12 +3476,13 @@ _SESSION_ROW = (
 )
 
 
-def _signed_in_profile(switcher, login: str, config: str = CONFIG) -> Path:
-    """Account 2's profile holding ``login`` where Claude Code's own /login
-    leaves it: the Keychain item on macOS, else the credentials file."""
-    session_dir = session_dir_for(
-        switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
-    )
+def _signed_in_profile(
+    switcher, login: str, config: str = CONFIG,
+    num: str = ACCOUNT_NUM, email: str = ACCOUNT_EMAIL,
+) -> Path:
+    """A slot's profile (account 2's) holding ``login`` where Claude Code's own
+    /login leaves it: the Keychain item on macOS, else the credentials file."""
+    session_dir = session_dir_for(switcher.backup_dir, num, email)
     session_dir.mkdir(parents=True)
     (session_dir / ".claude.json").write_text(config)
     if Platform.detect() == Platform.MACOS:
@@ -3663,9 +3664,20 @@ class TestAProfileLoginIsSetAsideBeforeItIsDropped:
 
         assert _profile_item(session_dir) == _SESSION_LOGIN
 
+    @pytest.mark.parametrize("probe", ["logged-in-iff-seeded", "valid"])
     def test_an_unreadable_profile_login_does_not_stop_the_run(
-        self, switcher, monkeypatch, no_refresh
+        self, switcher, monkeypatch, no_refresh, probe
     ):
+        if probe == "valid":  # it also finds the login cswap cannot read
+            monkeypatch.setattr(
+                session_mod.subprocess, "run",
+                lambda *a, **k: SimpleNamespace(
+                    returncode=0, stderr="", stdout=json.dumps({
+                        "loggedIn": True, "authMethod": "claude.ai",
+                        "email": ACCOUNT_EMAIL, "orgId": ORG_UUID,
+                    }),
+                ),
+            )
         session_dir = _signed_in_profile(switcher, _SESSION_LOGIN)
         item = keychain_service_name(session_dir)
         read_item = macos_keychain.get_password
@@ -3693,6 +3705,64 @@ class TestAProfileLoginIsSetAsideBeforeItIsDropped:
         SessionManager(switcher).setup_session("2", share=False)
 
         assert (session_dir / ".credentials.json").read_text() == _RENEWED_LOGIN
+        assert not session_mod.is_session_stale(session_dir)
+
+    def test_a_login_of_a_slot_that_has_none_stored_is_kept(
+        self, switcher, no_refresh
+    ):
+        session_dir = _signed_in_profile(switcher, _SESSION_LOGIN)
+        switcher._delete_account_credentials_strict(ACCOUNT_NUM, ACCOUNT_EMAIL)
+        session_mod.mark_session_stale(session_dir)
+
+        with pytest.raises(SessionError, match="no stored credentials"):
+            SessionManager(switcher).setup_session("2", share=False)
+
+        assert _set_aside(switcher) == [_SESSION_ROW]
+
+    def test_the_same_email_under_another_organisation_is_another_account(
+        self, switcher
+    ):
+        """The slot is the personal account, the session signed in to the
+        organisation's."""
+        data = switcher._get_sequence_data()
+        data["accounts"][ACCOUNT_NUM]["organizationUuid"] = ""
+        switcher._write_json(switcher.sequence_file, data)
+        _signed_in_profile(switcher, _OTHER_LOGIN)
+
+        self._write(switcher)
+
+        assert _set_aside(switcher) == [
+            ("replaced-session-login", ACCOUNT_NUM, ACCOUNT_EMAIL, _OTHER_LOGIN)
+        ]
+
+    def test_a_swap_sets_no_slots_predecessor_aside(
+        self, seeded_switcher, monkeypatch
+    ):
+        monkeypatch.setattr(
+            Platform, "detect", classmethod(lambda cls: Platform.LINUX)
+        )
+        switcher = ClaudeAccountSwitcher()
+        other = "account1@example.com"
+        config = json.dumps({"oauthAccount": {
+            "emailAddress": other, "organizationUuid": "org-uuid-1",
+        }})
+        self._write(switcher)
+        switcher._write_account_credentials(
+            "1", other, _dated_login("rt-one-renewed", 8_000_000_000_000)
+        )
+        _signed_in_profile(switcher, _OLD_LOGIN)
+        _signed_in_profile(
+            switcher, _dated_login("rt-one-old", 6_000_000_000_000),
+            config, "1", other,
+        )
+
+        switcher.swap_accounts("1", "2")
+
+        assert _set_aside(switcher) == []
+        for num, email in (("1", ACCOUNT_EMAIL), ("2", other)):
+            profile = session_dir_for(switcher.backup_dir, num, email)
+            assert profile.is_dir()
+            assert not (profile / ".credentials.json").exists()
 
     def test_a_login_dropped_again_is_kept_once(self, switcher, monkeypatch):
         """An item that cannot be deleted is dropped again at a later write."""
