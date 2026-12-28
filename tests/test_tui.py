@@ -2512,17 +2512,23 @@ class TestAutoScreen:
                 make_account(1, active=True, entry=make_entry(95.0)),
                 # Disabled with the most room.
                 make_account(2, entry=make_entry(5.0, 1.0), disabled=True),
-                make_account(3, entry=make_entry(20.0)),
+                dataclasses.replace(
+                    make_account(3, entry=make_entry(20.0)),
+                    login_expires_at=time.time() - 60,
+                ),
                 dataclasses.replace(
                     make_account(4, entry=make_entry(30.0)),
                     login_expires_at=time.time() - 60,
                 ),
                 make_account(5, entry=make_entry(40.0)),
                 make_account(6, entry=make_entry(60.0)),
-                # Also quarantined: one reason each.
-                make_account(
-                    7, entry=make_entry(None, None, spend=_spend(95.0)),
-                    disabled=True,
+                # Also quarantined and past its login's end: one heading.
+                dataclasses.replace(
+                    make_account(
+                        7, entry=make_entry(None, None, spend=_spend(95.0)),
+                        disabled=True,
+                    ),
+                    login_expires_at=time.time() - 60,
                 ),
             ],
             width=80,
@@ -2534,11 +2540,11 @@ class TestAutoScreen:
             "   6  user6@example.com  5h  60% used",
             "  disabled:",
             "   2  user2@example.com  5h   5% used",
-            "   7  user7@example.com  $$ 95%",
+            "   7  user7@example.com  $$ 95%  re-login needed",
             "  login ended:",
             "   4  user4@example.com  5h  30% used  re-login needed",
             "  quarantined:",
-            "   3  user3@example.com  5h  20% used",
+            "   3  user3@example.com  5h  20% used  re-login needed",
         ]
 
     @pytest.mark.parametrize(
