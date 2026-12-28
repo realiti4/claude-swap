@@ -1112,6 +1112,43 @@ class TestActiveSlotFromLogin:
         [row] = s._store._list_unclaimed_credentials().values()
         assert row["fingerprint"] == oauth.credential_fingerprint(stored)
 
+    @pytest.mark.parametrize("copy_fails", [False, True], ids=[
+        "copied", "copy-fails",
+    ])
+    def test_a_login_replaced_in_another_slot_is_kept(
+        self, temp_home, sample_sequence_data, copy_fails
+    ):
+        """The config names slot 1 and the live login is slot 3's, so the
+        switch stores it there."""
+        live, stored = self._REPLACED["stored-is-dated-later"]
+        live = self._login("rt-live", **live)
+        stored = self._login("rt-stored", **stored)
+        s = self._switcher(
+            sample_sequence_data, live, slots=("1", "2", "3"),
+            backups={"3": stored},
+        )
+        write = s._store._write_unclaimed_credential
+
+        def copy(credentials, context, **kwargs):
+            if copy_fails and credentials == stored:
+                raise OSError("disk full")
+            return write(credentials, context, **kwargs)
+
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile",
+            return_value={
+                "uuid": "uuid-3", "email": self._EMAILS["3"],
+                "organizationUuid": "",
+            },
+        ), patch.object(s._store, "_write_unclaimed_credential", copy):
+            s.switch_to("2", json_output=True)
+
+        assert self._backup(s, "3") == (stored if copy_fails else live)
+        assert sorted(self._stash_rows(s)) == [("foreign", "1", live)] + (
+            [] if copy_fails else [("replaced-stored-login", "3", stored)]
+        )
+        assert s._get_sequence_data()["activeAccountNumber"] == 2
+
     @pytest.mark.parametrize("usage_pass", [False, True], ids=[
         "switch", "usage-pass",
     ])
