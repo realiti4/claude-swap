@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import unicodedata
 from pathlib import Path
+
+import pytest
 
 from claude_swap.mappings import MappingStore, normalize_path
 
@@ -106,6 +109,47 @@ def test_set_overwrites_same_key(tmp_path: Path):
     assert entry["email"] == "b@x.com"
     assert entry["organizationUuid"] == "org-9"
     assert len(store.all()) == 1
+
+
+@pytest.mark.parametrize(
+    ("on_disk", "typed"),
+    [
+        ("Work", "work"),
+        (unicodedata.normalize("NFC", "Büro"), unicodedata.normalize("NFD", "Büro")),
+    ],
+    ids=["case", "unicode"],
+)
+def test_other_spelling_of_the_same_directory(tmp_path: Path, on_disk: str, typed: str):
+    """macOS opens a directory under a spelling its name does not have, and
+    os.getcwd() then reports the name on disk instead of the typed one."""
+    (tmp_path / on_disk / "app").mkdir(parents=True)
+    if not (tmp_path / typed).exists():
+        pytest.skip("this file system tells the two spellings apart")
+    store = MappingStore(tmp_path / "backup")
+    store.set(tmp_path / typed, "a@x.com", "")
+
+    match = store.resolve(tmp_path / on_disk / "app")
+    assert match is not None
+    assert match[1]["email"] == "a@x.com"
+
+    store.set(tmp_path / on_disk, "b@x.com", "")
+    assert [entry["email"] for entry in store.all().values()] == ["b@x.com"]
+    assert store.get(tmp_path / typed)["email"] == "b@x.com"
+
+    assert store.remove(tmp_path / on_disk) is True
+    assert store.all() == {}
+
+
+def test_directories_that_differ_only_in_case_stay_apart(tmp_path: Path):
+    (tmp_path / "Work").mkdir()
+    if (tmp_path / "work").exists():
+        pytest.skip("this file system ignores case")
+    (tmp_path / "work").mkdir()
+    store = MappingStore(tmp_path / "backup")
+    store.set(tmp_path / "Work", "a@x.com", "")
+
+    assert store.resolve(tmp_path / "work") is None
+    assert store.remove(tmp_path / "work") is False
 
 
 def test_prune_account(tmp_path: Path):
