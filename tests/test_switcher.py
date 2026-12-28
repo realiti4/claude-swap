@@ -20697,10 +20697,16 @@ class TestLoginOnlyInTheCredentialsFile:
     _new = property(lambda self: self._login(*self._LIVE))
     _blank = property(lambda self: self._login(*self._EMPTIED))
 
+    @pytest.fixture(autouse=True)
+    def _machine(self, temp_home, block_real_keychain):
+        self.home, self.kc = temp_home, block_real_keychain
+
     def _config(self, email, uuid):
         return json.dumps({"oauthAccount": {"emailAddress": email, "accountUuid": uuid}})
 
-    def _world(self, home, kc, *, item, file, backup):
+    def _world(self, *, item, file, backup, pin=None):
+        """Two slots, slot 1 active. ``pin``: None, "standing", or "cleared"
+        (a pin has run here and none stands)."""
         s = ClaudeAccountSwitcher()
         s.platform = Platform.MACOS
         s._setup_directories()
@@ -20710,21 +20716,26 @@ class TestLoginOnlyInTheCredentialsFile:
             "accounts": {n: {"email": e, "uuid": f"uuid-{n}", "added": at}
                          for n, e in emails.items()},
         })
-        (home / ".claude.json").write_text(self._config(self._E1, "uuid-1"))
+        (self.home / ".claude.json").write_text(self._config(self._E1, "uuid-1"))
         two = self._login("rt-two", "sk-two", self._FUTURE, uuid="uuid-2")
         for num, login in (("1", backup), ("2", two)):
             s._write_account_credentials(num, emails[num], login)
             config = self._config(emails[num], f"uuid-{num}")
             s._write_account_config(num, emails[num], config)
-        kc.data[self._KEY] = item
-        (home / ".claude" / ".credentials.json").write_bytes(
+        self.kc.data[self._KEY] = item
+        (self.home / ".claude" / ".credentials.json").write_bytes(
             file if isinstance(file, bytes) else file.encode()
         )
+        if pin:
+            memo = s.backup_dir / PIN_DIRNAME / PIN_IDENTITY_FILENAME
+            memo.parent.mkdir()
+            if pin == "standing":
+                memo.write_text("{}")
         return s
 
-    def _held(self, kc):
+    def _held(self):
         """The refresh token in the item Claude Code reads first."""
-        return json.loads(kc.data[self._KEY])["claudeAiOauth"]["refreshToken"]
+        return json.loads(self.kc.data[self._KEY])["claudeAiOauth"]["refreshToken"]
 
     def _stored(self, s):
         backup = s._read_account_credentials("1", self._E1)
@@ -20755,15 +20766,10 @@ class TestLoginOnlyInTheCredentialsFile:
 
     @pytest.mark.parametrize("path", ["pass", "switch"])
     @pytest.mark.parametrize("backup", ["_old", "_new"])
-    def test_claude_code_is_given_the_login_of_the_file(
-        self, temp_home, block_real_keychain, backup, path
-    ):
-        kc = block_real_keychain
+    def test_claude_code_is_given_the_login_of_the_file(self, backup, path):
         item = self._login("", "", 0, mcpOAuth={"server": "live"})
-        file = self._login("rt-new", "sk-new", self._FUTURE,
-                           mcpOAuth={"server": "stale"})
-        s = self._world(temp_home, kc, item=item, file=file,
-                        backup=getattr(self, backup))
+        file = self._login(*self._LIVE, mcpOAuth={"server": "stale"})
+        s = self._world(item=item, file=file, backup=getattr(self, backup))
         with self._server(profile=self._ME) as post:
             if path == "pass":
                 s.usage_entries_by_account()
@@ -20771,8 +20777,8 @@ class TestLoginOnlyInTheCredentialsFile:
                 s.switch_to("2", json_output=True)
                 assert self._stored(s) == "rt-new"
                 s.switch_to("1", json_output=True)
-        assert self._held(kc) == "rt-new"
-        assert json.loads(kc.data[self._KEY])["mcpOAuth"] == {"server": "live"}
+        assert self._held() == "rt-new"
+        assert json.loads(self.kc.data[self._KEY])["mcpOAuth"] == {"server": "live"}
         post.assert_not_called()
 
     @pytest.mark.parametrize(("rt", "ends", "backup", "usage", "held"), [
@@ -20783,11 +20789,10 @@ class TestLoginOnlyInTheCredentialsFile:
         pytest.param("rt-old", _PAST, "_new", None, "rt-new", id="expired-and-older"),
     ])
     def test_a_dead_login_of_the_file_is_renewed_or_restored(
-        self, temp_home, block_real_keychain, rt, ends, backup, usage, held
+        self, rt, ends, backup, usage, held
     ):
-        kc = block_real_keychain
         file = self._login(rt, "sk-file", ends)
-        s = self._world(temp_home, kc, item=self._blank, file=file,
+        s = self._world(item=self._blank, file=file,
                         backup=getattr(self, backup) if backup else file)
         with self._server(usage=usage) as post:
             post.return_value = oauth.RefreshOutcome(
@@ -20795,15 +20800,12 @@ class TestLoginOnlyInTheCredentialsFile:
             )
             self._pass(s)
         assert post.call_count == (held == "rt-next")
-        assert self._held(kc) == self._stored(s) == held
+        assert self._held() == self._stored(s) == held
 
-    def test_an_older_item_of_the_same_sign_in_is_not_refreshed(
-        self, temp_home, block_real_keychain
-    ):
-        file = self._login("rt-new", "sk-new", self._FUTURE,
-                           signed_in=self._FUTURE - 3000)  # within the jitter
-        s = self._world(temp_home, block_real_keychain, item=self._old,
-                        file=file, backup=self._old)
+    def test_an_older_item_of_the_same_sign_in_is_not_refreshed(self):
+        # The two dates are within the jitter.
+        file = self._login(*self._LIVE, signed_in=self._FUTURE - 3000)
+        s = self._world(item=self._old, file=file, backup=self._old)
         assert s._read_active_credentials().item_behind == self._old
         with self._server() as post:
             entries = s.usage_entries_by_account()
@@ -20821,22 +20823,16 @@ class TestLoginOnlyInTheCredentialsFile:
                      id="older-file"),
         pytest.param('{"mcpOAuth": {}}', _LIVE, id="item-without-a-login-object"),
     ])
-    def test_the_item_stays(
-        self, temp_home, block_real_keychain, item, file
-    ):
+    def test_the_item_stays(self, item, file):
         item = item if isinstance(item, str) else self._login(*item)
-        s = self._world(temp_home, block_real_keychain, item=item,
-                        file=self._login(*file), backup=self._old)
+        s = self._world(item=item, file=self._login(*file), backup=self._old)
         assert s._read_active_credentials() == ActiveCredentials(item, False)
 
     @pytest.mark.parametrize("file", [b'{"sk-torn', b"\xff", b"[]", None])
-    def test_an_unreadable_file_keeps_the_item(
-        self, temp_home, block_real_keychain, caplog, file
-    ):
-        s = self._world(temp_home, block_real_keychain, item=self._blank,
-                        file=file or b"", backup=self._old)
+    def test_an_unreadable_file_keeps_the_item(self, caplog, file):
+        s = self._world(item=self._blank, file=file or b"", backup=self._old)
         if file is None:
-            (temp_home / ".claude" / ".credentials.json").unlink()
+            (self.home / ".claude" / ".credentials.json").unlink()
         caplog.set_level(logging.DEBUG, logger="claude-swap")
         assert s._read_active_credentials().value == self._blank
         assert ("check .credentials.json" in caplog.text) == (file is not None)
@@ -20844,12 +20840,9 @@ class TestLoginOnlyInTheCredentialsFile:
 
     @pytest.mark.parametrize("path", ["switch", "pass", "add"])
     @pytest.mark.parametrize("ends", [_FUTURE - 3_600_000, 1_000_000_000_000])
-    def test_a_later_backup_is_not_replaced_by_the_file(
-        self, temp_home, block_real_keychain, path, ends
-    ):
+    def test_a_later_backup_is_not_replaced_by_the_file(self, path, ends):
         file = self._login("rt-old", "sk-old", ends)
-        s = self._world(temp_home, block_real_keychain, item=self._blank,
-                        file=file, backup=self._new)
+        s = self._world(item=self._blank, file=file, backup=self._new)
         with self._server(profile=self._ME) as post:
             if path == "switch":
                 s.switch_to("2", json_output=True)
@@ -20861,70 +20854,75 @@ class TestLoginOnlyInTheCredentialsFile:
         assert self._stored(s) == "rt-new"
         assert not any("rt-old" in str(call) for call in post.call_args_list)
 
+    @pytest.mark.parametrize(("pin", "path"), [
+        (None, "pass"), ("standing", "pass"), ("cleared", "pass"), ("cleared", "add"),
+    ])
     def test_another_accounts_file_does_not_stand_in_for_a_blank_item(
-        self, temp_home, block_real_keychain
+        self, pin, path
     ):
-        kc = block_real_keychain
         item = self._login("", "", 0, signed_in=None)
         two = self._login("rt-two", "sk-two", self._FUTURE, uuid="uuid-2")
-        s = self._world(temp_home, kc, item=item, file=two, backup=self._old)
-        with self._server():
-            s.usage_entries_by_account()
-            assert kc.data[self._KEY] == item
-            s.switch_to("2", json_output=True)
+        s = self._world(item=item, file=two, backup=self._old, pin=pin)
+        with self._server():  # the profile lookup gives no answer
+            if path == "add":
+                with contextlib.suppress(ConfigError):
+                    s.add_account()
+            else:
+                s.usage_entries_by_account()
+                assert self.kc.data[self._KEY] == item
+                assert self._stored(s) == "rt-old"
+                s.switch_to("2", json_output=True)
         assert self._stored(s) == "rt-old"
 
-    @pytest.mark.parametrize(("case", "ends", "stored", "served"), [
-        ("pin", _FUTURE, "_old", True),
-        ("pin", _FUTURE - 3_600_000, "_new", False),
-        ("unreadable-backup", _FUTURE, "_new", False),
+    @pytest.mark.parametrize(("pin", "signed_in", "login", "stored", "served"), [
+        (None, None, ("rt-file", "sk", _FUTURE), "_old", True),
+        (None, None, ("rt-file", "sk", _FUTURE - 3_600_000), "_new", False),
+        # Once a pin has run the ids prove nothing: only the token does.
+        ("standing", None, ("rt-old", "sk", _FUTURE, _FUTURE, "uuid-2"), "_old", True),
+        ("standing", None, ("rt-file", "sk", _FUTURE), "_old", False),
+        ("standing", None, ("rt-file", "sk", _FUTURE - 3_600_000), "_new", False),
+        ("cleared", None, ("rt-file", "sk", _FUTURE), "_old", False),
+        # A dated pair is one sign-in, pin or not.
+        ("standing", _FUTURE, ("rt-file", "sk", _FUTURE), "_old", True),
+        ("unreadable", None, ("rt-file", "sk", _FUTURE), "_new", False),
     ])
-    def test_the_roster_judges_an_undated_blank_item(
-        self, temp_home, block_real_keychain, case, ends, stored, served
+    def test_the_roster_judges_a_blank_item(
+        self, pin, signed_in, login, stored, served
     ):
-        item = self._login("", "", 0, signed_in=None)
-        file = self._login("rt-file", "sk-file", ends)
-        s = self._world(temp_home, block_real_keychain, item=item, file=file,
-                        backup=getattr(self, stored))
-        if case == "pin":
-            memo = s.backup_dir / PIN_DIRNAME / PIN_IDENTITY_FILENAME
-            memo.parent.mkdir()
-            memo.write_text("{}")
-        else:
+        item = self._login("", "", 0, signed_in=signed_in)
+        file = self._login(*login)
+        s = self._world(item=item, file=file, backup=getattr(self, stored),
+                        pin=None if pin == "unreadable" else pin)
+        if pin == "unreadable":
             s._read_account_credentials_ex = MagicMock(return_value=("", True))
         read = s._store._read_active_credentials
         with patch.object(s._store, "_read_active_credentials", wraps=read) as reads:
-            active = s._read_active_credentials()
+            active = s._read_active_credentials(capture=True)
         assert reads.call_count == 1
         assert active.value == (file if served else item)
 
     def test_a_custom_profile_is_written_and_the_default_item_is_not(
-        self, temp_home, block_real_keychain, monkeypatch
+        self, monkeypatch
     ):
-        kc = block_real_keychain
-        s = self._world(temp_home, kc, item=self._blank, file=self._new,
-                        backup=self._new)
-        profile = temp_home / ".claude"
+        s = self._world(item=self._blank, file=self._new, backup=self._new)
+        profile = self.home / ".claude"
         monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(profile))
         (profile / ".claude.json").write_text(self._config(self._E1, "uuid-1"))
         own = (keychain_service_name(str(profile)), self._KEY[1])
-        kc.data[own] = self._blank
+        self.kc.data[own] = self._blank
         with self._server():
             self._pass(s)
-        assert own not in kc.data  # the profile's write goes to its file
-        assert kc.data[self._KEY] == self._blank
+        assert own not in self.kc.data  # the profile's write goes to its file
+        assert self.kc.data[self._KEY] == self._blank
 
     @pytest.mark.parametrize("case", [
         "usage-refused", "backup-of-another-lineage", "file-moved",
         "another-account",
     ])
-    def test_the_item_is_not_written(
-        self, temp_home, block_real_keychain, case
-    ):
-        kc = block_real_keychain
-        login = self._login("rt-new", "sk-new", self._FUTURE, ids=False)
+    def test_the_item_is_not_written(self, case):
+        login = self._login(*self._LIVE, ids=False)
         s = self._world(
-            temp_home, kc, item=self._blank, file=login,
+            item=self._blank, file=login,
             backup=self._old if case == "backup-of-another-lineage" else login,
         )
         usage = during = None
@@ -20932,29 +20930,24 @@ class TestLoginOnlyInTheCredentialsFile:
             usage = oauth.UsageOutcome(None, error="http-500")
         elif case == "file-moved":
             moved = self._login("rt-new", "sk-moved", self._FUTURE, ids=False)
-            during = lambda: (
-                temp_home / ".claude" / ".credentials.json"
-            ).write_text(moved)
+            path = self.home / ".claude" / ".credentials.json"
+            during = lambda: path.write_text(moved)
         elif case == "another-account":
             # Slot 2's stored login is older, so the read alone takes the file.
             s._write_account_credentials("2", self._E2, self._old)
-            during = lambda: (temp_home / ".claude.json").write_text(
+            during = lambda: (self.home / ".claude.json").write_text(
                 self._config(self._E2, "uuid-2")
             )
         name = "claude_swap.switcher.claude_config_lock"
         with self._server(usage=usage, during=during), \
              patch(name, wraps=claude_config_lock) as lock:
             self._pass(s)
-        assert kc.data[self._KEY] == self._blank
+        assert self.kc.data[self._KEY] == self._blank
         if case == "backup-of-another-lineage":
             lock.assert_not_called()
 
-    def test_one_write_that_worked_is_made_for_a_login(
-        self, temp_home, block_real_keychain
-    ):
-        kc = block_real_keychain
-        s = self._world(temp_home, kc, item=self._blank, file=self._new,
-                        backup=self._new)
+    def test_one_write_that_worked_is_made_for_a_login(self):
+        s = self._world(item=self._blank, file=self._new, backup=self._new)
         failures = [KeychainError("locked")]
         # `cswap run` reads the item Claude Code reads, not the file's login.
         assert SessionManager(s)._default_login_signed_out()
@@ -20962,33 +20955,29 @@ class TestLoginOnlyInTheCredentialsFile:
         def write(service, account, password):
             if (service, account) == self._KEY and failures:
                 raise failures.pop()
-            kc.set_password(service, account, password)
+            self.kc.set_password(service, account, password)
 
         with self._server(), patch(
             "claude_swap.macos_keychain.set_password", side_effect=write
         ):
             record = self._pass(s)
-            assert kc.data.get(self._KEY) == self._blank
+            assert self.kc.data.get(self._KEY) == self._blank
             self._pass(s)  # tried again after the failure
-            assert self._held(kc) == "rt-new"
-            kc.data[self._KEY] = self._blank
-            (temp_home / ".claude" / ".credentials.json").write_text(self._new)
+            assert self._held() == "rt-new"
+            self.kc.data[self._KEY] = self._blank
+            (self.home / ".claude" / ".credentials.json").write_text(self._new)
             self._pass(s)
         assert record.usage == {"five_hour": {"pct": 10}}
-        assert kc.data[self._KEY] == self._blank  # not rewritten
+        assert self.kc.data[self._KEY] == self._blank  # not rewritten
 
-    def test_a_rotated_login_older_than_the_stored_one_is_not_stored(
-        self, temp_home, block_real_keychain
-    ):
-        kc = block_real_keychain
+    def test_a_rotated_login_older_than_the_stored_one_is_not_stored(self):
         file = self._login("rt-old", "sk-old", self._FUTURE - 3_600_000)
-        s = self._world(temp_home, kc, item=self._blank, file=file,
-                        backup=self._new)
+        s = self._world(item=self._blank, file=file, backup=self._new)
 
         def saves_mcp():
             # Claude Code saves another key of the item, the request still out.
-            if self._held(kc) == "":
-                kc.data[self._KEY] = self._login("", "", 0, mcpOAuth={"a": 1})
+            if self._held() == "":
+                self.kc.data[self._KEY] = self._login("", "", 0, mcpOAuth={"a": 1})
 
         with self._server(profile=self._ME):
             self._pass(s)  # accepted, so its lineage has a verdict
@@ -21002,14 +20991,11 @@ class TestLoginOnlyInTheCredentialsFile:
             )
             self._pass(s)
         assert "rt-new" in post.call_args.args[0]
-        assert self._held(kc) == self._stored(s) == "rt-next"
+        assert self._held() == self._stored(s) == "rt-next"
 
-    def test_a_login_the_file_gets_during_a_renewal_stays(
-        self, temp_home, block_real_keychain
-    ):
-        path = temp_home / ".claude" / ".credentials.json"
-        s = self._world(temp_home, block_real_keychain, item=self._old,
-                        file=self._old, backup=self._old)
+    def test_a_login_the_file_gets_during_a_renewal_stays(self):
+        path = self.home / ".claude" / ".credentials.json"
+        s = self._world(item=self._old, file=self._old, backup=self._old)
 
         def lands(*args, **kwargs):
             path.write_text(self._new)

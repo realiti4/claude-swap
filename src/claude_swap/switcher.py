@@ -957,10 +957,11 @@ class ClaudeAccountSwitcher:
     ) -> ActiveCredentials:
         """The store's read, plus one rule that needs the roster: beside a
         blanked Keychain item, where it or the file's login has no sign-in
-        date, the file's login is served only where the slot the config names
-        (the recorded active slot while a pin stands) has no later stored login
-        and the login is not another account's. Else the blank item is the
-        answer.
+        date, the file's login is served only if its account ids name no other
+        account and the slot the config names (the recorded active slot while a
+        pin stands) holds the same refresh token, an earlier login or none.
+        Once a pin has run the ids prove nothing, so only the same refresh token
+        serves it. Else the blank item is the answer.
 
         A dated pair is one sign-in, served as the store answered: a later
         stored login is not written over (:meth:`_backup_is_ahead`), and the
@@ -976,12 +977,16 @@ class ClaudeAccountSwitcher:
             return active
         login = active.value
         dated = None not in map(oauth.refresh_token_expiry_ms, (item, login))
-        if (dated and not capture) or self._file_login_may_replace_blank(login):
+        if (dated and not capture) or self._file_login_may_replace_blank(
+            login, dated=dated
+        ):
             return active
         return ActiveCredentials(item, False)
 
-    def _file_login_may_replace_blank(self, login: str) -> bool:
-        """The rule of :meth:`_read_active_credentials`. False on any error.
+    def _file_login_may_replace_blank(self, login: str, *, dated: bool) -> bool:
+        """The rule of :meth:`_read_active_credentials`: once a pin has run the
+        ids prove nothing, so an undated pair is served on the same refresh
+        token alone. False on any error.
 
         Must not read the active login: it runs inside that read.
         """
@@ -1005,12 +1010,13 @@ class ClaudeAccountSwitcher:
             backup, unreadable = self._read_account_credentials_ex(slot, email)
             if unreadable:
                 return False
-            if not backup or (
-                oauth.credential_fingerprint(backup)
-                == oauth.credential_fingerprint(login)
-            ):
+            fingerprint = oauth.credential_fingerprint(login)
+            if oauth.credential_fingerprint(backup) == fingerprint:
                 return True
-            return _is_later_copy(login, backup)
+            # Undated, and after a pin no id vouches for another refresh token.
+            if not dated and pin.has_run(self):
+                return False
+            return not backup or _is_later_copy(login, backup)
         except Exception:
             self._logger.debug(
                 "Could not tell whether the login in .credentials.json may "
