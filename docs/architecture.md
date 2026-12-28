@@ -25,6 +25,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 - `autoswitch.py`: `AutoSwitchEngine`. Decides when to switch and reports through typed events; it never prints. `lines.py` holds the per-window switch lines.
 - `session.py`: `SessionManager`, behind `cswap run`. `mappings.py` maps a directory to an account.
 - `signin.py`: runs Claude Code's own sign-in in a scratch profile for `cswap login` and returns what it stored.
+- `pin.py`: a pin, set by the optional `cswap_pin` package, of the account Claude Code is told it is, and the calls into that package. Without a pin on this machine nothing changes.
 - `desktop.py`: behind `cswap desktop`. Starts a copy of the Claude Desktop app per account on a data folder of its own and finds the running ones.
 - `usage_store.py`: `UsageStore`, the per-account usage table. `poll_policy.py` holds every polling number. `snapshot_source.py` is the read path for dashboards.
 - `oauth.py`: the token, usage and profile endpoints, the header probe, and the formatting of reset times. `subscription.py` reads the plan label; `pace.py` computes the weekly pace marker.
@@ -65,6 +66,7 @@ Everything lives under the backup root (its location per platform is in the [REA
 | `cache/usage.json` | `usage_store.py` | Last good usage reading and fetch state per account |
 | `settings.json` | `settings.py` | User preferences |
 | `autoswitch_state.json` | `autoswitch.py` | Cooldown and quarantined accounts |
+| `.auto-live.lock` | `autoswitch.py` | Held by the live auto-switch engine |
 | `mappings.json` | `mappings.py` | Directory to account |
 | `sessions/<num>-<email>/` | `session.py` | One Claude Code profile per account |
 | `signin/` | `signin.py` | The scratch Claude Code profile of a `cswap login`, present only while one runs |
@@ -89,7 +91,7 @@ Read next: the module docstrings of `usage_store.py`, `poll_policy.py` and `snap
 1. backs up the outgoing login into its slot, after `_classify_outgoing_credential` decides whether the live credential really belongs to that slot;
 2. reads the target slot's backup;
 3. writes the target credential to the live store;
-4. replaces `oauthAccount` in the live `.claude.json`, leaving the rest of the file alone;
+4. replaces `oauthAccount` in the live `.claude.json` with the target's, or the pinned account's when a pin stands, leaving the rest of the file alone;
 5. records the new active slot in `sequence.json`.
 
 A failure rolls the earlier steps back. Everything under the locks is local I/O; the identity lookup that step 1 needs is fetched before the locks are taken.
@@ -122,7 +124,7 @@ Read next: the module docstring of `signin.py`, and the docstring of `login_acco
 
 ### Auto-switch
 
-`AutoSwitchEngine.tick` collects usage, ranks the candidates (`_rank_candidates`), freshens the chosen target's token (`_freshen_target`) and calls `switcher.switch_to`. `cswap auto`, the TUI's auto screen and the menu bar all run this same engine and render its events. Cooldown and quarantine are kept in `autoswitch_state.json` under their own lock, so a cron-driven `--once` and a long-running loop agree.
+`AutoSwitchEngine.tick` collects usage, ranks the candidates (`_rank_candidates`), freshens the chosen target's token (`_freshen_target`) and calls `switcher.switch_to`. `cswap auto`, the TUI's auto screen and the menu bar all run this same engine and render its events. Only one engine per machine is live; a second one is on standby until the lock is free. Cooldown and quarantine are kept in `autoswitch_state.json` under their own lock, so a cron-driven `--once` and a long-running loop agree.
 
 Read next: the module docstring of `autoswitch.py`. The rules as users see them are in [auto-switch.md](auto-switch.md).
 
