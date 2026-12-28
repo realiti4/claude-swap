@@ -741,15 +741,16 @@ def _reading_verified(entry: UsageEntry | None, now: float) -> bool:
 
 
 def _parked_exhausted(
-    entry: UsageEntry | None, value: dict | str | None, models: Sequence[str],
-    now: float,
+    entry: UsageEntry | None, models: Sequence[str], now: float,
 ) -> bool:
     """Whether a spent account is parked on its exhausted-cadence plan. Until
     its reset it cannot be a target, so a read that ignores plans (escalation,
     the ``active-stale`` landing) would only spend its request budget. A wider
-    plan (a recent 429) is kept past the reset too. A plan due within
+    plan (a recent 429) is kept past the reset too, so this reads the stored
+    figures, ended windows included. A plan due within
     ``RESET_SLACK_S`` counts as due, so that the ten-minute wake of a spent
     fleet reads a plan that jitter put just after it."""
+    value = entry.decision_value() if entry is not None else None
     usage = value if isinstance(value, dict) else None
     headroom = oauth.account_headroom(usage, models)
     reset_ts = _limiting_reset_ts(usage, models)
@@ -1867,7 +1868,7 @@ class AutoSwitchEngine:
                 fetch={
                     n for n in oauth_candidates
                     if not _parked_exhausted(
-                        entries.get(n), usage.get(n), self._models, self.clock()
+                        entries.get(n), self._models, self.clock()
                     )
                 }
             )
@@ -1883,7 +1884,7 @@ class AutoSwitchEngine:
                     )
                 )
                 return TickOutcome.NO_ACTION
-            usage = {num: entry.decision_value() for num, entry in entries.items()}
+            usage = self._ranking_usage(entries)
             headroom = _headroom_by_account(usage, self._models)
             active_headroom = headroom.get(current)
 
@@ -1925,7 +1926,7 @@ class AutoSwitchEngine:
             entries = self.switcher.usage_entries_by_account(
                 fetch={current, *candidates}
             )
-            usage = {num: entry.decision_value() for num, entry in entries.items()}
+            usage = self._ranking_usage(entries)
             headroom = _headroom_by_account(usage, self._models)
             active_headroom = headroom.get(current)
             decided_now = self.clock()
@@ -2031,7 +2032,7 @@ class AutoSwitchEngine:
                 )
                 return TickOutcome.BLOCKED
             self._blocked_wait_long = True
-            earliest = self._earliest_recovery(usage)
+            earliest = self._earliest_recovery(entries)
             if earliest is not None:
                 self._sleep_until_ts = earliest.timestamp() + RESET_SLACK_S
             self._emit(
@@ -3060,7 +3061,7 @@ class AutoSwitchEngine:
             # nomination preserves a valid future plan under the store lock.
             scheduled=not stale_candidate_plan,
         )
-        usage = {num: entry.decision_value() for num, entry in entries.items()}
+        usage = self._ranking_usage(entries)
 
         active_value = usage.get(current)
         active_headroom = oauth.account_headroom(
@@ -3106,19 +3107,26 @@ class AutoSwitchEngine:
             # all-exhausted wake cadence (``plan_after_fetch`` plans an
             # exhausted row at that or wider) instead of refetching that token.
             for num in tuple(escalation_fetch):
-                if _parked_exhausted(
-                    entries.get(num), usage.get(num), self._models, now
-                ):
+                if _parked_exhausted(entries.get(num), self._models, now):
                     escalation_fetch.remove(num)
             if self._stop.is_set():
                 raise _EngineStopped()
             entries = self.switcher.usage_entries_by_account(
                 fetch=escalation_fetch
             )
-            usage = {num: entry.decision_value() for num, entry in entries.items()}
+            usage = self._ranking_usage(entries)
 
         headroom = _headroom_by_account(usage, self._models)
         return entries, usage, headroom
+
+    def _ranking_usage(
+        self, entries: Mapping[str, UsageEntry]
+    ) -> dict[str, dict | str | None]:
+        now = self.clock()
+        return {
+            num: entry.ranking_value(now, self._models)
+            for num, entry in entries.items()
+        }
 
     def _perform(
         self,
@@ -3305,7 +3313,7 @@ class AutoSwitchEngine:
             )
 
     def _earliest_recovery(
-        self, usage: dict[str, dict | str | None]
+        self, entries: Mapping[str, UsageEntry]
     ) -> datetime | None:
         """Earliest moment any account becomes usable again (UTC), or None
         when that moment can't be proven.
@@ -3318,12 +3326,19 @@ class AutoSwitchEngine:
         reset time at all could recover at any moment, so it makes the whole
         answer unprovable: return None and let the bounded blocked-cadence
         fallback re-check, rather than sleeping toward another account's
-        later known reset."""
+        later known reset.
+
+        Read from the stored figures, so a full window already past its reset
+        counts as unprovable too, as does an account whose ended windows leave
+        nothing to rank it on."""
         earliest: float | None = None
         now = self.clock()
-        for value in usage.values():
+        for entry in entries.values():
+            value = entry.decision_value()
             if not isinstance(value, dict):
                 continue
+            if entry.ranking_value(now, self._models) is None:
+                return None
             blocked = [
                 resets_at
                 for _, pct, resets_at in oauth.relevant_windows(value, self._models)

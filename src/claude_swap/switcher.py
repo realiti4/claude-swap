@@ -2361,11 +2361,10 @@ class ClaudeAccountSwitcher:
     # -- public accessors for the auto-switch engine -----------------------
 
     def usage_by_account(self) -> dict[str, dict | str | None]:
-        """Public wrapper: account number → decision-grade usage value.
+        """Public wrapper: account number → the usage value targets are ranked on.
 
-        Each value is a usage dict (last-good, trusted while ≤
-        ``usage_store.STALE_OK_S`` old), a sentinel string, or ``None``
-        (unknown).
+        Each value is a usage dict (``UsageEntry.ranking_value``), a sentinel
+        string, or ``None`` (unknown).
         """
         return self._usage_by_account()
 
@@ -8324,11 +8323,17 @@ class ClaudeAccountSwitcher:
                 f"Post-switch poll re-plan failed (switch itself succeeded): {e}"
             )
 
-    def _usage_by_account(self) -> dict[str, dict | str | None]:
-        """Map account number → decision-grade usage value for managed accounts."""
+    def _usage_by_account(
+        self, models: tuple[str, ...] = ()
+    ) -> dict[str, dict | str | None]:
+        """Map account number → the usage value switch targets are ranked on
+        (``UsageEntry.ranking_value``) for managed accounts."""
         accounts_info = self._build_accounts_info()
         entries = self._collect_usage_entries(accounts_info)
-        return {num: entry.decision_value() for num, entry in entries.items()}
+        now = self._usage_store.clock()
+        return {
+            num: entry.ranking_value(now, models) for num, entry in entries.items()
+        }
 
     def _warn_inert_models(
         self,
@@ -8409,7 +8414,7 @@ class ClaudeAccountSwitcher:
             return None, "none"
 
         if usage is None:
-            usage = self._usage_by_account()
+            usage = self._usage_by_account(models)
         current_headroom = oauth.account_headroom(usage.get(str(current_num)), models)
         if current_headroom is None:
             # Can't measure where the user is → can't prove any target is
@@ -9255,7 +9260,7 @@ class ClaudeAccountSwitcher:
         # account is provably better; otherwise stays put (never moves onto a
         # worse or unverifiable account). Bare `cswap --switch` rotates anyway.
         if strategy == "best":
-            best_usage = self._usage_by_account()
+            best_usage = self._usage_by_account(models)
             self._warn_inert_models(best_usage, models, json_output, warnings)
             target, note = self._select_best_switchable(
                 current_num, models, best_usage
@@ -9363,7 +9368,9 @@ class ClaudeAccountSwitcher:
 
         # Only fetch usage when needed; an empty map means the headroom check
         # below is always None (skipped), preserving the non-usage-aware path.
-        usage = self._usage_by_account() if strategy == "next-available" else {}
+        usage = (
+            self._usage_by_account(models) if strategy == "next-available" else {}
+        )
         if strategy == "next-available":
             self._warn_inert_models(usage, models, json_output, warnings)
 

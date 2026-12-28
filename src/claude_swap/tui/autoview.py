@@ -358,12 +358,13 @@ class AutoScreen(Screen):
             line = (
                 acc.policy.threshold if acc.policy.threshold is not None else threshold
             )
-            binding = binding_window(
-                oauth.relevant_windows(acc.usage.last_good, models),
-                line,
-                weekly,
-                scale=threshold,
-            )
+            # As the engine does, rank no window past its reset.
+            windows = [
+                window
+                for window in oauth.relevant_windows(acc.usage.last_good, models)
+                if not oauth.window_reset_passed({"resets_at": window[2]})
+            ]
+            binding = binding_window(windows, line, weekly, scale=threshold)
             head, entry = Text(), Text()
             head.append(f"\n  {acc.number:>2}  ", style=palette.foreground)
             head.append(acc.email, style=palette.foreground)

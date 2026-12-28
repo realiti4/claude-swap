@@ -422,6 +422,45 @@ class UsageEntry:
             return self.last_good
         return None
 
+    def ranking_value(
+        self, now: float, models: tuple[str, ...] = ()
+    ) -> dict | str | None:
+        """``decision_value`` for choosing between accounts.
+
+        A window past its reset holds the figure of the window that ended.
+        In a reading no older than ``STALE_OK_S`` that window loses its
+        figure, so it gates nothing, and a reading with no figure left is
+        unknown. An older reading is trusted only because nothing newer could
+        be had, so it is unknown as a whole.
+        """
+        value = self.decision_value()
+        if not isinstance(value, dict):
+            return value
+        ended = {
+            label
+            for label, _pct, resets_at in oauth.relevant_windows(value, models)
+            if (ts := parse_reset_ts(resets_at)) is not None and ts <= now
+        }
+        if not ended:
+            return value
+        # A refused probe's deadline passing says only when to ask again.
+        if ended - {oauth.REJECTED_LABEL} and self.age_s > STALE_OK_S:
+            return None
+        result = dict(value)  # ``last_good`` is shared; never edit it
+        for key, label in (("five_hour", oauth.FIVE_HOUR_LABEL), ("seven_day", "7d")):
+            if label in ended:
+                result[key] = {**result[key], "pct": None}
+        if isinstance(result.get("scoped"), list):
+            result["scoped"] = [
+                {**s, "pct": None}
+                if isinstance(s, dict) and s.get("name") in ended
+                else s
+                for s in result["scoped"]
+            ]
+        if oauth.REJECTED_LABEL in ended:
+            del result["rejected"]
+        return result if oauth.relevant_windows(result, models) else None
+
 
 def _plan_oversleeps_interval(
     next_poll_at: float | None,

@@ -9854,6 +9854,24 @@ class TestUsageAwareSwitch:
 
         assert s._get_sequence_data()["activeAccountNumber"] == 3
 
+    def test_best_counts_no_window_past_its_reset(self, temp_home: Path):
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com")
+        self._make_live(temp_home, "a@example.com", 1)
+
+        ended = self._usage(100)
+        ended["five_hour"]["resets_at"] = "2020-01-01T00:00:00Z"
+        entries = {
+            "1": UsageEntry(last_good=self._usage(50), age_s=0.0),
+            "2": UsageEntry(last_good=ended, age_s=0.0),
+        }
+        with patch.object(s, "_collect_usage_entries", return_value=entries), \
+             patch.object(s, "list_accounts"):
+            s.switch(strategy="best")
+
+        assert s._get_sequence_data()["activeAccountNumber"] == 2
+
     def test_best_stays_when_current_is_already_best(self, temp_home: Path, capsys):
         """Regression: strategy "best" must NOT move you onto a worse account when you
         already hold the most headroom (real-world bug: 89% current vs 100% other)."""

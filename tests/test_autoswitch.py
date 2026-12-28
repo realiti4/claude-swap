@@ -753,23 +753,98 @@ class TestDecisionTable:
 
     @pytest.mark.parametrize("offset", [-60.0, 0.0])
     def test_all_exhausted_ignores_non_future_reset(self, harness, offset):
-        from datetime import datetime, timezone
-
-        reset = (
-            datetime.fromtimestamp(harness.clock.now + offset, tz=timezone.utc)
-            .isoformat()
-            .replace("+00:00", "Z")
-        )
+        later = _iso_at(harness.clock.now + 3600)
         outcome = harness.tick_with_usage({
-            "1": _usage(100, reset),
-            "2": _usage(100, reset),
-            "3": _usage(100, reset),
+            "1": {
+                "five_hour": {
+                    "pct": 100, "resets_at": _iso_at(harness.clock.now + offset),
+                },
+                "seven_day": {"pct": 95},
+            },
+            "2": _usage(100, later),
+            "3": _usage(100, later),
         })
         assert outcome is TickOutcome.BLOCKED
         event = next(e for e in harness.events if isinstance(e, AllExhaustedEvent))
         assert event.earliest_reset_at is None
         assert harness.engine._sleep_until_ts is None
         assert harness.engine._next_delay(outcome) == NO_RESET_FALLBACK_S
+
+
+class TestEndedWindows:
+    """A window past its reset does not count while the next reading is due."""
+
+    def _reading(self, harness, five: tuple, seven: tuple) -> dict:
+        """``(pct, seconds from now to the reset)`` per window."""
+        return {
+            key: {"pct": pct, "resets_at": _iso_at(harness.clock.now + ahead)}
+            for key, (pct, ahead) in (("five_hour", five), ("seven_day", seven))
+        }
+
+    def test_candidate_is_a_target_again(self, harness):
+        full = self._reading(harness, (100, 3600), (20, 86400))
+        outcome = harness.tick_with_usage({
+            "1": _usage(95),
+            "2": self._reading(harness, (100, -60), (20, 86400)),
+            "3": full,
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert harness.active_number() == 2
+
+    def test_active_is_not_left_at_limit(self, harness):
+        outcome = harness.tick_with_usage({
+            "1": self._reading(harness, (100, -60), (20, 86400)),
+            "2": _usage(10),
+            "3": _usage(10),
+        })
+        assert outcome is TickOutcome.NO_ACTION
+        assert harness.active_number() == 1
+
+    def test_ended_active_still_counts_for_the_recovery_wait(self, harness):
+        # Nothing of the active's reading is left, so it fails over once it
+        # has stayed unknown. With every peer full it must be asked again
+        # soon, not slept past until a peer's later reset.
+        usage = {
+            "1": self._reading(harness, (40, -60), (30, -60)),
+            "2": self._reading(harness, (100, 3600), (20, 86400)),
+            "3": self._reading(harness, (100, 3600), (20, 86400)),
+        }
+        for _ in range(harness.settings.unhealthy_ticks):
+            outcome = harness.tick_with_usage(usage)
+        assert outcome is TickOutcome.BLOCKED
+        assert any(isinstance(e, AllExhaustedEvent) for e in harness.events)
+        assert harness.engine._sleep_until_ts is None
+        assert harness.engine._next_delay(outcome) == NO_RESET_FALLBACK_S
+
+    def test_ended_candidate_keeps_the_normal_wait(self, harness):
+        outcome = harness.tick_with_usage({
+            "1": self._reading(harness, (100, 3600), (20, 86400)),
+            "2": self._reading(harness, (100, -60), (30, -60)),
+            "3": self._reading(harness, (100, 3600), (20, 86400)),
+        })
+        assert outcome is TickOutcome.BLOCKED
+        assert not any(isinstance(e, AllExhaustedEvent) for e in harness.events)
+        assert harness.engine._next_delay(outcome) <= (
+            1.1 * harness.settings.interval_seconds
+        )
+
+    def test_a_wider_plan_is_still_kept_past_the_reset(self, harness):
+        now = harness.clock.now
+        parked = UsageEntry(
+            last_good=self._reading(harness, (100, -60), (20, 86400)),
+            fetched_at=now, age_s=0.0, next_poll_at=now + 900,
+            poll_interval_s=2 * poll_policy.EXHAUSTED_INTERVAL_S,
+        )
+        entries = {
+            "1": _entry_for(_usage(95), now),
+            "2": parked,
+            "3": _entry_for(_usage(95), now),
+        }
+        with patch.object(
+            harness.switcher, "usage_entries_by_account", return_value=entries
+        ) as collect:
+            harness.engine._collect_scheduled_usage("1")
+        assert collect.call_args.kwargs["fetch"] == {"1", "3"}
 
 
 class TestIdleHold:
@@ -7856,23 +7931,23 @@ class TestAllAboveHeadroomDoesNotFlap:
         """`math.isfinite(active_recovery_ts)` reads ALL FIVE `inf` states
         as "unknown, hold" -- but two of them are
         ordinary API shapes for an active that is plainly alive and burning:
-        no `resets_at` reported, or a `resets_at` already elapsed. On those
+        no `resets_at` reported, or a `resets_at` already elapsed (such a
+        window no longer counts, so it never reaches the guard). On the first
         the bar now sits on a near-spent active even when the peer is back
         within `RECOVERY_HORIZON_S`.
 
         Same failover setup as the sibling all-spent tests (peer barred at
-        departure, active burns down), then a single tick with four
+        departure, active burns down), then a single tick with three
         variants -- only the ACTIVE's `resets_at` (and, for NEG, the peer's)
         differs across rows:
 
             POS   active reset 400h out, peer back in ~50min  -> SWITCHED
             NEG   active reset 400h out, peer only 60s sooner -> BLOCKED
             DMG-a active reset UNREPORTED, peer back in ~50min-> SWITCHED
-            DMG-b active reset in the PAST, peer back in ~50min-> SWITCHED
 
         POS/NEG must already pass unfixed -- they pin the guard's intended
         behaviour (both controls invariant, per the review's damage table).
-        DMG-a/DMG-b fail against 5c69ad2 because `isfinite` reads the
+        DMG-a fails against 5c69ad2 because `isfinite` reads the
         active's `inf` as "unknown" and holds even though the peer is
         inside the horizon.
         """
@@ -7894,13 +7969,6 @@ class TestAllAboveHeadroomDoesNotFlap:
             (
                 "DMG-a active NO resets_at, peer ~50min out",
                 lambda h: _usage(98.0),
-                lambda h: self._at(h, 3000.0),
-                TickOutcome.SWITCHED,
-                1,
-            ),
-            (
-                "DMG-b active reset in PAST, peer ~50min out",
-                lambda h: _usage(98.0, self._at(h, -3600.0)),
                 lambda h: self._at(h, 3000.0),
                 TickOutcome.SWITCHED,
                 1,
@@ -7963,7 +8031,9 @@ class TestAllAboveHeadroomDoesNotFlap:
         # _perform's lastSwitchAt) with a couple of spares so neither code
         # path can exhaust the sequence.
         clock_values = iter([
-            ranking_now, ranking_now, stale_reread,
+            # Two more reads before the ranking: each collection phase dates
+            # the windows it ranks on.
+            ranking_now, ranking_now, ranking_now, ranking_now, stale_reread,
             stale_reread, stale_reread, stale_reread,
         ])
         with patch.object(h.engine, "clock", side_effect=lambda: next(clock_values)):

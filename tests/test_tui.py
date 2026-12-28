@@ -2061,6 +2061,31 @@ class TestAutoScreen:
                 "user2@example.com"
             )
 
+    async def test_candidates_rank_no_window_past_its_reset(
+        self, tmp_path, fake_engine
+    ):
+        ended = make_entry(100.0, 10.0)
+        ended.last_good["five_hour"]["resets_at"] = _iso_in(-60)
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True, entry=make_entry(91.0, 20.0)),
+                make_account(2, entry=make_entry(40.0, 10.0)),
+                make_account(3, entry=ended),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            from textual.widgets import Static
+
+            plain = app.screen.query_one("#candidates", Static).render().plain
+            assert plain.index("user3@example.com") < plain.index(
+                "user2@example.com"
+            )
+            assert "100% used" not in plain
+
     async def test_candidates_rank_by_policy_headroom_under_a_weekly_line(
         self, tmp_path, fake_engine
     ):
