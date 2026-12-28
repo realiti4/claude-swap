@@ -2849,8 +2849,8 @@ class ClaudeAccountSwitcher:
                     record["weeklyCap"] = normalized
                 data["lastUpdated"] = get_timestamp()
                 self._write_json(self.sequence_file, data)
-        shown = "none" if normalized is None else f"{normalized:g}%"
-        print(f"Account-{account_num} ({email}) weekly cap: {shown}")
+        state = "none" if normalized is None else f"{normalized:g}%"
+        print(f"Account-{account_num} ({email}) weekly cap: {state}")
 
     def set_account_priority(self, identifier: str, priority: object | None) -> None:
         """Set a priority tier, or remove it with None/0. Validate before writing."""

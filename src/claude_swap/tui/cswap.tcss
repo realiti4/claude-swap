@@ -24,7 +24,7 @@ Screen {
 /* -- dashboard menu ----------------------------------------------------------- */
 
 #menu-title {
-    height: 1;
+    height: auto;
     margin-top: 1;
     padding: 0 3;
     color: $secondary;

@@ -79,6 +79,17 @@ class PolicyStoreBase:
         return (s._get_sequence_data() or {})["accounts"][num]
 
 
+class TestSetAccountWeeklyCap(PolicyStoreBase):
+    def test_an_alias_set_since_the_row_was_read_is_no_change(self, temp_home: Path):
+        s = self._fleet(temp_home, count=1)
+        shown = dict(self._record(s, "1"))
+        s.set_alias("1", "work")
+
+        s.set_account_weekly_cap("1", 90, shown=shown)
+
+        assert self._record(s, "1")["weeklyCap"] == pytest.approx(90.0)
+
+
 class TestPolicyFromData(PolicyStoreBase):
     """Reading a policy out of already-loaded sequence data."""
 

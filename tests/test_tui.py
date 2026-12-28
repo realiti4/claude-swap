@@ -1588,16 +1588,22 @@ class TestDashboard:
 
     async def test_cap_goes_to_the_account_the_user_picked(self, temp_home):
         """The slots are swapped while the value menu is open."""
-        switcher = _managing(_TWO_ORGS)
+        email = "a.rather.long.mailbox.name.for.a.narrow.screen@example.com"
+        switcher = _managing(
+            {num: (tag, email, org) for num, (tag, _, org) in _TWO_ORGS.items()}
+        )
         fake = RealRosterSwitcher(switcher, temp_home)
         app = make_app(fake)
-        async with app.run_test(size=(100, 32)) as pilot:
+        async with app.run_test(size=(80, 32)) as pilot:
             await settle(pilot)
-            from textual.widgets import Static
 
             await menu_select(pilot, "cap-menu")
             await menu_select(pilot, "cap:2")
-            title = app.screen.query_one("#menu-title", Static).render().plain
+            heading = app.screen.query_one("#menu-title")
+            title = "".join(
+                line.text for line in heading.render_lines(heading.size.region)
+            )
+            values_height = app.screen.query_one("#menu").size.height
             ClaudeAccountSwitcher().swap_accounts("1", "2")
             app.snapshot = fake.accounts_snapshot()
             await menu_select(pilot, "set-cap:2:80")
@@ -1606,8 +1612,9 @@ class TestDashboard:
 
             assert isinstance(app.screen, OutputModal)
             screen = app.screen.query_one(".modal-output Static").render().plain
-        assert title.endswith("2  me@x.com  [org-two]")
-        assert "it held me@x.com [org-two]" in " ".join(screen.split())
+        assert "[org-two]" in title  # wrapped onto a second row, not cut off
+        assert values_height > 1
+        assert f"it held {email} [org-two]" in " ".join(screen.split())
         assert not any("weeklyCap" in row for row in fake.rows().values())
 
     async def test_remove_line_keeps_its_row_when_the_menu_is_built_twice(
