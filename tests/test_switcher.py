@@ -21064,7 +21064,12 @@ class TestLoginOnlyInTheCredentialsFile:
         assert self._places(s, "rt-file") == slot + ["stash"]
         if slot:
             was = "rt-next" if path == "renewal" else "rt-old"
-            assert "stash" in self._places(s, "rt-two" if uuid == "uuid-2" else was)
+            own = "rt-two" if uuid == "uuid-2" else was
+            assert "replaced-stored-login" in [
+                row.get("reason")
+                for entry, row in s._store._list_unclaimed_credentials().items()
+                if own in s._store._read_unclaimed_credential(entry)[0]
+            ]
         if uuid == "uuid-2" and path != "renewal":
             assert self._held() == "rt-file"  # the target's newer login goes live
 

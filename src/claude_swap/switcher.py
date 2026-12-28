@@ -10436,8 +10436,16 @@ class ClaudeAccountSwitcher:
             if self._has_oauth_token_pair(own):
                 if not _is_later_copy(login, own):
                     continue
-                self._stash_live_credential(
-                    own, "displaced-live-login", slot, None)
+                entry_id = self._store._write_unclaimed_credential(own, {
+                    "reason": "replaced-stored-login",
+                    "configSlot": slot,
+                    "fingerprint": oauth.credential_fingerprint(own),
+                })
+                self._logger.info(
+                    "Account-%s's stored login is being replaced by the live "
+                    "one of the other store: a copy is stashed as %s.",
+                    slot, entry_id,
+                )
             self._rescue_foreign_successor(slot, data, login)
         return kept
 
