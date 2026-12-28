@@ -9437,6 +9437,7 @@ class TestStopWhileATickRuns:
         switch_to.assert_called_once()
         assert harness.active_number() == 1
 
+
 class TestAnEndedLoopDropsTheLock:
     def test_an_error_in_the_delay_keeps_the_engine_live(
         self, harness, monkeypatch

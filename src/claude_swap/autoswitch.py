@@ -79,7 +79,7 @@ from claude_swap.usage_store import (
 
 STATE_FILENAME = "autoswitch_state.json"
 STATE_SCHEMA_VERSION = 1
-# Held for the lifetime of a LIVE engine; a second one starts dry-run.
+# Held for the lifetime of a LIVE engine; a second one is on standby.
 LIVE_LOCK_FILENAME = ".auto-live.lock"
 
 _logger = logging.getLogger("claude-swap")
