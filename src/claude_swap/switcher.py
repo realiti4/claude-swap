@@ -1129,7 +1129,8 @@ class ClaudeAccountSwitcher:
         seeded from the old credentials may now hold a stale or rotated-out token
         that still passes the local reuse check. Drop the profile's credential
         material so the next `cswap run` re-bootstraps from this fresh backup
-        (history is preserved). A LIVE session keeps its own copy untouched — claude
+        (history is preserved, and a login that may be the only copy is set
+        aside first). A LIVE session keeps its own copy untouched — claude
         manages it; pulling credentials out from under a running process would be
         worse than the drift caveat — but gets a stale marker so setup_session
         re-bootstraps it once it is no longer live. A profile with a session
@@ -1233,13 +1234,13 @@ class ClaudeAccountSwitcher:
         expires. ``STALE_MARKER`` is what forces the re-bootstrap regardless,
         and it is the same mechanism the live-session branch already relies on.
 
-        ``OSError``, not ``Exception``. EACCES on the session dir and a
-        read-only mount is the whole fault list above, and both are
-        ``OSError``; the suite's own real-store guard is deliberately NOT an
-        ``OSError`` subclass (``tests/conftest.py``) so that no containment in
-        this codebase can hide a write into the REAL store. Widening this to
-        ``Exception`` disarmed exactly that guard for every write routing
-        through here.
+        ``ClaudeSwitchError`` and ``OSError``, not ``Exception``. A profile
+        login that cannot be read or set aside raises either; EACCES on the
+        session dir and a read-only mount are ``OSError``. The suite's own
+        real-store guard is deliberately neither (``tests/conftest.py``) so
+        that no containment in this codebase can hide a write into the REAL
+        store. Widening this to ``Exception`` disarmed exactly that guard for
+        every write routing through here.
         """
         credentials = pin.without_ids(self, credentials)
         previous, previous_unreadable = self._read_account_credentials_ex(
@@ -1271,7 +1272,7 @@ class ClaudeAccountSwitcher:
                 clear_session_stale(session_dir)
                 return
             self._post_backup_write(account_num, email)
-        except OSError:
+        except (ClaudeSwitchError, OSError):
             from claude_swap.session import mark_session_stale
 
             if mark_session_stale(self._session_dir(account_num, email)):
@@ -3974,6 +3975,78 @@ class ClaudeAccountSwitcher:
                 f"retry {action}."
             )
 
+    def _set_aside_session_login(
+        self, account_num: str, email: str, session_dir: Path
+    ) -> None:
+        """Keep a safety copy (`cswap unclaimed`) of a session profile's login
+        before it is dropped, where it may be the only one.
+
+        Of the slot's own account that is a login that ends or is dated later
+        than the stored one: a later sign-in can end sooner. Dates do not
+        order two accounts, so another account's login, or one whose account
+        cannot be read, is kept whatever its dates. A login some slot stores
+        needs no copy.
+
+        Raises when the profile's login or the stored one cannot be read, or
+        the copy cannot be made, and the caller must then delete nothing.
+        """
+        from claude_swap.session import (
+            read_config_dir_credentials,
+            read_session_identity,
+            session_identity_drifted,
+        )
+
+        login = read_config_dir_credentials(str(session_dir), strict_keychain=True)
+        if not login or not self._has_oauth_token_pair(login):
+            return
+        identity = read_session_identity(session_dir)
+        org_uuid = self.account_identity(account_num)["organizationUuid"]
+        if identity and not session_identity_drifted(session_dir, email, org_uuid):
+            stored, unreadable = self._read_account_credentials_ex(account_num, email)
+            if unreadable:
+                raise CredentialReadError(
+                    f"Account-{account_num}'s stored login cannot be read, so "
+                    "the session profile's login cannot be compared with it."
+                )
+            old, new = (oauth.extract_oauth_data(c) or {} for c in (login, stored))
+            later = any(
+                # By type: a bool is no time, and NaN compares false.
+                type(old.get(key)) in (int, float)
+                and type(new.get(key)) in (int, float)
+                and 0 < new[key]
+                and old[key] > new[key] + margin
+                for key, margin in (
+                    ("expiresAt", 0),
+                    ("refreshTokenExpiresAt", _LINEAGE_STAMP_JITTER_MS),
+                )
+            )
+            if not later:
+                return
+        fingerprint = oauth.credential_fingerprint(login)
+        accounts = (self._get_sequence_data() or {}).get("accounts", {})
+        for num, account in accounts.items():
+            stored, _ = self._read_account_credentials_ex(
+                num, account.get("email", "")
+            )
+            if oauth.credential_fingerprint(stored) == fingerprint:
+                return
+        named_email, named_org = identity or (email, org_uuid)
+        entry_id = self._store._write_unclaimed_credential(
+            login,
+            {
+                "reason": "replaced-session-login",
+                "configSlot": account_num,
+                "fingerprint": fingerprint,
+                "email": named_email,
+                "organizationUuid": named_org,
+            },
+            reuse=True,  # a drop that did not finish is tried again
+        )
+        self._logger.info(
+            "Account-%s's session profile login is being dropped: a copy is "
+            "stashed as %s.", account_num, entry_id,
+        )
+
     def _invalidate_session_credentials(self, account_num: str, email: str) -> None:
         """Drop a session profile's credential material, keeping its history.
 
@@ -3981,6 +4054,9 @@ class ClaudeAccountSwitcher:
         backup; the bootstrap merges .claude.json, so the profile's own
         projects/history survive. Used when backup credentials change under
         an existing profile (e.g. --import --force).
+
+        Raises, with nothing deleted, when the profile's login may be the only
+        copy and cannot be set aside (:meth:`_set_aside_session_login`).
         """
         from claude_swap.session import (
             clear_session_stale,
@@ -3990,6 +4066,7 @@ class ClaudeAccountSwitcher:
         session_dir = self._session_dir(account_num, email)
         if not session_dir.exists():
             return
+        self._set_aside_session_login(account_num, email, session_dir)
         delete_macos_keychain_entry(session_dir)
         (session_dir / ".credentials.json").unlink(missing_ok=True)
         clear_session_stale(session_dir)

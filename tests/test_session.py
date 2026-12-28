@@ -3431,6 +3431,259 @@ class TestGuards:
 
 
 # ---------------------------------------------------------------------------
+# a profile's login is set aside before it is dropped
+# ---------------------------------------------------------------------------
+
+_SIGNED_IN = 9_000_000_000_000
+
+
+def _dated_login(token: str, ends_at: int, signed_in: int = _SIGNED_IN) -> str:
+    return json.dumps({"claudeAiOauth": {
+        "accessToken": f"at-{token}", "refreshToken": token,
+        "expiresAt": ends_at, "refreshTokenExpiresAt": signed_in,
+    }})
+
+
+# The slot's login, what replaces it, and a later sign-in made in the session
+# whose access token ends before either.
+_OLD_LOGIN = _dated_login("rt-old", 6_000_000_000_000)
+_RENEWED_LOGIN = _dated_login("rt-renewed", 8_000_000_000_000)
+_SESSION_LOGIN = _dated_login(
+    "rt-session", 5_000_000_000_000, _SIGNED_IN + 86_400_000
+)
+# Another account's login, with no date to order it by.
+_OTHER_LOGIN = json.dumps({"claudeAiOauth": {
+    "accessToken": "at-other", "refreshToken": "rt-other",
+}})
+_OTHER_CONFIG = json.dumps({"oauthAccount": {
+    "emailAddress": "other@example.com", "organizationUuid": "org-other",
+}})
+
+
+def _set_aside(switcher) -> list[tuple]:
+    store = switcher._store
+    return [
+        (
+            row.get("reason"), row.get("configSlot"), row.get("email"),
+            store._read_unclaimed_credential(entry_id)[0],
+        )
+        for entry_id, row in store._list_unclaimed_credentials().items()
+    ]
+
+
+_SESSION_ROW = (
+    "replaced-session-login", ACCOUNT_NUM, ACCOUNT_EMAIL, _SESSION_LOGIN
+)
+
+
+def _signed_in_profile(switcher, login: str, config: str = CONFIG) -> Path:
+    """Account 2's profile holding ``login`` where Claude Code's own /login
+    leaves it: the Keychain item on macOS, else the credentials file."""
+    session_dir = session_dir_for(
+        switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+    )
+    session_dir.mkdir(parents=True)
+    (session_dir / ".claude.json").write_text(config)
+    if Platform.detect() == Platform.MACOS:
+        macos_keychain.set_password(
+            keychain_service_name(session_dir),
+            session_mod._keychain_account_name(), login,
+        )
+    else:
+        (session_dir / ".credentials.json").write_text(login)
+    return session_dir
+
+
+def _profile_item(session_dir: Path) -> str | None:
+    return macos_keychain.get_password(
+        keychain_service_name(session_dir), session_mod._keychain_account_name()
+    )
+
+
+class TestAProfileLoginIsSetAsideBeforeItIsDropped:
+    @pytest.fixture
+    def switcher(self, seeded_switcher):
+        seeded_switcher._write_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL, _OLD_LOGIN
+        )
+        return seeded_switcher
+
+    @pytest.fixture
+    def no_refresh(self, monkeypatch, auth_status_tracks_seed):
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher, "consume_backup_grant",
+            lambda *a: oauth.RefreshOutcome(None, "consume-busy"),
+        )
+
+    @staticmethod
+    def _write(switcher, login: str = _RENEWED_LOGIN) -> None:
+        switcher._write_account_credentials(ACCOUNT_NUM, ACCOUNT_EMAIL, login)
+
+    @pytest.mark.parametrize(
+        "platform, held, config",
+        [
+            (Platform.LINUX, _SESSION_LOGIN, CONFIG),
+            (Platform.MACOS, _SESSION_LOGIN, CONFIG),
+            (Platform.LINUX, _OTHER_LOGIN, _OTHER_CONFIG),
+        ],
+        ids=["linux", "macos", "another-account"],
+    )
+    def test_a_usage_pass_keeps_the_login_made_in_the_session(
+        self, switcher, monkeypatch, platform, held, config
+    ):
+        """The default login was renewed, and the usage pass stores that one in
+        the slot. What was signed in inside the session is held by nothing
+        else."""
+        monkeypatch.setattr(Platform, "detect", classmethod(lambda cls: platform))
+        switcher = ClaudeAccountSwitcher()
+        data = switcher._get_sequence_data()
+        data["activeAccountNumber"] = int(ACCOUNT_NUM)
+        switcher._write_json(switcher.sequence_file, data)
+        self._write(switcher, _OLD_LOGIN)
+        cfg = switcher._get_claude_config_path()
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(CONFIG)
+        switcher._write_credentials(_RENEWED_LOGIN)
+        session_dir = _signed_in_profile(switcher, held, config)
+        monkeypatch.setattr(oauth, "fetch_oauth_profile", lambda token: {
+            "uuid": "uuid-2", "email": ACCOUNT_EMAIL,
+            "organizationUuid": ORG_UUID,
+        })
+        monkeypatch.setattr(
+            oauth, "try_fetch_usage_for_account",
+            lambda *a, **k: oauth.UsageOutcome({"five_hour": {"pct": 1}}),
+        )
+
+        switcher.usage_entries_by_account()
+
+        assert switcher.read_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        ) == _RENEWED_LOGIN
+        named = "other@example.com" if config == _OTHER_CONFIG else ACCOUNT_EMAIL
+        assert _set_aside(switcher) == [
+            ("replaced-session-login", ACCOUNT_NUM, named, held)
+        ]
+        assert not (session_dir / ".credentials.json").exists()
+
+    def test_a_login_of_a_session_live_during_the_write_is_kept_at_the_next_run(
+        self, switcher, no_refresh
+    ):
+        session_dir = _signed_in_profile(switcher, _SESSION_LOGIN)
+        make_live(session_dir)
+        self._write(switcher)
+        assert _set_aside(switcher) == []
+        (session_dir / "sessions" / f"{os.getpid()}.json").unlink()
+
+        SessionManager(switcher).setup_session("2", share=False)
+
+        assert _set_aside(switcher) == [_SESSION_ROW]
+        assert (session_dir / ".credentials.json").read_text() == _RENEWED_LOGIN
+
+    def test_a_login_of_an_account_that_cannot_be_read_is_kept(self, switcher):
+        _signed_in_profile(switcher, _OTHER_LOGIN, "not json")
+
+        self._write(switcher)
+
+        assert _set_aside(switcher) == [
+            ("replaced-session-login", ACCOUNT_NUM, ACCOUNT_EMAIL, _OTHER_LOGIN)
+        ]
+
+    def test_another_accounts_login_that_a_slot_stores_needs_no_copy(
+        self, switcher
+    ):
+        switcher._write_account_credentials(
+            "1", "account1@example.com", _OTHER_LOGIN
+        )
+        session_dir = _signed_in_profile(switcher, _OTHER_LOGIN, _OTHER_CONFIG)
+
+        self._write(switcher)
+
+        assert _set_aside(switcher) == []
+        assert _profile_item(session_dir) is None
+
+    @pytest.mark.parametrize(
+        "fault", ["no-copy", "stored-unreadable", "item-unreadable"]
+    )
+    def test_a_login_with_no_copy_stays_and_the_run_stops(
+        self, switcher, monkeypatch, no_refresh, fault
+    ):
+        session_dir = _signed_in_profile(switcher, _SESSION_LOGIN)
+        item = keychain_service_name(session_dir)
+        read_item = macos_keychain.get_password
+        read_slot = switcher._read_account_credentials_ex
+
+        def disk_full(*a, **k):
+            raise OSError("disk full")
+
+        def locked(service: str, account: str) -> str | None:
+            if service == item:
+                raise macos_keychain.KeychainError("keychain is locked")
+            return read_item(service, account)
+
+        reads = []
+
+        def unreadable_after_the_writes_own_look(*a):
+            reads.append(a)
+            return read_slot(*a) if len(reads) == 1 else ("", True)
+
+        if fault == "no-copy":
+            monkeypatch.setattr(
+                switcher._store, "_write_unclaimed_credential", disk_full
+            )
+        elif fault == "item-unreadable":
+            monkeypatch.setattr(session_mod, "_STRICT_KEYCHAIN_RETRY_DELAY", 0)
+            monkeypatch.setattr(macos_keychain, "get_password", locked)
+        else:
+            monkeypatch.setattr(
+                switcher, "_read_account_credentials_ex",
+                unreadable_after_the_writes_own_look,
+            )
+
+        self._write(switcher)
+
+        assert switcher.read_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        ) == _RENEWED_LOGIN
+        assert session_mod.is_session_stale(session_dir)
+
+        with pytest.raises(SessionError, match="session profile"):
+            SessionManager(switcher).setup_session("2", share=False)
+
+        assert read_item(item, session_mod._keychain_account_name()) == (
+            _SESSION_LOGIN
+        )
+        assert session_mod.is_session_stale(session_dir)
+        assert not (session_dir / ".credentials.json").exists()
+
+    def test_a_login_dropped_again_is_kept_once(self, switcher, monkeypatch):
+        """An item that cannot be deleted is dropped again at a later write."""
+        session_dir = _signed_in_profile(switcher, _SESSION_LOGIN)
+
+        def refuse(*a):
+            raise macos_keychain.KeychainError("keychain is locked")
+
+        monkeypatch.setattr(macos_keychain, "delete_password", refuse)
+
+        self._write(switcher)
+        self._write(switcher, _dated_login("rt-next", 8_100_000_000_000))
+
+        assert _profile_item(session_dir) == _SESSION_LOGIN
+        assert _set_aside(switcher) == [_SESSION_ROW]
+
+    @pytest.mark.parametrize("held", [
+        _OLD_LOGIN,
+        _dated_login("rt-old", 6_500_000_000_000),
+    ], ids=["the-slots-predecessor", "the-same-sign-in-renewed-access"])
+    def test_an_ordinary_rotation_sets_nothing_aside(self, switcher, held):
+        session_dir = _signed_in_profile(switcher, held)
+
+        self._write(switcher)
+
+        assert _set_aside(switcher) == []
+        assert _profile_item(session_dir) is None
+
+
+# ---------------------------------------------------------------------------
 # history sharing (run.shareHistory / --share-history / --no-share-history)
 # ---------------------------------------------------------------------------
 
