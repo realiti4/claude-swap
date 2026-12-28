@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 import threading
@@ -811,6 +812,71 @@ class TestBootstrap:
         monkeypatch.setattr(
             SessionManager, "_session_validity", lambda *a: "valid"
         )
+
+        manager.setup_session("2", share=False)
+
+        assert (session_dir / ".credentials.json").read_text() == CREDS
+        assert not session_mod.is_session_stale(session_dir)
+
+    @staticmethod
+    def _refuse_the_item_delete(monkeypatch, session_dir: Path):
+        """The profile's item stays readable but cannot be deleted. Returns the
+        working delete."""
+        item = keychain_service_name(session_dir)
+        delete = macos_keychain.delete_password
+
+        def delete_password(service: str, account: str) -> None:
+            if service == item:
+                raise macos_keychain.KeychainError("delete refused")
+            delete(service, account)
+
+        monkeypatch.setattr(macos_keychain, "delete_password", delete_password)
+        return delete
+
+    @pytest.mark.parametrize("marked, login", [
+        (True, ROTATED_CREDS),
+        # Older than the stored login, so it is not saved to the slot first.
+        (False, CREDS.replace('"expiresAt": 1', '"expiresAt": 0')
+                     .replace("stored-", "older-")),
+    ], ids=["marked", "unmarked"])
+    def test_an_item_that_stays_with_another_login_stops_the_launch(
+        self, manager, seeded_switcher, monkeypatch, marked, login
+    ):
+        # An unmarked profile is reused unless the probe refuses it.
+        session_dir = self._signed_in_profile(
+            seeded_switcher, monkeypatch, login,
+            probe_failures=0 if marked else 2,
+        )
+        seed = session_dir / ".credentials.json"
+        seed.write_text(login)
+        if marked:
+            _mark_stale(session_dir)
+        delete = self._refuse_the_item_delete(monkeypatch, session_dir)
+        service = keychain_service_name(session_dir)
+        account = session_mod._keychain_account_name()
+
+        for _ in range(2):
+            with pytest.raises(SessionError, match=re.escape(service)):
+                manager.setup_session("2", share=False)
+            assert session_mod.is_session_stale(session_dir)
+            assert macos_keychain.get_password(service, account) == login
+            assert not seed.exists() or seed.read_text() == login
+
+        monkeypatch.setattr(macos_keychain, "delete_password", delete)
+        manager.setup_session("2", share=False)
+
+        assert macos_keychain.get_password(service, account) is None
+        assert seed.read_text() == CREDS
+        assert not session_mod.is_session_stale(session_dir)
+
+    def test_an_item_that_stays_with_the_stored_login_is_seeded(
+        self, manager, seeded_switcher, monkeypatch
+    ):
+        session_dir = self._signed_in_profile(
+            seeded_switcher, monkeypatch, CREDS, probe_failures=0
+        )
+        _mark_stale(session_dir)
+        self._refuse_the_item_delete(monkeypatch, session_dir)
 
         manager.setup_session("2", share=False)
 

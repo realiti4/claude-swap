@@ -1725,7 +1725,30 @@ class SessionManager:
 
         # Claude reads the keychain before the plaintext file, so a stale hashed
         # entry from an earlier profile at this path would shadow the seed.
-        delete_macos_keychain_entry(session_dir)
+        if not delete_macos_keychain_entry(session_dir):
+            from claude_swap import oauth as _oauth
+
+            service = keychain_service_name(session_dir)
+            try:
+                item = _keychain_entry(service, strict=True)
+            except macos_keychain.KEYCHAIN_ERRORS:
+                item = None  # cannot tell
+            if item and _oauth.credential_fingerprint(
+                item
+            ) != _oauth.credential_fingerprint(creds):
+                # Unmarked, the next run would reuse the profile on that login.
+                if not mark_session_stale(session_dir):
+                    self._logger.error(
+                        "Account %s's session profile kept a Keychain item and "
+                        "could not be marked stale.", account_num,
+                    )
+                raise SessionError(
+                    f"Account-{account_num} ({email}): the session profile's "
+                    "Keychain item still holds another login than the stored "
+                    "one and could not be deleted. Claude would use that one, "
+                    "so nothing was started. Delete the item named "
+                    f'"{service}" in Keychain Access, then run this again.'
+                )
 
         creds_path = session_dir / ".credentials.json"
         atomic_write_text(creds_path, creds)
