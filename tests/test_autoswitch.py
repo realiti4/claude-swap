@@ -8883,25 +8883,6 @@ class TestFreshenRoutesThroughGate:
         assert outcome == TickOutcome.SWITCHED, harness.events
         assert harness.active_number() == 3
 
-    def test_an_api_key_candidate_is_not_held_up_by_its_profile(
-        self, temp_home, monkeypatch
-    ):
-        """A switch adopts no session login for an API key, so the locked item
-        refuses nothing."""
-        h = EngineHarness(temp_home, include_api_key_accounts=True)
-        h.seed(1, "a@example.com")
-        h.seed(2, "key@token.local")
-        h.make_live("a@example.com", 1)
-        data = h.switcher._get_sequence_data()
-        data["accounts"]["2"]["kind"] = "api_key"
-        h.switcher._write_json(h.switcher.sequence_file, data)
-        self._lock_the_profile_of(h, monkeypatch, "2", "key@token.local")
-
-        outcome = h.tick_with_usage({"1": _usage(100), "2": "api key"})
-
-        assert outcome == TickOutcome.SWITCHED, h.events
-        assert h.active_number() == 2
-
     def test_an_unreadable_profile_with_no_other_candidate_is_reported(
         self, temp_home, monkeypatch
     ):

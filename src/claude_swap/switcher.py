@@ -4263,12 +4263,15 @@ class ClaudeAccountSwitcher:
 
         The lenient read answers the older seed file instead, and relocating
         on that answer loses sight of the newer login. A profile marked stale
-        is due to be replaced, so it is not read.
+        is due to be replaced, so it is not read, and neither is an API-key
+        slot's, which has no login family to follow.
         """
         from claude_swap.session import is_session_stale, read_config_dir_credentials
 
         session_dir = self._session_dir(account_num, email)
-        if is_session_stale(session_dir):
+        if self._account_kind(account_num) == "api_key" or is_session_stale(
+            session_dir
+        ):
             return None
         try:
             return read_config_dir_credentials(

@@ -1291,13 +1291,19 @@ class TestRelocationReadsTheProfile:
 
         assert self._slots(seeded_switcher) == before
 
-    def test_a_profile_marked_stale_does_not_stop_a_move(
-        self, seeded_switcher, monkeypatch
+    @pytest.mark.parametrize("why", ["marked-stale", "api-key"])
+    def test_a_profile_whose_login_is_not_kept_does_not_stop_a_move(
+        self, seeded_switcher, monkeypatch, why
     ):
         session_dir = self._profile(
             seeded_switcher, ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS
         )
-        _mark_stale(session_dir)
+        if why == "marked-stale":
+            _mark_stale(session_dir)
+        else:
+            data = seeded_switcher._get_sequence_data()
+            data["accounts"][ACCOUNT_NUM]["kind"] = "api_key"
+            seeded_switcher._write_json(seeded_switcher.sequence_file, data)
         TestBootstrap._lock_the_profile_item(monkeypatch, session_dir)
 
         seeded_switcher.move_account(ACCOUNT_NUM, "5")
@@ -1415,6 +1421,35 @@ class TestAnUnreadableProfileItemStopsTheRefreshAndTheSwitch:
         manager.setup_session("2", share=False)
 
         assert not session_mod.is_session_stale(session_dir)
+
+    @pytest.mark.parametrize("stored", ["readable", "unreadable"])
+    def test_a_marked_profile_the_probe_passes_is_written_again(
+        self, manager, seeded_switcher, monkeypatch, stored
+    ):
+        """A mark left on would hide the login the session rotates next, so
+        the launch writes the profile again, or stops with the mark kept."""
+        session_dir, _ = self._locked(seeded_switcher, monkeypatch)
+        _mark_stale(session_dir)
+        self._post(monkeypatch).return_value = oauth.RefreshOutcome(
+            None, "transient"
+        )
+        monkeypatch.setattr(
+            SessionManager, "_session_validity", lambda *a: "valid"
+        )
+        if stored == "unreadable":
+            monkeypatch.setattr(
+                seeded_switcher, "_read_account_credentials_ex",
+                lambda *a: ("", True),
+            )
+            with pytest.raises(SessionError, match="unreadable right now"):
+                manager.setup_session("2", share=False)
+            assert session_mod.is_session_stale(session_dir)
+            return
+
+        manager.setup_session("2", share=False)
+
+        assert not session_mod.is_session_stale(session_dir)
+        assert (session_dir / ".credentials.json").read_text() == CREDS
 
     @pytest.mark.parametrize(
         "live", [False, True], ids=["no-session", "live-session"]
