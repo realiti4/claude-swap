@@ -15,7 +15,6 @@ snapshot poller runs store-only: the engine is the only fetcher.
 
 from __future__ import annotations
 
-import time
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -42,7 +41,7 @@ from claude_swap.tui.widgets import (
     AccountsPanel,
     fit_login,
     login_segment,
-    usage_summary_text,
+    spend_mini,
 )
 
 if TYPE_CHECKING:
@@ -337,7 +336,6 @@ class AutoScreen(Screen):
         models = parse_model_names(settings.model) if settings else ()
         threshold = settings.threshold if settings else 90.0
         weekly = settings.weekly_threshold if settings else None
-        now = time.time()
         candidates = [
             acc for acc in snap.accounts
             if acc.number != active_number and acc.switchable
@@ -363,19 +361,26 @@ class AutoScreen(Screen):
                     style=palette.muted,
                 )
                 ranked.append((998.0, acc.number))
-            else:
-                # The line only once the lines differ, globally or for this
-                # account.
-                own = weekly is not None or acc.policy.threshold is not None
+            elif binding is None:
                 entry.append("  ")
-                entry.append_text(usage_summary_text(
-                    acc.usage, now, palette,
-                    binding=binding.label if binding else None,
-                    line=binding.line if binding and own else None,
-                ))
-                ranked.append((
-                    -binding.line_headroom if binding else 999.0, acc.number
-                ))
+                entry.append_text(
+                    spend_mini(acc, palette)
+                    or Text("usage unknown", style=palette.muted)
+                )
+                ranked.append((999.0, acc.number))
+            else:
+                # The raw pct of the window that binds, and — only once the
+                # lines differ, globally or for this account — the line it is
+                # judged against.
+                entry.append(
+                    f"  {binding.label} {binding.pct:3.0f}% used",
+                    style=palette.severity(binding.pct),
+                )
+                if weekly is not None or acc.policy.threshold is not None:
+                    entry.append(
+                        f" (line {pct_label(binding.line)}%)", style=palette.muted
+                    )
+                ranked.append((-binding.line_headroom, acc.number))
             lines[acc.number] = (acc, head, entry)
 
         text = Text()
@@ -392,7 +397,6 @@ class AutoScreen(Screen):
                 for acc, head, tail in order
             ],
             budget,
-            wrapping=True,
         ):
             text.append(row)
         return text
