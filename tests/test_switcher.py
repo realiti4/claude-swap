@@ -20856,7 +20856,7 @@ class TestLoginOnlyInTheCredentialsFile:
 
     @pytest.mark.parametrize(("pin", "path", "signed_in", "ends"), [
         (None, "pass", None, _FUTURE), ("standing", "pass", None, _FUTURE),
-        ("cleared", "pass", None, _FUTURE), ("cleared", "add", None, _FUTURE),
+        ("cleared", "pass", None, _FUTURE),
         ("cleared", "add", _FUTURE, _PAST + 1),  # expired: stored with no lookup
     ])
     def test_another_accounts_file_does_not_stand_in_for_a_blank_item(
@@ -20876,8 +20876,10 @@ class TestLoginOnlyInTheCredentialsFile:
                 s.switch_to("2", json_output=True)
         assert self._stored(s) == "rt-old"
 
-    def test_add_does_not_take_the_file_beside_a_blank_item(self):
-        s = self._world(item=self._blank, file=self._new, backup=self._old)
+    @pytest.mark.parametrize("signed_in", [None, _FUTURE])
+    def test_add_does_not_take_the_file_beside_a_blank_item(self, signed_in):
+        item = self._login("", "", 0, signed_in=signed_in)
+        s = self._world(item=item, file=self._new, backup=self._old)
         with self._server(profile=self._ME), pytest.raises(ConfigError):
             s.add_account()
         assert self._stored(s) == "rt-old"

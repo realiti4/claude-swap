@@ -956,11 +956,11 @@ class ClaudeAccountSwitcher:
         self, *, capture: bool = False
     ) -> ActiveCredentials:
         """The store's read, but beside a blanked Keychain item a ``capture``
-        gets that item. Any other read gets the file's login where both have a
-        sign-in date. Else it does only if its account ids name no other
-        account and the slot the config names (the recorded active slot while a
-        pin stands) holds the same refresh token, an earlier login or none:
-        once a pin has run, only the same refresh token.
+        gets that item. Any other read gets the file's login where both have
+        the same sign-in date. Else it does only if its account ids name no
+        other account and the slot the config names (the recorded active slot
+        while a pin stands) holds the same refresh token, an earlier login or
+        none: once a pin has run, only the same refresh token.
         """
         active = self._store._read_active_credentials()
         item = active.item_behind
