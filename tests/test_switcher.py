@@ -17729,6 +17729,45 @@ class TestActiveReloginRecovery:
 
         assert s._read_account_credentials("1", self.EMAIL) == new
 
+    def test_a_save_that_did_not_happen_keeps_the_one_refusal(
+        self, temp_home: Path, monkeypatch
+    ):
+        # The old login ends later than the new one: with the strike gone it
+        # would read as ahead of the new one.
+        old = self._cred("old", 7200)
+        s, net = self._quarantined(temp_home, monkeypatch, old, reading=True)
+        new = self._cred("new")
+        s._write_credentials(new)  # Claude Code's /login
+        net.profile.return_value = None
+
+        self._collect(s)
+
+        assert self._row(s).auth_dead_strikes == 1
+        assert s._read_account_credentials("1", self.EMAIL) == old
+
+        net.profile.return_value = {
+            "uuid": self.UUID, "email": self.EMAIL, "organizationUuid": self.ORG,
+        }
+        past_backoff = s._usage_store.clock() + 600
+        s._usage_store.clock = lambda: past_backoff
+        self._collect(s)
+
+        assert s._read_account_credentials("1", self.EMAIL) == new
+        assert self._row(s).auth_dead_strikes == 0
+
+    def test_a_refused_login_still_live_takes_the_ordinary_retry(
+        self, temp_home: Path, monkeypatch
+    ):
+        old = self._cred("old", 7200)
+        s, net = self._quarantined(temp_home, monkeypatch, old, reading=True)
+        net.usage.return_value = oauth.UsageOutcome(usage=None, error="http-429")
+
+        assert self._collect(s).sentinel is None
+
+        # No new login to save, so only a successful fetch may clear the strike.
+        assert [c[0] for c in net.mock_calls] == ["usage"]
+        assert self._row(s).auth_dead_strikes == 1
+
     def test_no_attempt_inside_the_backoff(self, temp_home: Path, monkeypatch):
         from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
         old = self._cred("old", -3600)

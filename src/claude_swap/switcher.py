@@ -7562,9 +7562,10 @@ class ClaudeAccountSwitcher:
         # Dead refresh-token lineage: quarantine. Surfacing the sentinel here both
         # drives the "re-login needed" display and (via ``num not in sentinels``
         # below) stops the endless fetch loop that would otherwise 401/429 forever.
-        # ``relogged`` holds the quarantined slots that get an attempt all the
-        # same, because a new login is waiting to be saved for them
-        # (_active_login_replaced).
+        # ``relogged`` holds the struck slots that get an attempt all the same,
+        # because a new login is waiting to be saved for them
+        # (_active_login_replaced). One refusal is enough there: a fetch that
+        # succeeds clears the strike even when the save did not happen.
         relogged: set[str] = set()
         session_relogged: set[str] = set()
         for num in info_by_num:
@@ -7576,10 +7577,10 @@ class ClaudeAccountSwitcher:
             # strike doubted or not. Asked once: a heal costs a backup read.
             unread = dataclasses.replace(entry, fetched_at=None)
             held = self._entry_token_dead(unread, num, _i[1], _i[5], _i[4])
-            if held and entry.token_dead():
-                if self._active_login_replaced(entry, _i):
-                    relogged.add(num)
-                elif (
+            if held and self._active_login_replaced(unread, _i):
+                relogged.add(num)
+            elif held and entry.token_dead():
+                if (
                     (fetch is None or num in fetch)
                     and self._session_login_replaced(entry, _i)
                 ):
