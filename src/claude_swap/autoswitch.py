@@ -304,6 +304,10 @@ class PollEvent(AutoSwitchEvent):
     # only when set. Every pct above stays RAW: the lines are applied where
     # the engine compares, never to the numbers it logs.
     weekly_threshold: float | None = None
+    # account number → why it is out of rotation ("disabled", "quarantined",
+    # "login-ended", "no-stored-login"), never the active account. Additive
+    # field.
+    excluded: dict[str, str] = field(default_factory=dict)
 
     def _fields(self) -> dict:
         fields = {
@@ -313,6 +317,8 @@ class PollEvent(AutoSwitchEvent):
         }
         if self.fetch_errors:
             fields["fetchErrors"] = self.fetch_errors
+        if self.excluded:
+            fields["excluded"] = self.excluded
         if self.windows:
             fields["windowsPct"] = self.windows
         if self.weekly_threshold is not None:
@@ -355,6 +361,7 @@ class PollEvent(AutoSwitchEvent):
             used = f"usage unknown ({err})" if err else "usage unknown"
         others = ", ".join(
             f"#{n}: {self._describe(n)}"
+            + (f" ({self.excluded[n].replace('-', ' ')})" if n in self.excluded else "")
             for n in self.headroom
             if n != str(num)
         )
@@ -443,18 +450,29 @@ class UnquarantineEvent(AutoSwitchEvent):
         return f"Account-{self.number} ({self.email}) back in rotation ({self.reason})"
 
 
+def _reset_phrase(reset_at: str | None, account: dict | None) -> str:
+    if not reset_at:
+        return "no reset time known"
+    who = f" (Account-{account['number']})" if account else ""
+    return f"earliest reset {reset_at}{who}"
+
+
 @dataclass(frozen=True)
 class AllExhaustedEvent(AutoSwitchEvent):
     kind: ClassVar[str] = "all-exhausted"
     earliest_reset_at: str | None
+    # account_ref of the account that reset belongs to, or None. Additive field.
+    waiting_on: dict | None = None
 
     def _fields(self) -> dict:
-        return {"earliestResetAt": self.earliest_reset_at}
+        return {
+            "earliestResetAt": self.earliest_reset_at,
+            "waitingOn": self.waiting_on,
+        }
 
     def human(self) -> str:
-        if self.earliest_reset_at:
-            return f"all accounts exhausted; earliest reset {self.earliest_reset_at}"
-        return "all accounts exhausted; no reset time known"
+        reset = _reset_phrase(self.earliest_reset_at, self.waiting_on)
+        return f"all accounts exhausted; {reset}"
 
 
 @dataclass(frozen=True)
@@ -675,6 +693,23 @@ def _every_account_above_threshold(
 
 def _ref(number: str, email: str) -> dict:
     return {"number": int(number), "email": email}
+
+
+def _excluded_accounts(
+    numbers: list[str],
+    *,
+    disabled: set[str],
+    quarantined: set[str],
+    ended: set[str],
+    switchable: set[str],
+) -> dict[str, str]:
+    """Why each of ``numbers`` that is out of rotation is out of it."""
+    why = {num: "no-stored-login" for num in numbers if num not in switchable}
+    # A later reason wins.
+    why |= dict.fromkeys(ended, "login-ended")
+    why |= dict.fromkeys(quarantined, "quarantined")
+    why |= dict.fromkeys(disabled, "disabled")
+    return {num: why[num] for num in numbers if num in why}
 
 
 def _headroom_by_account(
@@ -1510,7 +1545,16 @@ class AutoSwitchEngine:
         )
         # An ended login is no target. The live one is not judged by its copy.
         # Ended logins are still polled: a poll takes over one renewed in a session.
-        quarantined |= self.switcher.ended_login_numbers() - {current}
+        ended = self.switcher.ended_login_numbers()
+        switchable = self.switcher.switchable_account_numbers()
+        excluded = _excluded_accounts(
+            [num for num in headroom if num != current],
+            disabled=set(self.switcher.disabled_account_numbers()),
+            quarantined=quarantined,
+            ended=ended,
+            switchable=set(switchable),
+        )
+        quarantined |= ended - {current}
         self._emit(
             PollEvent(
                 active=active_ref,
@@ -1525,6 +1569,7 @@ class AutoSwitchEngine:
                     for num, entry in entries.items()
                     if usage.get(num) is None and entry.last_error
                 },
+                excluded=excluded,
                 windows={
                     num: pcts
                     for num, value in usage.items()
@@ -1696,7 +1741,6 @@ class AutoSwitchEngine:
             return TickOutcome.NO_ACTION
 
         # -- candidate selection ------------------------------------------
-        switchable = self.switcher.switchable_account_numbers()
         candidates = [
             num
             for num in switchable
@@ -2031,18 +2075,32 @@ class AutoSwitchEngine:
                 )
                 return TickOutcome.BLOCKED
             self._blocked_wait_long = True
-            earliest = self._earliest_recovery(usage)
-            if earliest is not None:
+            reset_at = waiting_on = None
+            recovery = self._earliest_recovery(usage, [current, *candidates])
+            if recovery is not None:
+                earliest, num = recovery
                 self._sleep_until_ts = earliest.timestamp() + RESET_SLACK_S
-            self._emit(
-                AllExhaustedEvent(
-                    earliest_reset_at=(
-                        earliest.isoformat().replace("+00:00", "Z")
-                        if earliest
-                        else None
+                reset_at = earliest.isoformat().replace("+00:00", "Z")
+                waiting_on = _ref(num, self.switcher.account_email(num))
+            if active_headroom is None:
+                # Failover: the active account was not read, so it is not
+                # known to be exhausted.
+                self._emit(
+                    NoSwitchEvent(
+                        reason="active-usage-unknown",
+                        detail=(
+                            "the active account's usage is unknown and every "
+                            "account it could switch to is at its limit; "
+                            + _reset_phrase(reset_at, waiting_on)
+                        ),
                     )
                 )
-            )
+            else:
+                self._emit(
+                    AllExhaustedEvent(
+                        earliest_reset_at=reset_at, waiting_on=waiting_on
+                    )
+                )
             return TickOutcome.BLOCKED
 
         # -- freshen + switch ----------------------------------------------
@@ -3305,23 +3363,26 @@ class AutoSwitchEngine:
             )
 
     def _earliest_recovery(
-        self, usage: dict[str, dict | str | None]
-    ) -> datetime | None:
-        """Earliest moment any account becomes usable again (UTC), or None
-        when that moment can't be proven.
+        self, usage: dict[str, dict | str | None], numbers: list[str]
+    ) -> tuple[datetime, str] | None:
+        """Earliest moment one of ``numbers`` becomes usable again (UTC) and
+        which account that is, or None when that moment can't be proven.
 
         Per account that's the *latest* reset among its ≥100% relevant
         windows — an account blocked on both 5h and a scoped weekly limit
         isn't usable when the 5h rolls over — then the minimum across
-        accounts, the active one included (its recovery also ends the
-        blocked state). A blocked account whose exhausted windows carry no
-        reset time at all could recover at any moment, so it makes the whole
-        answer unprovable: return None and let the bounded blocked-cadence
-        fallback re-check, rather than sleeping toward another account's
-        later known reset."""
+        accounts. The caller passes the active account (its recovery also
+        ends the blocked state) and the candidates; an account out of
+        rotation is never waited for. A blocked account whose exhausted
+        windows carry no reset time at all could recover at any moment, so it
+        makes the whole answer unprovable: return None and let the bounded
+        blocked-cadence fallback re-check, rather than sleeping toward another
+        account's later known reset."""
         earliest: float | None = None
+        earliest_num = ""
         now = self.clock()
-        for value in usage.values():
+        for num in numbers:
+            value = usage.get(num)
             if not isinstance(value, dict):
                 continue
             blocked = [
@@ -3335,10 +3396,10 @@ class AutoSwitchEngine:
             if usable_at is None or usable_at <= now:
                 return None  # blocked with unprovable recovery — don't oversleep
             if earliest is None or usable_at < earliest:
-                earliest = usable_at
+                earliest, earliest_num = usable_at, num
         if earliest is None:
             return None
-        return datetime.fromtimestamp(earliest, tz=timezone.utc)
+        return datetime.fromtimestamp(earliest, tz=timezone.utc), earliest_num
 
     def _emit(self, event: AutoSwitchEvent) -> None:
         try:
