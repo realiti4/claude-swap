@@ -2192,7 +2192,21 @@ class TestAStampFromAClockSetBack:
             {"1": FetchRecord(usage=USAGE)}, IDENT,
             plans={"1": (clock.now + 360, 360.0)}))
         assert store.reserve(["1"], IDENT, respect_plans=True)
-        assert store.entries(IDENT)["1"].decision_value() is None
+        entry = store.entries(IDENT)["1"]
+        assert (entry.last_good, entry.fetched_at) == (None, None)
+
+    def test_a_reading_older_than_the_attempt_ahead_stays(self, store, clock):
+        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
+        self._write_ahead(clock, lambda: store.record(
+            {"1": FetchRecord(error="timeout")}, IDENT))
+        entry = store.entries(IDENT)["1"]
+        assert (entry.last_good, entry.fetched_at) == (USAGE, clock.now)
+        assert entry.last_attempt_at is None
+
+    def test_a_claim_nobody_recorded_is_dropped(self, store, clock):
+        self._write_ahead(
+            clock, lambda: store.reserve(["1"], IDENT, respect_plans=True))
+        assert store.reserve(["1"], IDENT, respect_plans=True)
 
     def test_a_backoff_and_a_hold_are_dropped(self, store, clock):
         def write():

@@ -66,8 +66,8 @@ STALE_OK_S = 300.0  # trusted for switch decisions; older → headroom unknown
 # polling interval.
 CLAIM_TTL_S = 90.0  # in-flight claim window: skip just-claimed accounts
 LEGACY_CLAIM_TTL_S = 10.0  # additive-schema overlap with older collectors
-# A stored time further ahead of the clock than this was written by a clock that has
-# been set back since. Another process's write of a moment ago stays inside it.
+# A stored time further ahead of the clock than this was not written by the clock as
+# it is now. Another process's write of a moment ago stays inside it.
 CLOCK_SLACK_S = 60.0
 
 
@@ -1440,21 +1440,25 @@ def _without_future_stamps(row: dict, now: float) -> dict:
     """``row`` without what a clock ahead of ``now`` wrote: such a reading would
     stay fresh, and its deadlines would hold until the clock is there again.
 
-    A reading or attempt time becomes 0, not absent: a reading with no time is
-    shown without an age, as if it were current.
+    A reading goes with its time: one of unknown age can be shown neither as
+    current nor with an age.
     """
 
     def future(key: str) -> bool:
         return (_num_or_none(row.get(key)) or 0.0) > now + CLOCK_SLACK_S
 
-    late = {k: 0.0 for k in ("fetchedAt", "lastAttemptAt") if future(k)}
+    late = {k for k in ("fetchedAt", "lastAttemptAt") if future(k)}
     if late:
-        gone = ("nextPollAt", "backoffUntil", "claimUntil", "heldUntil", "last429At")
+        gone = late | {
+            "nextPollAt", "backoffUntil", "claimUntil", "heldUntil", "last429At"
+        }
+        if "fetchedAt" in late:
+            gone.add("lastGood")
     elif future("last429At"):
-        gone = ("backoffUntil", "last429At")
+        gone = {"backoffUntil", "last429At"}
     else:
         return row
-    return {**{k: v for k, v in row.items() if k not in gone}, **late}
+    return {k: v for k, v in row.items() if k not in gone}
 
 
 def _pruned_attempts(row: dict, now: float) -> list[float]:
