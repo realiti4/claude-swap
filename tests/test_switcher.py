@@ -20569,8 +20569,8 @@ class TestStoredConfigNamesItsOwnSlot:
 
 class TestALoginLandsInItsOwnSlot:
     """A drifted live login the server attributes to another managed account
-    is stored in that account's slot. The resync runs for slot 2 and the
-    server names slot 1."""
+    is stored in that account's slot when that slot has no working login. The
+    resync runs for slot 2 and the server names slot 1."""
 
     PROFILE = {
         "uuid": "u-1", "email": "c@example.com", "organizationUuid": "o-1",
@@ -20631,13 +20631,17 @@ class TestALoginLandsInItsOwnSlot:
         assert s._read_account_credentials("2", "b@example.com") == labelled
         assert s._get_sequence_data()["activeAccountNumber"] == 2
 
-    @pytest.mark.parametrize("stamp", [0, 427, -427])
-    def test_a_healthy_owner_keeps_its_own_login(self, s, stamp):
+    @pytest.mark.parametrize("signed_in, access_expires", [
+        (0, 1_000), (427, 1_000), (-427, 1_000), (8_000, 3_000),
+    ], ids=["same-stamp", "jitter-after", "jitter-before", "a-later-sign-in"])
+    def test_a_healthy_owner_keeps_its_own_login(
+        self, s, signed_in, access_expires
+    ):
         kept = self._blob("rt-current")
         s._write_account_credentials("1", "c@example.com", kept)
-        previous = self._blob("rt-previous", stamp, access_expires=1_000)
+        found = self._blob("rt-found", signed_in, access_expires)
 
-        assert s._adopt_login_into_owner("2", previous, self.PROFILE) is False
+        assert s._adopt_login_into_owner("2", found, self.PROFILE) is False
 
         assert self._owner_backup(s) == kept
 
@@ -20660,35 +20664,12 @@ class TestALoginLandsInItsOwnSlot:
 
         write.assert_not_called()
 
-    def test_a_condemned_login_is_not_taken_back(self, s):
-        kept = self._blob("rt-kept")
-        s._write_account_credentials("1", "c@example.com", kept)
-        condemned = self._blob("rt-condemned", 8_000, access_expires=3_000)
-        self._strike(s, condemned)
-
-        assert s._adopt_login_into_owner("2", condemned, self.PROFILE) is False
-
-        assert self._owner_backup(s) == kept
-
-    @pytest.mark.parametrize("access_expires, taken", [
-        (3_000, True), (1_000, False),
-    ], ids=["ends-later", "ends-sooner"])
-    def test_a_later_sign_in_replaces_a_healthy_login(
-        self, s, access_expires, taken
-    ):
-        old = self._blob("rt-old")
-        s._write_account_credentials("1", "c@example.com", old)
-        live = self._blob("rt-new", 8_000, access_expires)
-
-        self._resync(s, live)
-
-        assert self._owner_backup(s) == (live if taken else old)
-
     def test_a_usage_pass_saves_a_new_sign_in_and_reads_its_slot_as_active(
         self, s
     ):
         labelled = self._blob("rt-labelled", -86_400_000)
         s._write_account_credentials("1", "c@example.com", self._blob("rt-old"))
+        self._strike(s)
         s._write_account_credentials("2", "b@example.com", labelled)
         live = self._blob("rt-new", 86_400_000, access_expires=3_000)
         s._write_credentials(live)
@@ -20708,20 +20689,12 @@ class TestALoginLandsInItsOwnSlot:
         assert s._read_account_credentials("2", "b@example.com") == labelled
         assert s.current_account_number() == "1"
 
-    def test_a_renewal_of_the_stored_login_reaches_the_owner(self, s):
-        self._resync(s, self._blob("rt-live", access_expires=1_000))
-        renewed = self._blob("rt-renewed", 427)
-        s._write_credentials(renewed)
-
-        self._resync(s, renewed)
-
-        assert self._owner_backup(s) == renewed
-
     def test_an_unreadable_owner_backup_is_kept_and_tried_again(
         self, s, monkeypatch
     ):
         kept = self._blob("rt-old")
         s._write_account_credentials("1", "c@example.com", kept)
+        self._strike(s)
         live = self._blob("rt-new", 8_000, access_expires=3_000)
 
         with monkeypatch.context() as m:
@@ -20741,15 +20714,13 @@ class TestALoginLandsInItsOwnSlot:
     def test_a_renewal_made_while_the_server_was_asked_is_not_stored_behind(
         self, s, signed_in, written
     ):
-        kept = self._blob("rt-kept")
-        s._write_account_credentials("1", "c@example.com", kept)
         asked_for = self._blob("rt-a", 10_000, access_expires=3_000)
         s._write_credentials(self._blob("rt-b", signed_in))
 
         stored = s._adopt_login_into_owner("2", asked_for, self.PROFILE)
 
         assert stored is written
-        assert self._owner_backup(s) == (asked_for if written else kept)
+        assert self._owner_backup(s) == (asked_for if written else "")
 
     def test_a_busy_claude_lock_leaves_the_login_for_the_next_pass(self, s):
         live = self._blob("rt-live")

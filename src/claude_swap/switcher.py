@@ -4575,14 +4575,15 @@ class ClaudeAccountSwitcher:
     def _adopt_login_into_owner(
         self, account_num: str, creds: str, resolved: dict
     ) -> bool:
-        """Store a credential in the slot the server says owns it.
+        """Store a credential in the slot the server says owns it, if that
+        slot has no working login.
 
         ``account_num`` is the slot the server ruled out. Returns whether the
         question is settled for this lineage: True once the owner holds this
         login. False where nothing was decided (no single owner, an unreadable
-        or still healthy backup, a struck or renewed login, a change during the
-        lock wait), so the caller keeps the resolved profile and a later pass
-        retries with no second request.
+        or working backup, a renewed login, a change during the lock wait), so
+        the caller keeps the resolved profile and a later pass retries with no
+        second request.
         Lock contention raises ``LockError``, which is retried the same way.
         Never moves ``activeAccountNumber``: a sign-in is not a switch.
         """
@@ -4615,20 +4616,15 @@ class ClaudeAccountSwitcher:
                 == oauth.credential_fingerprint(creds)
             ):
                 return True  # already there; re-writing only shifts .prev
-            # A healthy slot gives way only to a later copy of its login. A
-            # dead one takes any login but the one the server refused.
-            if (
-                stored
-                and not self._slot_token_dead(owner, owner_email)
-                and not _is_later_copy(creds, stored)
-            ):
-                return False
-            org = acc.get("organizationUuid") or ""
-            if self._login_is_struck(owner, owner_email, org, creds):
+            # Only an empty or dead slot takes it. A renewal of ``creds``
+            # would not reach this slot while the config names another one,
+            # so a working login would be traded for one that gets spent.
+            if stored and not self._slot_token_dead(owner, owner_email):
                 return False
             with claude_credentials_lock():
-                # Read the roster and the owner's login again: a writer that
-                # takes no ``lock_file`` may have moved them during the wait.
+                # Read the roster and the owner's login again. ``purge``, the
+                # org-field backfill (``_migrate_org_fields``) and the macOS
+                # Keychain migration write them without ``lock_file``.
                 if (self._get_sequence_data() or {}) != data or (
                     self._read_account_credentials_ex(owner, owner_email)
                     != (stored, False)
@@ -4650,6 +4646,7 @@ class ClaudeAccountSwitcher:
                 self._write_account_credentials(owner, owner_email, creds)
             # The strike condemned the generation this write just replaced, and
             # one left standing keeps the slot out of every collect pass.
+            org = acc.get("organizationUuid") or ""
             try:
                 self._usage_store.clear_dead_token(
                     [owner], {owner: (owner_email, org)}
@@ -7510,8 +7507,9 @@ class ClaudeAccountSwitcher:
         endpoint just accepted it). Definitive verdicts are memoized per
         lineage so a persistent drift state doesn't re-probe every pass.
 
-        A login the oracle attributes to another account goes to the slot that
-        owns it (:meth:`_adopt_login_into_owner`), never to this one.
+        A login the oracle attributes to another account is never stored here.
+        It goes to the slot that owns it when that slot has no working login
+        (:meth:`_adopt_login_into_owner`).
 
         :meth:`_save_active_login` calls this before any usage request, for a
         quarantined slot's new login. The probe is then that token's first
@@ -8170,18 +8168,6 @@ class ClaudeAccountSwitcher:
             [slot], {slot: (email, org_uuid or "")}, claims={slot: claim_id}
         )
         return slot in cleared
-
-    def _login_is_struck(
-        self, num: str, email: str, org: str, creds: str
-    ) -> bool:
-        """Whether ``creds`` is the generation this slot's strike condemned.
-
-        Adopting it heals nothing and would clear the very strike that
-        describes it. An unbound strike (no fingerprint) matches nothing.
-        """
-        entry = self._usage_store.entries({num: (email, org)}).get(num)
-        fp = oauth.credential_fingerprint(creds)
-        return fp is not None and fp == getattr(entry, "struck_fingerprint", None)
 
     def _slot_token_dead(self, num: str, email: str) -> bool:
         """Is this slot quarantined as refresh-token-dead, right now?
