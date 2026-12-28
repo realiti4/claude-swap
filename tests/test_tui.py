@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import re
 import sys
 import threading
 import time
@@ -959,6 +960,63 @@ class TestDashboard:
         assert bar == bar_cells(25.0, width, threshold=50.0).plain
         assert bar != bar_cells(25.0, width, threshold=90.0).plain
 
+    @pytest.mark.parametrize("columns", [80, 140])
+    async def test_compact_rows_start_their_usage_at_one_column(
+        self, columns, tmp_path, monkeypatch
+    ):
+        from claude_swap.tui import widgets
+
+        def account(number, email, org="", **kwargs):
+            acc = make_account(number, email=email, **kwargs)
+            return dataclasses.replace(acc, org_name=org)
+
+        accounts = [
+            make_account(1, active=True),
+            account(2, "a@b.io"),
+            account(3, "firstname.lastname@example.com", "Example Engineering Organization"),
+            account(4, "u4@acme.io", "work", alias="w", disabled=True),
+            account(5, "u5@b.io", entry=make_entry(5.0, None)),
+            account(6, "u6@b.io", entry=make_entry(100.0, 40.0)),
+            account(7, "u7@b.io", entry=make_entry(sentinel=USAGE_API_KEY)),
+            account(8, "u8@b.io", entry=make_entry(3.0, 50.0, spend=_spend(95.0))),
+        ]
+        app = make_app(FakeSwitcher(accounts, tmp_path))
+        app.org_tag = "on"
+        async with app.run_test(size=(columns, 60)) as pilot:
+            await settle(pilot)
+            panel = app.screen.query_one(widgets.AccountsPanel)
+
+            async def drawn():
+                panel.refresh(layout=True)
+                await pilot.pause()
+                rows = {
+                    words[0]: line
+                    for line in panel.render().plain.splitlines()
+                    if (words := line.split()) and words[0] in "2345678"
+                }
+                return rows, panel.size.height
+
+            real = widgets.mini_account_text
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    widgets, "mini_account_text",
+                    lambda *args, column=None, **kwargs: real(*args, **kwargs),
+                )
+                unpadded, unpadded_height = await drawn()
+            rows, height = await drawn()
+            width = panel.size.width
+
+        padded = {n for n in rows if rows[n] != unpadded[n]}
+        # The long name has no room on the narrow panel and stays as it was.
+        assert padded == set("245678") | ({"3"} if columns == 140 else set())
+        usage = re.compile("5h |" + re.escape(tui_data.sentinel_label(USAGE_API_KEY)))
+        assert len({usage.search(rows[n]).start() for n in padded}) == 1, rows
+        assert len({rows[n].index("7d ") for n in "248"}) == 1, rows
+        assert all(len(rows[n]) <= width for n in padded), rows
+        if columns == 80:
+            assert len(rows["6"]) == width  # a row as long as the panel stays whole
+        assert height == unpadded_height
+
     async def test_disabled_marker_on_active_card_and_mini(self, tmp_path):
         # A disabled account is still shown; it's just annotated so the user
         # can see it's held out of auto-rotation — on the full card when it's
@@ -1017,7 +1075,7 @@ class TestDashboard:
 
             panel = app.screen.query_one(AccountsPanel).render().plain
             mini_part = panel.split("user2@example.com", 1)[1]
-            assert "5h 92%" in mini_part
+            assert "5h  92%" in mini_part
             assert "7d" not in mini_part
 
     async def test_mini_line_shows_a_budget_only_account(self, tmp_path):
