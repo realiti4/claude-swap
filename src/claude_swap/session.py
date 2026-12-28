@@ -1603,7 +1603,7 @@ class SessionManager:
             why = (
                 f"a Claude session runs in its session profile (PID {pids}), and "
                 f"its login {unconfirmed}, so nothing in the profile was changed. "
-                "Run this again, or exit it first if this repeats."
+                "Run this again. Close that instance first if this repeats."
                 f"{session_details(live)}"
             )
         raise SessionError(f"Account-{account_num} ({email}): {why}")

@@ -1053,7 +1053,7 @@ class TestBootstrap:
             make_live(session_dir)
             refusal = (
                 rf"\(PID {os.getpid()}\).*could not be confirmed.*"
-                "Run this again, or exit it first"
+                r"Run this again\. Close that instance first"
             )
         else:
             (session_dir / "sessions").mkdir(parents=True)
