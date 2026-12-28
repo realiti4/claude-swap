@@ -4576,15 +4576,15 @@ class ClaudeAccountSwitcher:
         self, account_num: str, creds: str, resolved: dict
     ) -> bool:
         """Store a credential in the slot the server says owns it, if that
-        slot has no working login.
+        slot's login is marked dead.
 
         ``account_num`` is the slot the server ruled out. Returns whether the
         question is settled for this lineage: True once the owner holds this
         login, or when the slot asked about now is the owner. False where
-        nothing was decided (no single owner, an unreadable or working backup,
-        a newer login in the owner's session profile, a renewed login, a change
-        during the lock wait), so the caller keeps the resolved profile and a
-        later pass retries with no second request.
+        nothing was decided (no single owner, a backup that is unreadable,
+        empty or not marked dead, a newer login in the owner's session profile,
+        a renewed login, a change during the lock wait), so the caller keeps
+        the resolved profile and a later pass retries with no second request.
         Lock contention raises ``LockError``, which is retried the same way.
         Never moves ``activeAccountNumber``: a sign-in is not a switch.
         """
@@ -4607,20 +4607,19 @@ class ClaudeAccountSwitcher:
             owner_email = (acc.get("email") or "").strip()
             if not owner_email:
                 return False  # no single slot owns it, or nothing keys a write
-            stored, unreadable = self._read_account_credentials_ex(
-                owner, owner_email
-            )
-            if unreadable:
-                return False  # a read that failed is not an empty slot
-            if stored and (
+            stored, _ = self._read_account_credentials_ex(owner, owner_email)
+            if not stored:
+                # None stored, or the read failed: nothing to judge as dead.
+                return False
+            if (
                 oauth.credential_fingerprint(stored)
                 == oauth.credential_fingerprint(creds)
             ):
                 return True  # already there; re-writing only shifts .prev
-            # Only an empty or dead slot takes it. A renewal of ``creds``
-            # would not reach this slot while the config names another one,
-            # so a working login would be traded for one that gets spent.
-            if stored and not self._slot_token_dead(owner, owner_email):
+            # Only a slot marked dead takes it. A renewal of ``creds`` would
+            # not reach this slot while the config names another one, so a
+            # working login would be traded for one that gets spent.
+            if not self._slot_token_dead(owner, owner_email):
                 return False
             org = acc.get("organizationUuid") or ""
             session = self._session_profile_ahead(owner, owner_email, org)
@@ -7517,7 +7516,7 @@ class ClaudeAccountSwitcher:
         lineage so a persistent drift state doesn't re-probe every pass.
 
         A login the oracle attributes to another account is never stored here.
-        It goes to the slot that owns it when that slot has no working login
+        It goes to the slot that owns it when that slot's login is marked dead
         (:meth:`_adopt_login_into_owner`).
 
         :meth:`_save_active_login` calls this before any usage request, for a

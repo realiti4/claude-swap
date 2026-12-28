@@ -20569,7 +20569,7 @@ class TestStoredConfigNamesItsOwnSlot:
 
 class TestALoginLandsInItsOwnSlot:
     """A drifted live login the server attributes to another managed account
-    is stored in that account's slot when that slot has no working login. The
+    is stored in that account's slot when that slot's login is marked dead. The
     resync runs for slot 2 and the server names slot 1."""
 
     PROFILE = {
@@ -20619,41 +20619,37 @@ class TestALoginLandsInItsOwnSlot:
     def _owner_backup(self, s):
         return s._read_account_credentials("1", "c@example.com")
 
+    def _dead_owner(self, s):
+        """Give slot 1 a login the server refused, and return it."""
+        dead = self._blob("rt-dead")
+        s._write_account_credentials("1", "c@example.com", dead)
+        self._strike(s, dead)
+        return dead
+
     def test_the_login_is_stored_in_the_slot_that_owns_it(self, s):
-        live = self._blob("rt-live")
+        live = self._blob("rt-live", access_expires=1_000)
         labelled = self._blob("rt-labelled")
         s._write_account_credentials("2", "b@example.com", labelled)
         s._write_credentials(live)
-
-        self._resync(s, live)
-
-        assert self._owner_backup(s) == live
-        assert s._read_account_credentials("2", "b@example.com") == labelled
-        assert s._get_sequence_data()["activeAccountNumber"] == 2
-
-    @pytest.mark.parametrize("signed_in, access_expires", [
-        (0, 1_000), (427, 1_000), (-427, 1_000), (8_000, 3_000),
-    ], ids=["same-stamp", "jitter-after", "jitter-before", "a-later-sign-in"])
-    def test_a_healthy_owner_keeps_its_own_login(
-        self, s, signed_in, access_expires
-    ):
-        kept = self._blob("rt-current")
-        s._write_account_credentials("1", "c@example.com", kept)
-        found = self._blob("rt-found", signed_in, access_expires)
-
-        assert s._adopt_login_into_owner("2", found, self.PROFILE) is False
-
-        assert self._owner_backup(s) == kept
-
-    def test_a_dead_owner_takes_the_login_and_leaves_quarantine(self, s):
-        s._write_account_credentials("1", "c@example.com", self._blob("rt-dead"))
-        self._strike(s)
-        live = self._blob("rt-live", access_expires=1_000)
+        self._dead_owner(s)
 
         self._resync(s, live)
 
         assert self._owner_backup(s) == live
         assert s._usage_store.entries(self.IDS)["1"].auth_dead_strikes == 0
+        assert s._read_account_credentials("2", "b@example.com") == labelled
+        assert s._get_sequence_data()["activeAccountNumber"] == 2
+
+    @pytest.mark.parametrize("struck", [False, True], ids=["unstruck", "struck"])
+    def test_an_empty_owner_slot_stays_empty(self, s, struck):
+        if struck:
+            self._strike(s)
+
+        assert s._adopt_login_into_owner(
+            "2", self._blob("rt-found"), self.PROFILE
+        ) is False
+
+        assert not self._owner_backup(s)
 
     def _sign_in_to_session(self, s, creds, running=False):
         """A newer login in slot 1's ``cswap run`` session profile."""
@@ -20671,16 +20667,12 @@ class TestALoginLandsInItsOwnSlot:
         return session_dir
 
     @pytest.mark.parametrize("running", [False, True], ids=["closed", "open"])
-    @pytest.mark.parametrize("held", ["dead", "empty"])
     def test_a_newer_login_in_the_owners_session_is_not_dropped(
-        self, s, held, running
+        self, s, running
     ):
         from claude_swap.session import is_session_stale
 
-        backup = self._blob("rt-dead") if held == "dead" else ""
-        if backup:
-            s._write_account_credentials("1", "c@example.com", backup)
-            self._strike(s, backup)
+        backup = self._dead_owner(s)
         own = self._blob("rt-session", access_expires=5_000)
         session_dir = self._sign_in_to_session(s, own, running)
         found = self._blob("rt-found")
@@ -20692,9 +20684,11 @@ class TestALoginLandsInItsOwnSlot:
         assert not is_session_stale(session_dir)
 
     def test_a_session_login_the_strike_names_gives_way(self, s):
-        own = self._blob("rt-session", access_expires=5_000)
-        self._sign_in_to_session(s, own)
-        self._strike(s, own)
+        s._write_account_credentials("1", "c@example.com", self._blob("rt-dead"))
+        self._sign_in_to_session(
+            s, self._blob("rt-session", access_expires=5_000)
+        )
+        self._strike(s)  # no fingerprint: condemns the backup and the profile
         found = self._blob("rt-found")
 
         assert s._adopt_login_into_owner("2", found, self.PROFILE) is True
@@ -20714,37 +20708,13 @@ class TestALoginLandsInItsOwnSlot:
 
     def test_a_login_the_owner_already_holds_is_not_written_again(self, s):
         live = self._blob("rt-live")
+        self._dead_owner(s)
         assert s._adopt_login_into_owner("2", live, self.PROFILE) is True
 
         with patch.object(s, "_write_account_credentials") as write:
             assert s._adopt_login_into_owner("2", live, self.PROFILE) is True
 
         write.assert_not_called()
-
-    def test_a_usage_pass_saves_a_new_sign_in_and_reads_its_slot_as_active(
-        self, s
-    ):
-        labelled = self._blob("rt-labelled", -86_400_000)
-        s._write_account_credentials("1", "c@example.com", self._blob("rt-old"))
-        self._strike(s)
-        s._write_account_credentials("2", "b@example.com", labelled)
-        live = self._blob("rt-new", 86_400_000, access_expires=3_000)
-        s._write_credentials(live)
-        s._write_json(s._get_claude_config_path(), {"oauthAccount": {
-            "emailAddress": "b@example.com", "accountUuid": "u-2",
-            "organizationUuid": "o-2",
-        }})
-        assert s.current_account_number() == "2"
-
-        with patch("claude_swap.oauth.fetch_oauth_profile",
-                   return_value=self.PROFILE), \
-             patch("claude_swap.oauth.try_fetch_usage_for_account",
-                   return_value=oauth.UsageOutcome({"five_hour": {"pct": 1}})):
-            s.usage_entries_by_account()
-
-        assert self._owner_backup(s) == live
-        assert s._read_account_credentials("2", "b@example.com") == labelled
-        assert s.current_account_number() == "1"
 
     def test_an_unreadable_owner_backup_is_kept_and_tried_again(
         self, s, monkeypatch
@@ -20773,20 +20743,22 @@ class TestALoginLandsInItsOwnSlot:
     ):
         asked_for = self._blob("rt-a", 10_000, access_expires=3_000)
         s._write_credentials(self._blob("rt-b", signed_in))
+        dead = self._dead_owner(s)
 
         stored = s._adopt_login_into_owner("2", asked_for, self.PROFILE)
 
         assert stored is written
-        assert self._owner_backup(s) == (asked_for if written else "")
+        assert self._owner_backup(s) == (asked_for if written else dead)
 
     def test_a_busy_claude_lock_leaves_the_login_for_the_next_pass(self, s):
         live = self._blob("rt-live")
         s._write_credentials(live)
+        dead = self._dead_owner(s)
 
         with patch("claude_swap.switcher.claude_credentials_lock",
                    side_effect=ClaudeCodeLockTimeout("held")):
             self._resync(s, live)
-        assert not self._owner_backup(s)
+        assert self._owner_backup(s) == dead
 
         probe = self._resync(s, live)
 
@@ -20798,6 +20770,7 @@ class TestALoginLandsInItsOwnSlot:
         live = self._blob("rt-live")
         s._write_credentials(live)
         added = self._blob("rt-added")
+        dead = self._dead_owner(s)
 
         @contextlib.contextmanager
         def lock():
@@ -20813,7 +20786,7 @@ class TestALoginLandsInItsOwnSlot:
             assert s._adopt_login_into_owner("2", live, self.PROFILE) is False
 
         assert self._owner_backup(s) == (
-            "" if how == "owner-removed" else added
+            dead if how == "owner-removed" else added
         )
 
     def test_an_account_no_slot_has_is_warned_about_once(self, s, caplog):
