@@ -1918,10 +1918,10 @@ class CredentialStore:
     # without storing them in the slot it leaves (invariant: never
     # overwrite the live store without preserving what was in it — the bytes
     # may be the only live copy of some account's refresh token), and for a
-    # stored login a live one replaces. Entries are append-only base64 files with a JSON manifest carrying the
-    # classification evidence; nothing consumes them automatically — recovery
-    # is the documented `cswap login N`, and these files are
-    # forensic material for maintainers.
+    # stored login a live one replaces. Entries are append-only base64 files
+    # with a JSON manifest carrying the classification evidence; nothing
+    # consumes them automatically — recovery is the documented `cswap login N`,
+    # and these files are forensic material for maintainers.
     #
     # Deliberately 0600 files on every platform, unlike the slot backups and
     # ``.prev``, which route to the macOS Keychain when it is in use: a failed
