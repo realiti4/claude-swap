@@ -343,6 +343,20 @@ def _end_mini(text: Text, acc: AccountSnapshot, form: str | None, now: float, pa
     return text
 
 
+def spend_mini(acc: AccountSnapshot, palette: Palette) -> Text | None:
+    """The mini ``$$ 95%`` of an account's spend, or None when it reports none."""
+    last_good = acc.usage.last_good
+    spend = last_good.get("spend") if isinstance(last_good, dict) else None
+    if not spend:
+        return None
+    pct = float(spend["pct"])
+    color = palette.severity(pct)
+    stale = acc.usage.age_s is not None and acc.usage.age_s > STALE_OK_S
+    return Text.assemble(
+        ("$$ ", palette.muted), (f"{pct:.0f}%", f"{color} dim" if stale else color)
+    )
+
+
 def mini_account_text(
     acc: AccountSnapshot,
     now: float,
@@ -354,8 +368,9 @@ def mini_account_text(
     """One minimized line for an inactive account.
 
     ``2  work@acme.dev [personal]   5h 92% · 7d 63%`` — pcts only, severity
-    colored; a window at/over 100% brings its reset countdown along, and a
-    maxed per-model window shows as ``Fable (!)``. Sentinel states show
+    colored; a window at/over 100% brings its reset countdown along, a
+    maxed per-model window shows as ``Fable (!)``, and spend ends the usage
+    as its percentage alone (``$$ 95%``). Sentinel states show
     their label instead. ``login`` is the form of the ``· re-login in …``
     note that ends the row while the login is due (see ``LOGIN_FORMS``).
     """
@@ -425,6 +440,12 @@ def mini_account_text(
         if parts:
             text.append(" · ", style=palette.track)
         text.append(f"{name} (!)", style=palette.sev_crit)
+        parts += 1
+    spend = spend_mini(acc, palette)
+    if spend:
+        if parts:
+            text.append(" · ", style=palette.track)
+        text.append_text(spend)
         parts += 1
     if not parts:
         text.append("usage unknown", style=palette.muted)
