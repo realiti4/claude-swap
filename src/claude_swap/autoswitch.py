@@ -73,6 +73,7 @@ from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.usage_store import (
     STALE_OK_S,
     UsageEntry,
+    UsageStore,
     due_candidates,
     plan_oversleeps_interval,
 )
@@ -3471,9 +3472,11 @@ class AutoSwitchEngine:
         active account full. One already full as the sleep begins does not end
         it: the tick has decided on that."""
 
+        path = UsageStore(self.switcher.backup_dir / "cache").path
+
         def written() -> int | None:
             try:
-                return self.switcher._usage_store.path.stat().st_mtime_ns
+                return path.stat().st_mtime_ns
             except OSError:
                 return None
 
