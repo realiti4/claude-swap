@@ -1503,6 +1503,23 @@ class TestAdaptiveScheduler:
         assert outcome is TickOutcome.SWITCHED
         assert self._switches(h) == [(2, lands, "at-limit")]
 
+    def _run_a_session_on(self, h, monkeypatch, num):
+        profile = h.switcher._session_dir(num, self._EMAILS[num])
+        monkeypatch.setattr(
+            "claude_swap.session.scan_live_sessions",
+            lambda d: ([_live_session(1)] if d == profile else [], 0),
+        )
+
+    def test_an_old_reading_is_taken_when_the_measured_peer_cannot_be(
+        self, temp_home, monkeypatch
+    ):
+        h, _, outcome = self._spent_active_beside_an_unread_peer(
+            temp_home, monkeypatch, third=_usage(10),
+            before_refusal=lambda h: self._run_a_session_on(h, monkeypatch, "3"),
+        )
+        assert outcome is TickOutcome.SWITCHED
+        assert self._switches(h) == [(2, 1, "at-limit")]
+
     @pytest.mark.parametrize(
         "active_pct, strategy, reason",
         [
@@ -1532,11 +1549,7 @@ class TestAdaptiveScheduler:
             data["accounts"]["3"]["kind"] = "api_key"
             h.switcher._write_json(h.switcher.sequence_file, data)
             if held:  # a session runs on account 1, so it cannot be taken
-                profile = h.switcher._session_dir("1", "a@example.com")
-                monkeypatch.setattr(
-                    "claude_swap.session.scan_live_sessions",
-                    lambda d: ([_live_session(1)] if d == profile else [], 0),
-                )
+                self._run_a_session_on(h, monkeypatch, "1")
 
         h, _, outcome = self._spent_active_beside_an_unread_peer(
             temp_home, monkeypatch, third=_usage(0),

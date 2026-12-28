@@ -1944,10 +1944,10 @@ class AutoSwitchEngine:
                 thresholds=thresholds,
             )
 
-        if trigger == "at-limit" and not ordered and not priority_mode:
-            # The active is spent and the measured peers, judged above, gave
-            # nothing: one whose check is only being throttled is judged on its
-            # last reading.
+        if trigger == "at-limit" and not priority_mode:
+            # The active is spent: a peer whose check is only being throttled
+            # is judged on its last reading, behind the measured ones, and is
+            # reached when none of those can be taken.
             last = {
                 num: value
                 for num in oauth_candidates
@@ -1967,8 +1967,8 @@ class AutoSwitchEngine:
                 thresholds=thresholds,
             )[0]
             if unread:
-                # The metered key stays behind them, for one that cannot be taken.
-                ordered = unread + api_key_candidates
+                # A metered key follows only where no measured peer qualified.
+                ordered = ordered + unread if ordered else unread + api_key_candidates
 
         priority_active_ready = priority_mode and current in switchable and self._priority_ready(
             usage.get(current), headroom.get(current), settings, thresholds[current]
