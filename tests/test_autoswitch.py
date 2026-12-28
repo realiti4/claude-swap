@@ -6315,6 +6315,7 @@ class TestAllAboveHeadroomDoesNotFlap:
             (None, (78, 20), (90, 20), 1),   # 5h line reached, 12 points of room
             (80.0, (65, 20), (30, 80), 1),   # only the weekly line reached
             (None, (81, 20), (90, 20), 2),   # 9 points of room: stays barred
+            (80.0, (30, 78), (90, 20), 2),   # 2 points under its weekly line
         ],
     )
     def test_the_account_left_is_taken_again_once_the_active_is_at_its_line(

@@ -2216,10 +2216,10 @@ class AutoSwitchEngine:
         this bars, it is a move the outbound leg would have made on its own
         merits. BUT ONLY IF `_left_account_recovered` SAYS SO. The ratio
         compares against the ACTIVE, and the active burns, so ungated it comes
-        true on a target that has done nothing. Measured on the cited walk, the barred
-        account held 4.0 pts at departure and 4.0 pts at every return; the
-        ratio fired purely because the active fell to 2.0, which is the flap
-        arriving through the release instead of through the ranking.
+        true on a target that has done nothing. Measured on the cited walk, the
+        barred account held 4.0 pts at departure and 4.0 pts at every return;
+        the ratio fired purely because the active fell to 2.0, which is the
+        flap arriving through the release instead of through the ranking.
         `recovered` is that gate, computed once per snapshot by
         `_left_account_recovered` and shared with the leaves-nothing retry in
         `_rank` so the two cannot disagree.
@@ -2312,8 +2312,8 @@ class AutoSwitchEngine:
         This is the release the bar needs and the ranking cannot supply. A bar
         that leaves nothing is a stall, but "leaves nothing" is also what every
         flap looks like on two accounts, so lifting on emptiness alone lifts
-        always. The distinction is not in the present state — it is between the
-        present and the moment of departure, which is why `_perform` records
+        always. For the headroom and recovery legs the distinction is between
+        the present and the moment of departure, which is why `_perform` records
         that moment (`leftHeadroom` / `leftRecoveryAt`) alongside
         `lastSwitchFrom`.
 
