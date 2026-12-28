@@ -818,8 +818,16 @@ def test_without_a_pin_folder_a_command_costs_what_it_did(
     machine.s._write_credentials(login("a", 2, ids=ids))
     s = machine.s
     ours = Mock()
-    for name in ("_login_stamp_slot", "_ask_whose_login"):
-        monkeypatch.setattr(s, name, ours)
+    monkeypatch.setattr(s, "_ask_whose_login", ours)
+    stamps = s._login_stamp_slot
+
+    def pins_stamps(*args, strict=False, **kwargs):
+        # The strict question is asked with or without a pin.
+        if not strict:
+            ours()
+        return stamps(*args, strict=strict, **kwargs)
+
+    monkeypatch.setattr(s, "_login_stamp_slot", pins_stamps)
 
     with patch("claude_swap.signin.run", return_value=sign_in("c")):
         {
@@ -955,6 +963,29 @@ def test_after_a_clear_a_relabelled_config_does_not_take_a_login(
     assert token_of(now) == token_of(live) or token_of(live) in machine.set_aside()
 
 
+@pytest.mark.parametrize("expires, filed", [(FAR, "3"), (1_000, "")],
+                         ids=["newer", "older"])
+def test_after_a_clear_the_stamp_outranks_the_pinned_ids_at_a_switch(
+    temp_home, monkeypatch, expires, filed
+):
+    """C's renewed login still carries A's ids, and the config names A. Only
+    the sign-in's stamp says whose it is, and only a newer one is stored."""
+    monkeypatch.setattr(LOOKUP, silent)
+    machine = Machine()
+    machine.pin(file=False, record=False)
+    machine.stamp_backups()
+    machine.name_in_config("a")
+    live = login("c", 2, expires=expires, ids="a", stamp="c")
+    machine.s._write_credentials(live)
+
+    machine.s.switch_to("2")
+
+    assert machine.holders(live) == filed
+    assert token_of(live) in machine.set_aside()
+    assert machine.backup("1")["refreshToken"] == "rt-a-1"
+    assert "accountUuid" not in machine.backup("3")
+
+
 def test_an_adopted_session_login_is_stored_without_ids(machine, monkeypatch):
     s = machine.s
     monkeypatch.setattr("claude_swap.session.profile_is_quiescent", lambda _: True)
@@ -976,7 +1007,7 @@ def test_a_login_without_ids_is_stored_as_it_came(machine):
 
 
 def test_a_view_proves_a_stamp_from_the_cached_reads(machine, monkeypatch):
-    """The other slots are read again only beside the one whose stamp fits."""
+    """The slot whose stamp fits does not have the others read again."""
     machine.stamp_backups()
     machine.s._write_credentials(login("c", 2, stamp="c"))
     read = Mock(side_effect=machine.s._store._read_account_credentials)
@@ -984,9 +1015,9 @@ def test_a_view_proves_a_stamp_from_the_cached_reads(machine, monkeypatch):
 
     assert machine.who_is_live() == "c@example.com"
 
-    # Each slot for the lineage and for the stamp, A and B again beside C.
+    # Each slot once for the lineage and once for the stamp.
     assert sorted(call.args[0] for call in read.call_args_list) == list(
-        "11122233")
+        "112233")
     assert all(call.kwargs["cached"] for call in read.call_args_list)
 
 
