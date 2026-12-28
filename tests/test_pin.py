@@ -1007,7 +1007,7 @@ def test_a_login_without_ids_is_stored_as_it_came(machine):
 
 
 def test_a_view_proves_a_stamp_from_the_cached_reads(machine, monkeypatch):
-    """The other slots are read again only beside the one whose stamp fits."""
+    """The slot whose stamp fits does not have the others read again."""
     machine.stamp_backups()
     machine.s._write_credentials(login("c", 2, stamp="c"))
     read = Mock(side_effect=machine.s._store._read_account_credentials)
@@ -1015,9 +1015,9 @@ def test_a_view_proves_a_stamp_from_the_cached_reads(machine, monkeypatch):
 
     assert machine.who_is_live() == "c@example.com"
 
-    # Each slot for the lineage and for the stamp, A and B again beside C.
+    # Each slot once for the lineage and once for the stamp.
     assert sorted(call.args[0] for call in read.call_args_list) == list(
-        "11122233")
+        "112233")
     assert all(call.kwargs["cached"] for call in read.call_args_list)
 
 
