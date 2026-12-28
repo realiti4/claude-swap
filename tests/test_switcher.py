@@ -17778,6 +17778,22 @@ class TestActiveReloginRecovery:
         assert self._collect(s).sentinel == USAGE_RELOGIN_REQUIRED
         assert net.mock_calls == []
 
+    @pytest.mark.parametrize("fetch", [None, set()], ids=["backoff", "cache-only"])
+    def test_one_refusal_is_not_marked_while_the_new_login_waits(
+        self, temp_home: Path, monkeypatch, fetch
+    ):
+        old = self._cred("old", -3600)
+        s, net = self._quarantined(temp_home, monkeypatch, old, reading=True)
+        s._write_credentials(self._cred("new"))
+        strike_time = s._usage_store.clock() - 600
+        s._usage_store.clock = lambda: strike_time
+
+        entry = self._collect(s, fetch=fetch)
+
+        assert entry.sentinel is None and entry.last_good == self.USAGE
+        assert net.mock_calls == []
+        assert self._row(s).auth_dead_strikes == 1
+
     def test_cache_only_pass_makes_no_attempt(self, temp_home: Path, monkeypatch):
         from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
         old = self._cred("old", -3600)

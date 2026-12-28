@@ -7690,9 +7690,11 @@ class ClaudeAccountSwitcher:
                 ):
                     sentinels[num] = USAGE_RELOGIN_REQUIRED
         # A re-logged slot with no recorded attempt this pass (not due, in
-        # backoff, another collector's lease) is still quarantined.
+        # backoff, another collector's lease) is still quarantined, unless its
+        # one refusal is still doubted.
         for num in struck_ok - accepted:
-            sentinels[num] = USAGE_RELOGIN_REQUIRED
+            if entries[num].token_dead():
+                sentinels[num] = USAGE_RELOGIN_REQUIRED
 
         return {
             num: with_sentinel(entries[num], sentinels.get(num))
@@ -7704,16 +7706,19 @@ class ClaudeAccountSwitcher:
         entry: UsageEntry,
         account_info: tuple[int, str, str, str, bool, str, str],
     ) -> bool:
-        """Whether a quarantined active slot's live login is a usable
-        credential of another generation than the struck one.
+        """Whether a struck active slot's live login is a usable credential of
+        another generation than the struck one.
 
         Logging in again with Claude Code writes the live store only. The slot
         backup is cswap's own copy and keeps the struck generation, so
-        :meth:`_entry_token_dead` keeps holding, and the fetch that would
-        bring the backup up to date is the one the quarantine withholds.
-        Such a slot is offered to ``UsageStore.reserve`` despite its strike,
-        and the fetch that wins the claim saves the new login first
+        :meth:`_entry_token_dead` keeps holding, and once the strike counts,
+        the quarantine withholds the fetch that would bring the backup up to
+        date. Such a slot is offered to ``UsageStore.reserve`` despite its
+        strike, and the fetch that wins the claim saves the new login first
         (:meth:`_save_active_login`).
+
+        ``entry`` comes without its reading, or the refused login itself would
+        answer True.
 
         False for an incomplete live credential, and for one that is expired
         or carries no finite expiry time, which has nothing to verify with;
@@ -7739,8 +7744,8 @@ class ClaudeAccountSwitcher:
         account_info: tuple[int, str, str, str, bool, str, str],
         claim_id: str,
     ) -> bool:
-        """Save a quarantined active slot's new live login as its backup and
-        lift the quarantine. True once the backup holds that login and the
+        """Save a struck active slot's new live login as its backup and lift
+        the strike. True once the backup holds that login and the
         strike is cleared under ``claim_id``, the caller's lease on the row.
 
         The write is :meth:`_resync_rotated_backup`'s: the profile endpoint
