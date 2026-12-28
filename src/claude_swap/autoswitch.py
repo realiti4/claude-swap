@@ -92,10 +92,10 @@ _logger = logging.getLogger("claude-swap")
 # keychain, fix a mode, or purge the row, stash-write-failed until they fix the
 # storage failure, and foreign-lineage until a login to the slot's own account
 # replaces the stored one (or this process ends, the verdict being in memory);
-# consume-busy is gone by the next pass. The two stash causes and
-# foreign-lineage are per-SLOT rather than global, which costs nothing here:
-# this message is only ever emitted when NO candidate freshened, so naming the
-# real cause of a slot that had one beats "(network?)".
+# consume-busy is gone by the next pass. stash-unreadable, stash-write-failed
+# and foreign-lineage are per-SLOT rather than global, which costs nothing
+# here: this message is only ever emitted when NO candidate freshened, so
+# naming the real cause of a slot that had one beats "(network?)".
 _SYSTEMIC_MESSAGES = {
     "store-unmirrored": "CLAUDE_SECURESTORAGE_CONFIG_DIR is set — unset it or "
                         "run cswap from a normal shell",
