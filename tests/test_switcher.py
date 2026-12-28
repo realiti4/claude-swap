@@ -21135,12 +21135,20 @@ class TestLoginOnlyInTheCredentialsFile:
         s.add_account()
         assert self._path.read_text() == file
 
-    def test_add_creates_no_credentials_file(self, caplog):
+    @pytest.mark.parametrize("gone", ["before", "during-the-lock-wait"])
+    def test_add_creates_no_credentials_file(self, gone, caplog):
         s = self._world(item=self._new, file=self._old, backup=self._old)
-        self._path.unlink()
-        with patch("claude_swap.switcher.claude_credentials_lock") as lock:
+        if gone == "before":
+            self._path.unlink()
+
+        def waited():
+            self._path.unlink()
+            return contextlib.nullcontext()
+
+        with patch("claude_swap.switcher.claude_credentials_lock",
+                   side_effect=waited) as lock:
             s.add_account()
-        lock.assert_not_called()
+        assert lock.called == (gone != "before")
         assert not self._path.exists()
         assert ".credentials.json" not in caplog.text
 

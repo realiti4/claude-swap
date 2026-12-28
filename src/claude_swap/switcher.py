@@ -7575,6 +7575,8 @@ class ClaudeAccountSwitcher:
                     self._store._refresh_stale_credentials_file(
                         self._prepare_credentials_for_activation(login, held)
                     )
+        except FileNotFoundError:
+            return  # removed meanwhile: there is no copy left to bring along
         except Exception:
             self._logger.warning(
                 "Could not bring .credentials.json to the stored login; a shell "
