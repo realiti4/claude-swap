@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -188,6 +189,11 @@ class TestJsonHelpers:
 
         assert "loginExpiresAt" not in account_row(1, "a@x.com", "", "", True, None)
 
+    def test_account_row_carries_usable_at_only_when_given(self):
+        row = account_row(1, "a@x.com", "", "", True, None, usable_at="2026-12-07T15:12:00Z")
+        assert row["usableAt"] == "2026-12-07T15:12:00Z"
+        assert "usableAt" not in account_row(1, "a@x.com", "", "", True, None)
+
 
 # --------------------------------------------------------------------------- #
 # --list --json
@@ -368,6 +374,84 @@ class TestListJson:
             # The failed refetch is why the row is unavailable, so it says so.
             assert row["usageError"] == "timeout"
             assert row["usageRetryAt"].endswith("Z")
+
+
+def _iso_in(seconds: float) -> str:
+    return (
+        (datetime.now(timezone.utc) + timedelta(seconds=seconds))
+        .isoformat(timespec="seconds")
+        .replace("+00:00", "Z")
+    )
+
+
+class TestListJsonUsableAt:
+    """``usableAt`` on every ``list --json``, and ``--usable-first`` ordering."""
+
+    @pytest.fixture
+    def switcher(self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict):
+        accounts = sample_sequence_data["accounts"]
+        accounts["1"]["email"] = "test@example.com"
+        for num in (3, 4):
+            accounts[str(num)] = {"email": f"account{num}@example.com", "uuid": f"uuid-{num}"}
+        sample_sequence_data["sequence"] = [1, 2, 3, 4]
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        return switcher
+
+    def _entries(self, *, age_3: float = 0.0) -> dict:
+        """Slot 1 waits on its weekly limit, slot 2 has no reading, slot 3
+        waits on its 5h limit, slot 4 is usable."""
+        from claude_swap.usage_store import UsageEntry
+
+        def measured(usage: dict, age_s: float = 0.0) -> UsageEntry:
+            return UsageEntry(last_good=usage, fetched_at=time.time() - age_s, age_s=age_s)
+
+        return {
+            "1": measured({
+                "five_hour": {"pct": 20.0, "resets_at": _iso_in(600)},
+                "seven_day": {"pct": 100.0, "resets_at": _iso_in(86400 + 1800)},
+            }),
+            "2": UsageEntry(sentinel=USAGE_TOKEN_EXPIRED),
+            "3": measured(
+                {
+                    "five_hour": {"pct": 100.0, "resets_at": _iso_in(40 * 60)},
+                    "seven_day": {"pct": 60.0, "resets_at": _iso_in(4 * 86400)},
+                },
+                age_s=age_3,
+            ),
+            "4": measured({"five_hour": {"pct": 30.0, "resets_at": _iso_in(3600)}}),
+        }
+
+    def _payload(self, switcher, entries, **kwargs) -> dict:
+        creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-test"}})
+        with patch.object(switcher, "_read_credentials", return_value=creds), \
+             patch.object(switcher, "_read_account_credentials", return_value=creds), \
+             patch.object(switcher, "_collect_usage_entries", return_value=entries):
+            return switcher.list_accounts(json_output=True, **kwargs)
+
+    def test_usable_at_marks_accounts_at_a_limit_in_the_usual_order(self, switcher):
+        payload = self._payload(switcher, self._entries())
+        assert [a["number"] for a in payload["accounts"]] == [1, 2, 3, 4]
+        by_num = {a["number"]: a for a in payload["accounts"]}
+        # The resetsAt of the window holding the account, as the API sent it.
+        assert by_num[1]["usableAt"] == by_num[1]["usage"]["sevenDay"]["resetsAt"]
+        assert by_num[3]["usableAt"] == by_num[3]["usage"]["fiveHour"]["resetsAt"]
+        assert "usableAt" not in by_num[2]
+        assert "usableAt" not in by_num[4]
+
+    def test_usable_first_orders_the_accounts(self, switcher):
+        payload = self._payload(switcher, self._entries(), usable_first=True)
+        assert [a["number"] for a in payload["accounts"]] == [4, 3, 1, 2]
+        assert payload["activeAccountNumber"] == 1
+
+    def test_a_reading_too_old_to_act_on_counts_as_unknown(self, switcher):
+        # The JSON judges the decision-grade reading, as its ``usage`` does.
+        payload = self._payload(switcher, self._entries(age_3=4000.0), usable_first=True)
+        assert [a["number"] for a in payload["accounts"]] == [4, 1, 2, 3]
+        row = payload["accounts"][-1]
+        assert row["usageStatus"] == "unavailable"
+        assert "usableAt" not in row
 
 
 # --------------------------------------------------------------------------- #

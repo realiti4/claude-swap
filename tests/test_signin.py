@@ -4,16 +4,22 @@
 leaves behind what a real sign-in leaves: an `oauthAccount` in the scratch
 `.claude.json` and a credential in the scratch store.
 """
+import errno
+import io
 import json
+import os
+import re
+import shlex
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from claude_swap import macos_keychain, signin
-from claude_swap.exceptions import SignInError
+from claude_swap import locking, macos_keychain, signin
+from claude_swap.exceptions import LockError, SignInError
 from claude_swap.locking import FileLock
+from claude_swap.models import Platform
 from claude_swap.session import keychain_service_name
 
 CREDS = json.dumps({"claudeAiOauth": {
@@ -172,6 +178,35 @@ def test_ctrl_c_is_a_cancellation_not_an_error(monkeypatch, backup):
     assert not signin.scratch_dir(backup).exists()
 
 
+def test_what_was_printed_comes_out_before_claude_code_writes(monkeypatch, backup):
+    """Claude Code writes to the same output, where Python holds what was
+    printed in a buffer when the output is not a terminal."""
+    order = []
+
+    class Output(io.StringIO):
+        def flush(self):
+            order.append("flush")
+
+    def claude(command, **kwargs):
+        order.append("claude")
+        return FakeClaude()(command, **kwargs)
+
+    monkeypatch.setattr(sys, "stdout", Output())
+    _run(monkeypatch, backup, claude)
+
+    assert order[:2] == ["flush", "claude"]
+
+
+def test_a_closed_output_does_not_stop_the_sign_in(monkeypatch, backup):
+    """Python sets ``sys.stdout`` to None when it starts with its output
+    closed; Claude Code is started all the same."""
+    monkeypatch.setattr(sys, "stdout", None)
+
+    result = _run(monkeypatch, backup, FakeClaude())
+
+    assert result.email == "b@example.com"
+
+
 def test_success_without_a_stored_credential_is_an_error(monkeypatch, backup):
     """Exit 0 is not proof: the credential is read back."""
     with pytest.raises(SignInError, match="stored no subscription login"):
@@ -203,16 +238,49 @@ def test_claude_code_missing_is_reported_before_anything_runs(monkeypatch, backu
     assert claude.calls == 0
 
 
-def test_a_second_sign_in_is_refused_while_one_is_running(monkeypatch, backup):
+@pytest.mark.parametrize(
+    "platform, names_menu_bar, names_lsof",
+    [
+        (Platform.MACOS, True, True),
+        (Platform.LINUX, False, True),
+        (Platform.WINDOWS, False, False),
+    ],
+)
+def test_a_second_sign_in_is_refused_and_told_where_the_first_one_runs(
+    monkeypatch, backup, platform, names_menu_bar, names_lsof
+):
+    monkeypatch.setattr(Platform, "detect", staticmethod(lambda: platform))
     claude = FakeClaude()
-    held = FileLock(backup / ".signin.lock")
+    lock_path = backup / ".signin.lock"
+    held = FileLock(lock_path)
     assert held.acquire(timeout=0)
     try:
-        with pytest.raises(SignInError, match="in progress"):
+        with pytest.raises(SignInError, match="in progress") as refused:
             _run(monkeypatch, backup, claude)
     finally:
         held.release()
 
+    message = str(refused.value)
+    assert "Ctrl+C" in message
+    assert ("menu bar" in message) is names_menu_bar
+    assert (f"lsof {shlex.quote(str(lock_path))}" in message) is names_lsof
+    assert claude.calls == 0
+
+
+def test_a_lock_that_cannot_be_taken_is_not_reported_as_another_sign_in(
+    monkeypatch, backup
+):
+    reason = os.strerror(errno.ENOLCK)
+
+    def no_locks(fd):
+        raise OSError(errno.ENOLCK, reason)
+
+    monkeypatch.setattr(locking, "_lock_nowait", no_locks)
+    claude = FakeClaude()
+    with pytest.raises(LockError, match=re.escape(reason)) as raised:
+        _run(monkeypatch, backup, claude)
+
+    assert "in progress" not in str(raised.value)
     assert claude.calls == 0
 
 
@@ -284,3 +352,58 @@ def test_an_earlier_sign_ins_keychain_item_is_never_read_back(
         _run(monkeypatch, backup, claude)
 
     assert claude.calls == 0
+
+
+# -- where the code comes from ----------------------------------------------
+
+
+def test_a_pipe_can_carry_the_code():
+    """A program at the other end can write the code once the link is out."""
+    read, write = os.pipe()
+    try:
+        signin.require_code_input(read)
+    finally:
+        os.close(read)
+        os.close(write)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no pseudo-terminals on Windows")
+def test_a_terminal_can_carry_the_code():
+    primary, secondary = os.openpty()
+    try:
+        signin.require_code_input(secondary)
+    finally:
+        os.close(primary)
+        os.close(secondary)
+
+
+def test_the_null_device_cannot_carry_the_code():
+    """What a coding agent's shell tool gives. On Windows it is ``NUL``,
+    which ``isatty`` there reports as a terminal."""
+    fd = os.open(os.devnull, os.O_RDONLY)
+    try:
+        with pytest.raises(SignInError, match="nowhere to paste"):
+            signin.require_code_input(fd)
+    finally:
+        os.close(fd)
+
+
+def test_a_file_cannot_carry_the_code(tmp_path):
+    """The code exists only once the sign-in has started."""
+    path = tmp_path / "code.txt"
+    path.write_text("code#state\n", encoding="utf-8")
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        with pytest.raises(SignInError, match="--browser"):
+            signin.require_code_input(fd)
+    finally:
+        os.close(fd)
+
+
+def test_a_closed_input_cannot_carry_the_code():
+    read, write = os.pipe()
+    os.close(read)
+    os.close(write)
+
+    with pytest.raises(SignInError, match="nowhere to paste"):
+        signin.require_code_input(read)

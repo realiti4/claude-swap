@@ -13,6 +13,7 @@ import unicodedata
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -38,7 +39,7 @@ from claude_swap.fsutil import (
 from claude_swap.locking import FileLock
 from claude_swap.models import Platform
 from claude_swap.paths import get_backup_root, get_global_config_path
-from claude_swap.process_detection import ClaudeSession
+from claude_swap.process_detection import ClaudeSession, SessionHost
 from claude_swap.session import (
     MCP_DISPLACED_STASH,
     MCP_MIRROR_MARKER,
@@ -241,12 +242,59 @@ def refresh_rotates(monkeypatch):
     return calls
 
 
-def make_live(session_dir: Path, pid: int | None = None) -> None:
+class _TokenEndpoint:
+    """A token endpoint that accepts only the newest refresh token of each
+    login it knows, and records every refresh token posted to it."""
+
+    def __init__(self, *refresh_tokens: str) -> None:
+        self.valid = set(refresh_tokens)
+        self.posted: list[str] = []
+        self._issued = 0
+
+    def refresh(self, credentials: str, timeout_s: float = 10.0, **_kw):
+        from claude_swap import oauth as oauth_mod
+
+        data = json.loads(credentials)
+        login = data["claudeAiOauth"]
+        self.posted.append(login["refreshToken"])
+        if login["refreshToken"] not in self.valid:
+            return oauth_mod.RefreshOutcome(None, "invalid_grant")
+        self.valid.discard(login["refreshToken"])
+        self._issued += 1
+        login["refreshToken"] = f"refresh-{self._issued}"
+        login["accessToken"] = f"access-{self._issued}"
+        login["expiresAt"] = 2_000_000_000_000 + self._issued
+        self.valid.add(login["refreshToken"])
+        return oauth_mod.RefreshOutcome(json.dumps(data), None)
+
+    def refresh_in_profile(self, session_dir: Path) -> None:
+        """What a running claude does: refresh its profile's own copy."""
+        path = session_dir / ".credentials.json"
+        outcome = self.refresh(path.read_text())
+        assert outcome.error is None
+        path.write_text(outcome.credentials)
+
+    def accepts(self, credentials: str) -> bool:
+        return json.loads(credentials)["claudeAiOauth"]["refreshToken"] in self.valid
+
+
+@pytest.fixture
+def token_endpoint(monkeypatch):
+    """Route the consume gate's refresh to a :class:`_TokenEndpoint` that
+    knows the seeded account's stored login."""
+    from claude_swap import oauth as oauth_mod
+
+    endpoint = _TokenEndpoint("stored-refresh")
+    monkeypatch.setattr(oauth_mod, "try_refresh_oauth_credentials", endpoint.refresh)
+    return endpoint
+
+
+def make_live(session_dir: Path, pid: int | None = None, **record: object) -> None:
     """Simulate a live claude instance in a profile (own PID is always alive)."""
     pid = pid or os.getpid()
     pid_dir = session_dir / "sessions"
     pid_dir.mkdir(parents=True, exist_ok=True)
-    (pid_dir / f"{pid}.json").write_text(json.dumps({"pid": pid}))
+    (pid_dir / f"{pid}.json").write_text(json.dumps({"pid": pid, **record}))
 
 
 def _mark_stale(session_dir: Path, legacy_location: bool = False) -> None:
@@ -301,6 +349,17 @@ class TestHelpers:
         env = _probe_env(tmp_path)
         assert "ANTHROPIC_API_KEY" not in env
         assert "CLAUDE_CODE_OAUTH_TOKEN" not in env
+        assert env["CLAUDE_CONFIG_DIR"] == str(tmp_path)
+
+    @pytest.mark.parametrize("value", ["/another/store", ""])
+    def test_probe_env_drops_the_credential_store_override(
+        self, monkeypatch, tmp_path, value
+    ):
+        # Defined is what counts: an empty value selects the default login's
+        # store.
+        monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", value)
+        env = _probe_env(tmp_path)
+        assert "CLAUDE_SECURESTORAGE_CONFIG_DIR" not in env
         assert env["CLAUDE_CONFIG_DIR"] == str(tmp_path)
 
     def test_scan_live_sessions_missing_dir(self, tmp_path):
@@ -471,6 +530,49 @@ class TestBootstrap:
         assert (session_dir / ".credentials.json").read_text() == CREDS
         assert "Could not refresh" in capsys.readouterr().out
 
+    def test_an_unreadable_stash_stops_the_launch(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch
+    ):
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher, "consume_backup_grant",
+            lambda self, num, email, snap: oauth.RefreshOutcome(
+                None, "stash-unreadable"
+            ),
+        )
+
+        with pytest.raises(SessionError, match="cswap unclaimed --purge ID"):
+            manager.setup_session("2", share=False)
+
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        assert not (session_dir / ".credentials.json").exists()
+
+    def test_a_stashed_login_that_cannot_be_written_back_stops_the_launch(
+        self, manager, seeded_switcher, auth_status_tracks_seed,
+        token_endpoint, monkeypatch,
+    ):
+        """The stored login is spent: its successor is waiting in the stash."""
+        seeded_switcher._store._write_unclaimed_credential(ROTATED_CREDS, {
+            "reason": "consume-gate-persist-failed",
+            "configSlot": ACCOUNT_NUM,
+            "consumedFp": oauth.credential_fingerprint(CREDS),
+            "fingerprint": oauth.credential_fingerprint(ROTATED_CREDS),
+        })
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher, "_write_account_credentials",
+            MagicMock(side_effect=OSError("disk full")),
+        )
+
+        with pytest.raises(SessionError, match="spent"):
+            manager.setup_session("2", share=False)
+
+        assert token_endpoint.posted == []
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        assert not (session_dir / ".credentials.json").exists()
+
     def test_a_session_is_not_seeded_from_the_live_login(
         self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch
     ):
@@ -492,6 +594,25 @@ class TestBootstrap:
             manager.setup_session("2", share=False)
 
         assert posted == []
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        assert not (session_dir / ".credentials.json").exists()
+
+    def test_a_session_is_not_seeded_from_another_accounts_grant(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch
+    ):
+        monkeypatch.setitem(
+            seeded_switcher._probe_verdicts,
+            seeded_switcher._lineage_key(
+                ACCOUNT_NUM, ACCOUNT_EMAIL, oauth.credential_fingerprint(CREDS)
+            ),
+            False,
+        )
+
+        with pytest.raises(SessionError, match="another account"):
+            manager.setup_session("2", share=False)
+
         session_dir = session_dir_for(
             seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
         )
@@ -696,6 +817,253 @@ class TestBootstrap:
         assert (session_dir / ".credentials.json").read_text() == "live lineage"
         assert session_mod.is_session_stale(session_dir)
 
+    def test_profile_that_refreshed_after_a_same_login_backup_write_is_kept(
+        self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint
+    ):
+        """#630: a backup write that keeps the refresh token does not mark a
+        live profile stale, so once that session has refreshed and exited,
+        the next run keeps the profile's login and submits no refresh token.
+        Marked, the run dropped the profile and seeded it from the backup,
+        whose refresh token the session's refresh had already spent."""
+        session_dir, _, _ = manager.setup_session("2", share=False)
+        make_live(session_dir)
+        seeded_switcher._write_account_credentials(
+            ACCOUNT_NUM,
+            ACCOUNT_EMAIL,
+            seeded_switcher.read_account_credentials(ACCOUNT_NUM, ACCOUNT_EMAIL),
+        )
+        token_endpoint.refresh_in_profile(session_dir)
+        shutil.rmtree(session_dir / "sessions")  # the session exits
+        token_endpoint.posted.clear()
+
+        manager.setup_session("2", share=False)
+
+        assert token_endpoint.accepts((session_dir / ".credentials.json").read_text())
+        assert token_endpoint.posted == []
+
+    def test_a_profile_ahead_of_a_spent_backup_keeps_its_login(
+        self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint,
+        monkeypatch,
+    ):
+        """A session refreshed in its profile and exited, so the backup holds
+        a spent refresh token and the profile the live one. When the profile
+        check answers "invalid", the refresh gate takes the profile's newer
+        login instead of the backup, so the spent refresh token is never
+        posted and the profile keeps a login the endpoint accepts."""
+        session_dir, _, _ = manager.setup_session("2", share=False)
+        token_endpoint.refresh_in_profile(session_dir)
+        spent = json.loads(
+            seeded_switcher.read_account_credentials(ACCOUNT_NUM, ACCOUNT_EMAIL)
+        )["claudeAiOauth"]["refreshToken"]
+        live = json.loads((session_dir / ".credentials.json").read_text())[
+            "claudeAiOauth"
+        ]["refreshToken"]
+        # Days later: the stored login's access token has long expired.
+        stored = json.loads(
+            seeded_switcher.read_account_credentials(ACCOUNT_NUM, ACCOUNT_EMAIL)
+        )
+        stored["claudeAiOauth"]["expiresAt"] = 1
+        seeded_switcher._store._write_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL, json.dumps(stored)
+        )
+        token_endpoint.posted.clear()
+        answers = iter(["invalid"])
+        real = session_mod.SessionManager._session_validity
+        monkeypatch.setattr(
+            session_mod.SessionManager,
+            "_session_validity",
+            lambda self, *a: next(answers, None) or real(self, *a),
+        )
+
+        manager.setup_session("2", share=False)
+
+        assert spent not in token_endpoint.posted
+        assert token_endpoint.posted in ([], [live])
+        assert token_endpoint.accepts((session_dir / ".credentials.json").read_text())
+
+    def test_a_refresh_interrupted_while_saving_starts_on_the_set_aside_login(
+        self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint,
+        monkeypatch,
+    ):
+        """Ctrl-C lands while the new login is written to the slot, and the
+        idle profile still holds the used refresh token. The next run takes
+        the set-aside login without posting that token again."""
+        session_dir, _, _ = manager.setup_session("2", share=False)
+        stored = seeded_switcher.read_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        with monkeypatch.context() as m:
+            m.setattr(
+                ClaudeAccountSwitcher, "_write_account_credentials",
+                MagicMock(side_effect=KeyboardInterrupt),
+            )
+            with pytest.raises(KeyboardInterrupt):
+                seeded_switcher.consume_backup_grant(
+                    ACCOUNT_NUM, ACCOUNT_EMAIL, stored
+                )
+        posted = list(token_endpoint.posted)
+
+        manager.setup_session("2", share=False)
+
+        assert token_endpoint.posted == posted
+        assert token_endpoint.accepts((session_dir / ".credentials.json").read_text())
+
+    def test_a_dead_stored_login_refuses_instead_of_seeding_the_profile(
+        self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint
+    ):
+        """The token endpoint refuses the stored login and the profile holds
+        nothing newer: seeding the profile with that login only moves the
+        "Please /login" into claude, and replaces whatever the profile held.
+        The run says to sign in again and leaves the profile alone."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        (session_dir / ".claude.json").write_text(CONFIG)
+        (session_dir / "keep.txt").write_text("the profile's own file")
+        token_endpoint.valid.clear()
+
+        with pytest.raises(SessionError, match="cswap login 2"):
+            manager.setup_session("2", share=False)
+
+        assert not (session_dir / ".credentials.json").exists()
+        assert (session_dir / "keep.txt").read_text() == "the profile's own file"
+
+    def test_a_live_profile_is_not_reseeded_over_another_accounts_login(
+        self, manager, seeded_switcher, auth_status_reads_profile, refresh_rotates,
+        monkeypatch,
+    ):
+        """After a /login inside a running session the probe answers that
+        account: the login stays until the session exits."""
+        # The host lookup runs `ps`, which the probe fake would answer.
+        monkeypatch.setattr(
+            session_mod, "session_hosts", lambda s: [SessionHost()] * len(s)
+        )
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        make_live(session_dir)
+        creds = session_dir / ".credentials.json"
+        creds.write_text("the login made in the session")
+        config = session_dir / ".claude.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "oauthAccount": {
+                        "emailAddress": "other@example.com",
+                        "organizationUuid": "other-org",
+                    }
+                }
+            )
+        )
+        before = creds.read_bytes(), config.read_bytes()
+
+        with pytest.raises(
+            SessionError,
+            match=rf"signed in to another account .*\(PID {os.getpid()}\)",
+        ):
+            manager.setup_session("2", share=False)
+
+        assert (creds.read_bytes(), config.read_bytes()) == before
+
+        shutil.rmtree(session_dir / "sessions")  # the session exits
+        manager.setup_session("2", share=False)
+
+        assert creds.read_text() == ROTATED_CREDS
+        assert read_session_identity(session_dir) == (ACCOUNT_EMAIL, ORG_UUID)
+
+    def test_an_unreadable_session_record_keeps_another_accounts_login(
+        self, manager, seeded_switcher, auth_status_reads_profile, refresh_rotates
+    ):
+        """A record that cannot be read is not proof that no session runs, so
+        the login made in the session stays, as with a readable record."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        (session_dir / "sessions").mkdir(parents=True)
+        (session_dir / "sessions" / "4242.json").write_text("{")
+        creds = session_dir / ".credentials.json"
+        creds.write_text("the login made in the session")
+        config = session_dir / ".claude.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "oauthAccount": {
+                        "emailAddress": "other@example.com",
+                        "organizationUuid": "other-org",
+                    }
+                }
+            )
+        )
+        before = creds.read_bytes(), config.read_bytes()
+
+        with pytest.raises(SessionError, match="could not be read"):
+            manager.setup_session("2", share=False)
+
+        assert (creds.read_bytes(), config.read_bytes()) == before
+
+        shutil.rmtree(session_dir / "sessions")  # the record is gone
+        manager.setup_session("2", share=False)
+
+        assert creds.read_text() == ROTATED_CREDS
+        assert read_session_identity(session_dir) == (ACCOUNT_EMAIL, ORG_UUID)
+
+    def test_a_live_profile_on_its_own_account_with_no_login_is_seeded(
+        self, manager, seeded_switcher, auth_status_tracks_seed, refresh_rotates,
+        monkeypatch,
+    ):
+        """A running session does not stop the seed of a profile that names
+        the slot's account and holds no login."""
+        # A refusal would look up the session's host with `ps`.
+        monkeypatch.setattr(
+            session_mod, "session_hosts", lambda s: [SessionHost()] * len(s)
+        )
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        make_live(session_dir)
+        (session_dir / ".claude.json").write_text(CONFIG)
+
+        manager.setup_session("2", share=False)
+
+        assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
+
+    def test_new_login_stored_while_a_session_ran_replaces_its_later_refresh(
+        self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint
+    ):
+        """A sign-in stored while a session runs still wins after that
+        session refreshed its own, older login and exited."""
+        session_dir, _, _ = manager.setup_session("2", share=False)
+        make_live(session_dir)
+        token_endpoint.valid.add("new-login-refresh")
+        seeded_switcher._write_account_credentials(
+            ACCOUNT_NUM,
+            ACCOUNT_EMAIL,
+            json.dumps(
+                {
+                    "claudeAiOauth": {
+                        "accessToken": "new-login-access",
+                        "refreshToken": "new-login-refresh",
+                        "expiresAt": 1,
+                    }
+                }
+            ),
+        )
+        assert session_mod.is_session_stale(session_dir)
+        token_endpoint.refresh_in_profile(session_dir)
+        shutil.rmtree(session_dir / "sessions")  # the session exits
+        token_endpoint.posted.clear()
+
+        manager.setup_session("2", share=False)
+
+        assert token_endpoint.posted == ["new-login-refresh"]
+        seeded = (session_dir / ".credentials.json").read_text()
+        assert token_endpoint.accepts(seeded)
+        assert seeded == seeded_switcher.read_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        assert not session_mod.is_session_stale(session_dir)
+
     def test_rebootstrap_preserves_profile_history(
         self, manager, seeded_switcher, auth_status_tracks_seed, refresh_rotates
     ):
@@ -711,6 +1079,104 @@ class TestBootstrap:
         merged = json.loads((session_dir / ".claude.json").read_text())
         assert merged["projects"] == {"/some/project": {"history": ["x"]}}
         assert merged["oauthAccount"]["emailAddress"] == ACCOUNT_EMAIL
+
+    @pytest.mark.skipif(
+        sys.platform == "win32" or os.geteuid() == 0,
+        reason="needs POSIX permission semantics (non-root)",
+    )
+    @pytest.mark.parametrize("rename", ["works", "fails"])
+    def test_a_config_that_cannot_be_read_is_kept_before_it_is_replaced(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch,
+        rename,
+    ):
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        config = session_dir / ".claude.json"
+        config.write_text('{"projects": {"/work": {}}}')
+        config.chmod(0)
+        kept = session_dir / ".claude.json.unreadable"
+
+        if rename == "fails":
+            real = os.replace
+
+            def replace(src, dst):
+                if Path(dst) == kept:
+                    raise OSError(30, "Read-only file system")
+                return real(src, dst)
+
+            monkeypatch.setattr(session_mod.os, "replace", replace)
+            with pytest.raises(SessionError, match="Read-only file system"):
+                manager.setup_session("2", share=False)
+            assert not (session_dir / ".credentials.json").exists()
+            untouched = config
+        else:
+            manager.setup_session("2", share=False)
+            assert read_session_identity(session_dir) == (ACCOUNT_EMAIL, ORG_UUID)
+            untouched = kept
+
+        untouched.chmod(0o600)
+        assert untouched.read_text() == '{"projects": {"/work": {}}}'
+
+    @pytest.mark.parametrize(
+        "fault", ["not-json", "unreadable", "undecodable", "list"]
+    )
+    def test_a_config_kept_earlier_is_not_replaced(
+        self, manager, seeded_switcher, auth_status_tracks_seed, caplog, fault,
+    ):
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        earlier = [".claude.json.unreadable", ".claude.json.unreadable.1"]
+        for name in earlier:
+            (session_dir / name).write_text(name)
+        broken = {"undecodable": b"\xff\xfe{}", "list": b"[1]"}.get(fault, b"{broken")
+        config = session_dir / ".claude.json"
+        config.write_bytes(broken)
+        if fault == "unreadable":
+            if sys.platform == "win32" or os.geteuid() == 0:
+                pytest.skip("needs POSIX permission semantics (non-root)")
+            config.chmod(0)
+
+        with caplog.at_level(logging.WARNING, logger="claude-swap"):
+            manager.setup_session("2", share=False)
+
+        for name in earlier:
+            assert (session_dir / name).read_text() == name
+        kept = session_dir / ".claude.json.unreadable.2"
+        kept.chmod(0o600)
+        assert kept.read_bytes() == broken
+        assert str(kept) in caplog.text
+
+    def test_a_broken_config_that_cannot_be_copied_is_not_replaced(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch
+    ):
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        config = session_dir / ".claude.json"
+        config.write_text("{broken")
+        deleted = []
+        monkeypatch.setattr(
+            session_mod, "delete_macos_keychain_entry", deleted.append
+        )
+
+        def refuse(path, data):
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(
+            session_mod, "atomic_write_bytes", refuse, raising=False
+        )
+        with pytest.raises(SessionError, match="move it away, then retry"):
+            manager.setup_session("2", share=False)
+
+        assert config.read_text() == "{broken"
+        assert not (session_dir / ".credentials.json").exists()
+        # A launch that stops here has not dropped the profile's login.
+        assert deleted == []
 
 
 # ---------------------------------------------------------------------------
@@ -1592,7 +2058,15 @@ class TestMcpMirror:
 
 
 class _ExecCalled(Exception):
+    """Raised in place of the handoff to claude.
+
+    The environment stays out of the message. A test that fails on this
+    exception prints the message, and the environment a test inherits holds
+    whatever tokens the shell exports.
+    """
+
     def __init__(self, binary, argv, env):
+        super().__init__(binary, argv)
         self.binary, self.argv, self.env = binary, argv, env
 
 
@@ -1667,6 +2141,81 @@ class TestRun:
             manager.switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
         )
         assert exc.value.env["CLAUDE_CONFIG_DIR"] == str(session_dir)
+
+    @staticmethod
+    def _default_login_of(manager, account_uuid: str, org_uuid: str) -> None:
+        """Put a login in the default profile that carries these account ids,
+        as one stored by a Claude Code sign-in does."""
+        manager.switcher._store._write_active_credentials_file(json.dumps({
+            "claudeAiOauth": {
+                "accessToken": "live-access",
+                "refreshToken": "live-refresh",
+                "expiresAt": 9999999999999,
+                "accountUuid": account_uuid,
+                "organizationUuid": org_uuid,
+            }
+        }))
+
+    def test_fast_path_follows_the_login_under_a_relabelled_config(
+        self, manager, capture_exec, monkeypatch, capsys
+    ):
+        # #489: the config names account 1, the default login is account 2's.
+        # Plain claude already runs as account 2, and a session for it would
+        # be a second copy of that login.
+        monkeypatch.setattr(
+            manager.switcher,
+            "_get_current_account",
+            lambda: ("account1@example.com", "org-uuid-1"),
+        )
+        self._default_login_of(manager, "uuid-2", ORG_UUID)
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", [])
+
+        assert "CLAUDE_CONFIG_DIR" not in exc.value.env
+        assert "already the active default login" in capsys.readouterr().out
+
+    def test_config_naming_the_account_is_no_fast_path_for_another_login(
+        self,
+        manager,
+        capture_exec,
+        monkeypatch,
+        auth_status_tracks_seed,
+        refresh_rotates,
+    ):
+        # The other way round: the config names account 2, but plain claude
+        # would run as account 1, whose login the default profile holds.
+        monkeypatch.setattr(
+            manager.switcher,
+            "_get_current_account",
+            lambda: (ACCOUNT_EMAIL, ORG_UUID),
+        )
+        self._default_login_of(manager, "uuid-1", "org-uuid-1")
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", [])
+
+        session_dir = session_dir_for(
+            manager.switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        assert exc.value.env["CLAUDE_CONFIG_DIR"] == str(session_dir)
+
+    def test_preset_config_dir_reads_the_default_profiles_login(
+        self, manager, capture_exec, monkeypatch, capsys
+    ):
+        # Written before the variable is set: this is the default profile's
+        # login, which is the one the fast path would run on.
+        self._default_login_of(manager, "uuid-2", ORG_UUID)
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/somewhere/else")
+        monkeypatch.setattr(
+            session_mod.SessionManager,
+            "_default_login_identity",
+            staticmethod(lambda: ("account1@example.com", "org-uuid-1")),
+        )
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", [])
+
+        assert "CLAUDE_CONFIG_DIR" not in exc.value.env
+        assert "already the active default login" in capsys.readouterr().out
+        assert os.environ["CLAUDE_CONFIG_DIR"] == "/somewhere/else"
 
     def test_preset_config_dir_still_uses_session_for_other_account(
         self,
@@ -1825,6 +2374,72 @@ class TestRun:
         assert "ANTHROPIC_AUTH_TOKEN" not in exc.value.env
         assert exc.value.env["UNRELATED_VAR"] == "kept"
 
+    @pytest.mark.parametrize("empty", [False, True])
+    @pytest.mark.parametrize("require_session", [False, True])
+    def test_credential_store_override_dropped_from_session_env(
+        self,
+        manager,
+        capture_exec,
+        monkeypatch,
+        tmp_path,
+        auth_status_tracks_seed,
+        refresh_rotates,
+        capsys,
+        empty,
+        require_session,
+    ):
+        # Defined is what counts: an empty value selects the default login's
+        # store, a path names another one.
+        value = "" if empty else str(tmp_path / "another-store")
+        monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", value)
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", [], require_session=require_session)
+
+        # `cswap run 2` means account 2's own store, for the launch and for
+        # every probe that validated the profile before it.
+        session_dir = session_dir_for(
+            manager.switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        assert exc.value.env["CLAUDE_CONFIG_DIR"] == str(session_dir)
+        assert "CLAUDE_SECURESTORAGE_CONFIG_DIR" not in exc.value.env
+        assert auth_status_tracks_seed
+        assert not [
+            env
+            for env in auth_status_tracks_seed
+            if "CLAUDE_SECURESTORAGE_CONFIG_DIR" in env
+        ]
+        assert "Ignoring CLAUDE_SECURESTORAGE_CONFIG_DIR" in capsys.readouterr().out
+        # Only the child's environment changes: cswap's own reads of the
+        # default login still follow the variable.
+        assert os.environ["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == value
+
+    def test_no_credential_store_warning_without_the_override(
+        self, manager, capture_exec, auth_status_tracks_seed, refresh_rotates, capsys
+    ):
+        with pytest.raises(_ExecCalled):
+            manager.run("2", [])
+
+        assert "CLAUDE_SECURESTORAGE_CONFIG_DIR" not in capsys.readouterr().out
+
+    @pytest.mark.parametrize("empty", [False, True])
+    def test_fast_path_keeps_the_credential_store_override(
+        self, manager, capture_exec, monkeypatch, tmp_path, capsys, empty
+    ):
+        """Plain claude on the default login resolves its store as the
+        caller's shell does, so the variable passes through unannounced."""
+        value = "" if empty else str(tmp_path / "another-store")
+        monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", value)
+        monkeypatch.setattr(
+            manager.switcher,
+            "_get_current_account",
+            lambda: (ACCOUNT_EMAIL, ORG_UUID),
+        )
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", [])
+
+        assert exc.value.env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == value
+        assert "CLAUDE_SECURESTORAGE_CONFIG_DIR" not in capsys.readouterr().out
+
     def test_fast_path_keeps_env_untouched(
         self, manager, capture_exec, monkeypatch
     ):
@@ -1855,6 +2470,381 @@ class TestRun:
         monkeypatch.setattr(session_mod.shutil, "which", lambda name: None)
         with pytest.raises(SessionError, match="not found on PATH"):
             manager.exec_default([])
+
+
+OTHER_NUM = "1"
+OTHER_EMAIL = "account1@example.com"
+OTHER_ORG_UUID = "org-uuid-1"
+
+# What a launch that found another account under its slot tells the user.
+RETRY = "run the command again"
+
+
+def _stored_login(tag: str) -> str:
+    return json.dumps(
+        {
+            "claudeAiOauth": {
+                "accessToken": f"{tag}-access",
+                "refreshToken": f"{tag}-refresh",
+                "expiresAt": 9999999999999,
+            }
+        }
+    )
+
+
+def _stored_config(email: str, org_uuid: str) -> str:
+    return json.dumps(
+        {
+            "oauthAccount": {
+                "emailAddress": email,
+                "accountUuid": f"uuid-{org_uuid or 'personal'}",
+                "organizationUuid": org_uuid,
+            },
+            "theme": "light",
+        }
+    )
+
+
+@pytest.fixture
+def two_accounts(seeded_switcher) -> ClaudeAccountSwitcher:
+    """Account 1 is backed up too, so a launch of either slot can succeed."""
+    seeded_switcher._write_account_credentials(
+        OTHER_NUM, OTHER_EMAIL, _stored_login("other")
+    )
+    seeded_switcher._write_account_config(
+        OTHER_NUM, OTHER_EMAIL, _stored_config(OTHER_EMAIL, OTHER_ORG_UUID)
+    )
+    return seeded_switcher
+
+
+@pytest.fixture
+def one_email_two_accounts(seeded_switcher) -> ClaudeAccountSwitcher:
+    """Slot 1 holds the organisation account of ACCOUNT_EMAIL and slot 2 its
+    personal account, the pair only the organisation UUID tells apart."""
+    data = seeded_switcher._get_sequence_data()
+    data["accounts"][OTHER_NUM]["email"] = ACCOUNT_EMAIL
+    data["accounts"][ACCOUNT_NUM]["organizationUuid"] = ""
+    seeded_switcher._write_json(seeded_switcher.sequence_file, data)
+    seeded_switcher._write_account_credentials(
+        OTHER_NUM, ACCOUNT_EMAIL, _stored_login("organisation")
+    )
+    seeded_switcher._write_account_config(
+        OTHER_NUM, ACCOUNT_EMAIL, _stored_config(ACCOUNT_EMAIL, OTHER_ORG_UUID)
+    )
+    seeded_switcher._write_account_credentials(
+        ACCOUNT_NUM, ACCOUNT_EMAIL, _stored_login("personal")
+    )
+    seeded_switcher._write_account_config(
+        ACCOUNT_NUM, ACCOUNT_EMAIL, _stored_config(ACCOUNT_EMAIL, "")
+    )
+    return seeded_switcher
+
+
+@pytest.fixture
+def auth_status_reads_profile(monkeypatch):
+    """Fake `claude auth status --json` that answers as the login the profile
+    holds, so a profile seeded with another account says so."""
+
+    def fake_run(cmd, env=None, **kwargs):
+        config_dir = Path(env["CLAUDE_CONFIG_DIR"])
+        payload = {"loggedIn": False, "authMethod": "none"}
+        if (config_dir / ".credentials.json").exists():
+            account = json.loads(
+                (config_dir / ".claude.json").read_text(encoding="utf-8")
+            )["oauthAccount"]
+            payload = {
+                "loggedIn": True,
+                "authMethod": "claude.ai",
+                "email": account["emailAddress"],
+            }
+            if account["organizationUuid"]:
+                payload["orgId"] = account["organizationUuid"]
+        return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(session_mod.subprocess, "run", fake_run)
+
+
+@pytest.fixture
+def gate(monkeypatch):
+    """The consume gate without the network: it keeps the stored login.
+
+    setup_session calls it between its resolution and its lock, so a callable
+    appended to the returned list runs in exactly that gap, once."""
+    in_the_gap: list = []
+
+    def fake_gate(self, account_num: str, email: str, snapshot: str):
+        while in_the_gap:
+            in_the_gap.pop()()
+        return oauth.RefreshOutcome(snapshot, None)
+
+    monkeypatch.setattr(ClaudeAccountSwitcher, "consume_backup_grant", fake_gate)
+    return in_the_gap
+
+
+EMPTY_SLOT = "5"
+
+
+def _swap(switcher: ClaudeAccountSwitcher) -> None:
+    """`cswap swap 1 2`: slot 2 comes to hold the other account."""
+    switcher.swap_accounts(OTHER_NUM, ACCOUNT_NUM)
+
+
+def _move(switcher: ClaudeAccountSwitcher) -> None:
+    """`cswap move 2 5`: slot 2 comes to hold no account."""
+    switcher.move_account(ACCOUNT_NUM, EMPTY_SLOT)
+
+
+# Each way another terminal renumbers slot 2, with the slot account 2 is in
+# afterwards.
+RENUMBERINGS = [
+    pytest.param(_swap, OTHER_NUM, id="swap"),
+    pytest.param(_move, EMPTY_SLOT, id="move"),
+]
+
+
+def _after_first_resolve(
+    monkeypatch, switcher: ClaudeAccountSwitcher, renumber
+) -> None:
+    """Let ``renumber`` land right after the first ``resolve_account`` of the
+    launch returned."""
+    resolve = switcher.resolve_account
+    answered: list[str] = []
+
+    def resolve_then_renumber(identifier: str) -> tuple[str, str, str]:
+        result = resolve(identifier)
+        answered.append(identifier)
+        if len(answered) == 1:
+            renumber(switcher)
+        return result
+
+    monkeypatch.setattr(switcher, "resolve_account", resolve_then_renumber)
+
+
+def _profiles(switcher: ClaudeAccountSwitcher) -> list[str]:
+    sessions = switcher.backup_dir / "sessions"
+    return sorted(p.name for p in sessions.iterdir()) if sessions.is_dir() else []
+
+
+class TestRunLaunchesTheAccountItResolved:
+    """A launch settles on one account, by email and organisation UUID.
+
+    `cswap swap` and `cswap move` renumber slots, and a slot number names
+    whichever account holds it when it is read. Each test lets the slots
+    change at one point of a launch that reads them more than once."""
+
+    @pytest.mark.parametrize("renumber, _new_slot", RENUMBERINGS)
+    def test_slot_renumbered_between_run_and_setup_session(
+        self,
+        two_accounts,
+        capture_exec,
+        auth_status_reads_profile,
+        gate,
+        monkeypatch,
+        renumber,
+        _new_slot,
+    ):
+        """run() checked account 2. After a swap slot 2 holds account 1,
+        which no guard looked at. After a move it holds nothing, and the
+        account is one retry away in its new slot."""
+        manager = SessionManager(two_accounts)
+        _after_first_resolve(monkeypatch, two_accounts, renumber)
+
+        # SessionError, not _ExecCalled: nothing may launch.
+        with pytest.raises(SessionError, match=RETRY):
+            manager.run("2", [])
+
+        assert _profiles(two_accounts) == []
+
+    @pytest.mark.parametrize("renumber, new_slot", RENUMBERINGS)
+    def test_an_email_follows_its_account_to_the_new_slot(
+        self,
+        two_accounts,
+        capture_exec,
+        auth_status_reads_profile,
+        gate,
+        monkeypatch,
+        renumber,
+        new_slot,
+    ):
+        """An email names the account, so the same renumbering changes
+        nothing but the slot number the launch reports."""
+        manager = SessionManager(two_accounts)
+        _after_first_resolve(monkeypatch, two_accounts, renumber)
+
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run(ACCOUNT_EMAIL, [])
+
+        session_dir = Path(exc.value.env["CLAUDE_CONFIG_DIR"])
+        assert session_dir == session_dir_for(
+            two_accounts.backup_dir, new_slot, ACCOUNT_EMAIL
+        )
+        assert read_session_identity(session_dir) == (ACCOUNT_EMAIL, ORG_UUID)
+
+    def test_unknown_slot_is_not_called_a_renumbering(self, two_accounts, capture_exec):
+        """Nothing was settled on, so there is nothing to retry: the
+        identifier names no account, and the error says that."""
+        manager = SessionManager(two_accounts)
+
+        with pytest.raises(AccountNotFoundError, match="Account-9 does not exist"):
+            manager.run("9", [])
+
+    def test_slots_swapped_before_the_bootstrap_lock(
+        self,
+        one_email_two_accounts,
+        capture_exec,
+        auth_status_reads_profile,
+        gate,
+    ):
+        """setup_session resolved the personal account. With one email on
+        both accounts the swap leaves the organisation's login under the very
+        backup key the bootstrap reads, and the probe cannot tell: the
+        personal account has no organisation to compare."""
+        switcher = one_email_two_accounts
+        manager = SessionManager(switcher)
+        gate.append(lambda: _swap(switcher))
+
+        with pytest.raises(SessionError, match=RETRY):
+            manager.run("2", [])
+
+        assert _profiles(switcher) == []
+
+    @pytest.mark.parametrize(
+        "vacate",
+        [
+            pytest.param(_move, id="move"),
+            pytest.param(
+                lambda switcher: switcher.remove_account("2", assume_yes=True),
+                id="remove",
+            ),
+        ],
+    )
+    def test_slot_vacated_before_the_bootstrap_lock(
+        self, two_accounts, capture_exec, auth_status_reads_profile, gate, vacate
+    ):
+        """An empty slot has no stored login, which reads like an account
+        that needs adding again. The account is fine, the slot is not its."""
+        manager = SessionManager(two_accounts)
+        gate.append(lambda: vacate(two_accounts))
+
+        with pytest.raises(SessionError, match=RETRY):
+            manager.run("2", [])
+
+        assert _profiles(two_accounts) == []
+
+    def test_slots_swapped_under_the_reuse_check(
+        self,
+        one_email_two_accounts,
+        capture_exec,
+        auth_status_reads_profile,
+        gate,
+        monkeypatch,
+    ):
+        """Both profiles exist, so the launch takes the path without the
+        lock. The swap moves the organisation's profile to the path the
+        launch is about to reuse, and the profile still logs in: a swap
+        leaves the login of a profile that is level with its backup alone
+        (``_write_account_credentials``)."""
+        switcher = one_email_two_accounts
+        manager = SessionManager(switcher)
+        manager.setup_session("1", share=False)
+        manager.setup_session("2", share=False)
+
+        probe = manager._session_validity
+        probed: list[Path] = []
+
+        def swap_then_probe(session_dir: Path, email: str, org_uuid: str) -> str:
+            probed.append(session_dir)
+            if len(probed) == 1:
+                _swap(switcher)
+            return probe(session_dir, email, org_uuid)
+
+        monkeypatch.setattr(manager, "_session_validity", swap_then_probe)
+
+        with pytest.raises(SessionError, match=RETRY):
+            manager.run("2", [])
+
+        # The swap happened, and the launch stopped on the reuse path: the
+        # profile it was about to hand to claude is the organisation's.
+        reused = session_dir_for(switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL)
+        assert probed == [reused]
+        assert read_session_identity(reused) == (ACCOUNT_EMAIL, OTHER_ORG_UUID)
+        assert (reused / ".credentials.json").exists()
+
+    @pytest.mark.parametrize("renumber, _new_slot", RENUMBERINGS)
+    def test_mapped_directory_whose_slot_was_renumbered(
+        self,
+        two_accounts,
+        temp_home,
+        capture_exec,
+        auth_status_reads_profile,
+        gate,
+        monkeypatch,
+        capsys,
+        renumber,
+        _new_slot,
+    ):
+        """`cswap run` in a mapped directory. The mapping names account 2,
+        and the renumbering lands after the mapping gave its slot number."""
+        import argparse
+
+        from claude_swap import cli
+        from claude_swap.mappings import MappingStore
+
+        repo = temp_home / "work"
+        repo.mkdir()
+        MappingStore(two_accounts.backup_dir).set(repo, ACCOUNT_EMAIL, ORG_UUID)
+        monkeypatch.chdir(repo)
+        monkeypatch.setattr(os, "geteuid", lambda: 1000, raising=False)
+
+        run = SessionManager.run
+
+        def renumber_then_run(self, *args, **kwargs):
+            renumber(self.switcher)
+            return run(self, *args, **kwargs)
+
+        monkeypatch.setattr(SessionManager, "run", renumber_then_run)
+        args = argparse.Namespace(
+            account=None,
+            no_share=True,
+            share_history=None,
+            require_session=False,
+            debug=False,
+        )
+
+        # SystemExit, not _ExecCalled: nothing may launch.
+        with pytest.raises(SystemExit) as exc:
+            cli._run_launch(args, [])
+
+        assert exc.value.code == 1
+        assert RETRY in capsys.readouterr().err
+        assert _profiles(two_accounts) == []
+
+    def test_expected_identity_that_matches_launches(
+        self, two_accounts, capture_exec, auth_status_reads_profile, gate
+    ):
+        manager = SessionManager(two_accounts)
+
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", [], expected_identity=(ACCOUNT_EMAIL, ORG_UUID))
+
+        session_dir = Path(exc.value.env["CLAUDE_CONFIG_DIR"])
+        assert read_session_identity(session_dir) == (ACCOUNT_EMAIL, ORG_UUID)
+
+    @pytest.mark.parametrize(
+        "expected",
+        [(OTHER_EMAIL, OTHER_ORG_UUID), (ACCOUNT_EMAIL, ""), (ACCOUNT_EMAIL, "org-x")],
+    )
+    def test_setup_session_refuses_another_identity(
+        self, two_accounts, auth_status_reads_profile, gate, expected
+    ):
+        """The organisation is compared exactly: an empty one is the personal
+        account, not a wildcard."""
+        manager = SessionManager(two_accounts)
+
+        with pytest.raises(SessionError, match=RETRY):
+            manager.setup_session("2", share=False, expected_identity=expected)
+
+        assert _profiles(two_accounts) == []
 
 
 class TestExec:
@@ -2014,6 +3004,71 @@ class TestGuards:
             == CREDS
         )
 
+    @pytest.mark.parametrize("action", ["switch", "refused", "remove", "purge"])
+    def test_a_message_about_a_live_session_says_which_one(
+        self, seeded_switcher, monkeypatch, capsys, action
+    ):
+        """A PID alone does not tell the user which window to close."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        make_live(session_dir, name="Fix the login page", cwd="/srv/app")
+        monkeypatch.setattr(seeded_switcher, "_get_current_account", lambda: None)
+        monkeypatch.setattr(seeded_switcher, "list_accounts", lambda **kw: None)
+
+        if action == "switch":
+            seeded_switcher._perform_switch(ACCOUNT_NUM)
+            message = capsys.readouterr().out
+        else:
+            if action == "refused":
+                (session_dir / ".credentials.json").write_text(ROTATED_CREDS)
+                (session_dir / ".claude.json").write_text(CONFIG)
+            run = {
+                "refused": lambda: seeded_switcher._perform_switch(ACCOUNT_NUM),
+                "remove": lambda: seeded_switcher.remove_account(ACCOUNT_NUM),
+                "purge": seeded_switcher.purge,
+            }[action]
+            with pytest.raises((SessionError, SwitchError)) as exc:
+                run()
+            message = str(exc.value)
+
+        assert f'\n  PID {os.getpid()}  "Fix the login page"  /srv/app' in message
+
+    def test_the_guard_names_the_sessions_of_one_scan(
+        self, seeded_switcher, monkeypatch
+    ):
+        """The PID in the sentence and the line below it come from the same
+        scan, so a session that exits in between cannot split them."""
+        answers = iter([123, 321])
+        scans = []
+
+        def scan(_dir):
+            scans.append(_dir)
+            pid = next(answers)
+            return [ClaudeSession(pid, "s", "/srv/app", 0, "interactive", "cli")], 0
+
+        monkeypatch.setattr(session_mod, "scan_live_sessions", scan)
+        monkeypatch.setattr(session_mod, "session_hosts", lambda s: [SessionHost()] * len(s))
+        with pytest.raises(SessionError) as exc:
+            seeded_switcher._delete_account_files(ACCOUNT_NUM, ACCOUNT_EMAIL)
+        assert len(scans) == 1
+        assert "(PID 123)" in str(exc.value)
+        assert str(exc.value).endswith("\n  PID 123  /srv/app  (CLI)")
+
+    def test_a_json_switch_carries_the_session_in_its_warning(
+        self, seeded_switcher, monkeypatch
+    ):
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        make_live(session_dir, name="Fix the login page", cwd="/srv/app")
+        monkeypatch.setattr(seeded_switcher, "_get_current_account", lambda: None)
+
+        result = seeded_switcher._perform_switch(ACCOUNT_NUM, emit_output=False)
+
+        [warning_text] = result["warnings"]
+        assert f'\n  PID {os.getpid()}  "Fix the login page"  /srv/app' in warning_text
+
     def test_switch_adopts_exited_session_credential_first(
         self, seeded_switcher, monkeypatch
     ):
@@ -2087,6 +3142,82 @@ class TestGuards:
         assert not (session_dir / ".credentials.json").exists()
         assert (session_dir / ".claude.json").exists()  # history preserved
         assert block_real_keychain.get_password(service, account) is None
+
+    @pytest.mark.parametrize("live", [False, True], ids=["exited", "live"])
+    def test_backup_write_that_keeps_the_refresh_token_leaves_the_profile(
+        self, seeded_switcher, live
+    ):
+        """A new access token for the stored login, or the same bytes again,
+        puts the profile no further behind: its login stays, and a live one
+        is not marked stale."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        (session_dir / ".credentials.json").write_text(ROTATED_CREDS)
+        if live:
+            make_live(session_dir)
+        same_login = json.loads(CREDS)
+        same_login["claudeAiOauth"]["accessToken"] = "newer-access"
+
+        seeded_switcher._write_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL, json.dumps(same_login)
+        )
+
+        assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
+        assert not session_mod.is_session_stale(session_dir)
+
+    @pytest.mark.parametrize("live", [False, True], ids=["exited", "live"])
+    def test_backup_write_of_the_profiles_own_login_clears_its_stale_marker(
+        self, seeded_switcher, live
+    ):
+        """Once the backup holds the refresh token the profile holds, the
+        profile is not behind it, whatever an earlier write marked."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        (session_dir / ".credentials.json").write_text(ROTATED_CREDS)
+        if live:
+            make_live(session_dir)
+        session_mod.mark_session_stale(session_dir)
+
+        seeded_switcher._write_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS
+        )
+
+        assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
+        assert not session_mod.is_session_stale(session_dir)
+
+    def test_backup_write_does_not_take_the_seed_of_an_unreadable_profile_as_its_login(
+        self, seeded_switcher, monkeypatch
+    ):
+        """With the profile's Keychain item unreadable, the plaintext seed
+        may be older than the login claude holds. A seed that matches the
+        written login is then no evidence that the profile is level with the
+        backup, so the stale marker stays."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        make_live(session_dir)
+        (session_dir / ".credentials.json").write_text(ROTATED_CREDS)
+        session_mod.mark_session_stale(session_dir)
+        monkeypatch.setattr(session_mod, "_STRICT_KEYCHAIN_RETRY_DELAY", 0)
+        store_read = macos_keychain.get_password
+        profile_item = keychain_service_name(session_dir)
+
+        def locked(service: str, account: str) -> str | None:
+            if service == profile_item:
+                raise macos_keychain.KeychainError("keychain is locked")
+            return store_read(service, account)
+
+        monkeypatch.setattr(macos_keychain, "get_password", locked)
+
+        seeded_switcher._write_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS
+        )
+
+        assert session_mod.is_session_stale(session_dir)
 
     @pytest.mark.parametrize(
         "dir_still_there", [True, False],
@@ -4119,7 +5250,9 @@ class TestShareHistoryDecision:
         manager.switcher.platform = Platform.WINDOWS
         handed_over = []
 
-        def setup_session(identifier, share, share_history=None):
+        def setup_session(
+            identifier, share, share_history=None, expected_identity=None
+        ):
             handed_over.append(share_history)
             raise SessionError("stop here")
 
@@ -5601,3 +6734,17 @@ class TestDefaultLoginSignedOut:
         monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", "")
 
         assert manager._default_login_signed_out() is True
+
+
+def test_session_details_put_each_session_on_its_own_line(monkeypatch):
+    sessions = [
+        ClaudeSession(1001, "a", "/srv/a", 0, "interactive", "cli"),
+        ClaudeSession(1002, "b", "/srv/b", 0, "interactive", "sdk-cli"),
+    ]
+    monkeypatch.setattr(
+        session_mod, "session_hosts", lambda s: [SessionHost("pts/1"), SessionHost()]
+    )
+    assert session_mod.session_details(sessions) == (
+        "\n  PID 1001  /srv/a  (CLI, pts/1)\n  PID 1002  /srv/b  (SDK)"
+    )
+    assert session_mod.session_details([]) == ""

@@ -33,6 +33,13 @@ def _replace_login(acc: AccountSnapshot, login_expires_at: float | None) -> Acco
     return dataclasses.replace(acc, login_expires_at=login_expires_at)
 
 
+def _with_login(accounts: list[AccountSnapshot], login_expires_at: float) -> list[AccountSnapshot]:
+    """``accounts`` with a login expiry, for a render compared with one of
+    ``accounts`` itself. Both then show the same reset times: a list built
+    twice reads the clock twice, and a minute can pass in between."""
+    return [_replace_login(acc, login_expires_at) for acc in accounts]
+
+
 async def _workers_done(pilot) -> None:
     """Wait for the thread workers only (the engine worker runs until its screen
     stops it); the caller then pushes its screen, or pauses once."""
@@ -232,7 +239,7 @@ class TestCardAndMiniRow:
         header = widgets.account_card_text(acc, 100, now=now).plain.splitlines()[0]
         assert header.endswith("· Max 20x   re-login in 5h 7m")
         mini = widgets.mini_account_text(acc, now).plain
-        assert mini == " 2  dev (a@example.com)  [personal]  5h  25%  7d  10%  · Max 20x · re-login in 5h 7m"
+        assert mini == " 2  dev (a@example.com)  [personal]  · Max 20x   5h 25% · 7d 10% · re-login in 5h 7m"
 
     def test_quarantined_card_says_it_once(self):
         now = time.time()
@@ -254,24 +261,6 @@ class TestCardAndMiniRow:
         now = time.time()
         acc = _replace_login(make_account(2), now - 60)
         assert widgets.mini_account_text(acc, now).plain.endswith(" · re-login needed")
-
-    def test_note_ends_a_sentinel_row_too(self):
-        now = time.time()
-        acc = _replace_login(make_account(2, entry=make_entry(sentinel=USAGE_NO_CREDENTIALS)), now + 5 * 3600 + 7 * 60)
-        assert widgets.mini_account_text(acc, now).plain.endswith(" · re-login in 5h 7m")
-
-    def test_notes_share_a_column_and_a_cut_row_keeps_its_note(self):
-        now = time.time()
-        due = now + 5 * 3600 + 7 * 60
-        plain = _replace_login(make_account(2, email="a@example.com"), due)
-        marked = _replace_login(make_account(3, email="b@example.com", disabled=True), due)
-        widths = widgets.mini_widths([plain, marked], now)
-        rows = [widgets.mini_account_text(acc, now, widths=widths).plain for acc in (plain, marked)]
-        assert rows[0].index("re-login") == rows[1].index("re-login")
-        assert rows[1].endswith("(disabled) · re-login in 5h 7m")
-        cut = widgets.mini_account_text(plain, now, widths=widths, width=cell_len(rows[0]) - 6).plain
-        assert cell_len(cut) == cell_len(rows[0]) - 6
-        assert "…" in cut and cut.endswith(" " * 12 + " · re-login in 5h 7m")  # the blank marker field, then the note
 
 
 def _seven(expires_at: float | None) -> list[AccountSnapshot]:
@@ -322,8 +311,9 @@ class TestDashboardFit:
     async def test_fresh_logins_render_exactly_as_without_the_field(self, tmp_path):
         # The mixed case that once wrapped: the rows must be the ones a
         # snapshot without any expiry renders, column for column.
-        fresh, size, shown = await _dashboard(tmp_path, _mixed(time.time() + FAR), (80, 24))
-        bare, _size, bare_shown = await _dashboard(tmp_path, _mixed(None), (80, 24))
+        accounts = _mixed(None)
+        fresh, size, shown = await _dashboard(tmp_path, _with_login(accounts, time.time() + FAR), (80, 24))
+        bare, _size, bare_shown = await _dashboard(tmp_path, accounts, (80, 24))
         assert fresh == bare
         assert size.height == len(fresh)  # nothing wrapped
         assert shown == bare_shown > 0
@@ -336,14 +326,15 @@ class TestDashboardFit:
         assert size.height == len(lines)
         minis = [line for line in lines if line.split()[:1] in [[str(n)] for n in range(2, 8)]]
         assert len(minis) == 6
-        assert all(line.endswith("5h  25%  7d  10% · re-login in 5d") for line in minis)
+        assert all(line.endswith("5h 25% · 7d 10% · re-login in 5d") for line in minis)
 
     @pytest.mark.asyncio
     async def test_due_note_goes_before_usage_does(self, tmp_path):
         # 80 columns: not even the short note fits, so the rows read as
         # before and keep their usage figures and the menu its rows.
-        lines, size, shown = await _dashboard(tmp_path, _seven(time.time() + DUE), (80, 24))
-        bare, _size, bare_shown = await _dashboard(tmp_path, _seven(None), (80, 24))
+        accounts = _seven(None)
+        lines, size, shown = await _dashboard(tmp_path, _with_login(accounts, time.time() + DUE), (80, 24))
+        bare, _size, bare_shown = await _dashboard(tmp_path, accounts, (80, 24))
         assert lines == bare
         assert size.height == len(lines)
         assert shown == bare_shown > 0

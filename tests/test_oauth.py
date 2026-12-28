@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
 import json
 import logging
 import os
+import re
+import socket
 import ssl
 import urllib.error
 from datetime import datetime, timezone
@@ -32,6 +36,138 @@ class TestExtractAccessToken:
 
     def test_empty_string(self):
         assert oauth.extract_access_token("") is None
+
+
+class TestBearerRequest:
+    """The access token goes to the address asked for and to no other."""
+
+    def test_token_is_set_as_an_unredirected_header(self):
+        req = oauth.bearer_request(
+            "https://api.anthropic.com/x", "tok", {"User-Agent": "claude-swap/1.0"}
+        )
+        assert req.get_header("Authorization") == "Bearer tok"
+        assert req.unredirected_hdrs == {"Authorization": "Bearer tok"}
+        assert "Authorization" not in req.headers
+        assert req.get_header("User-agent") == "claude-swap/1.0"
+        assert req.get_method() == "GET"
+
+    def test_body_and_method_are_passed_through(self):
+        req = oauth.bearer_request("https://api.anthropic.com/x", "tok", {}, data=b"{}", method="POST")
+        assert (req.get_method(), req.data) == ("POST", b"{}")
+
+    @pytest.mark.parametrize("method,status", [("GET", 302), ("GET", 307), ("POST", 302)])
+    def test_the_stock_opener_follows_a_redirect_without_the_token(self, method, status):
+        """The unredirected header on its own, under the opener urllib ships."""
+        import urllib.request
+
+        with _redirecting_pair(status) as (url, received):
+            req = oauth.bearer_request(
+                url, "tok", {}, data=b"{}" if method == "POST" else None, method=method
+            )
+            # The suite replaces urlopen with a guard; this is the opener it
+            # stands in for, minus any proxy the environment names.
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(req, timeout=5) as resp:
+                assert resp.read() == b"{}"
+        assert received == {"first": ["Bearer tok"], "elsewhere": [None]}
+
+
+class TestOpenNoRedirect:
+    """A redirect is the caller's error to see; no second request is made."""
+
+    @pytest.mark.parametrize("method,status", [
+        ("GET", 301), ("GET", 302), ("GET", 303), ("GET", 307), ("GET", 308),
+        ("POST", 302), ("POST", 307),
+    ])
+    def test_a_redirect_is_raised_and_not_followed(self, real_open_no_redirect, method, status):
+        with _redirecting_pair(status) as (url, received):
+            req = oauth.bearer_request(
+                url, "tok", {}, data=b"{}" if method == "POST" else None, method=method
+            )
+            with pytest.raises(urllib.error.HTTPError) as raised:
+                oauth.open_no_redirect(req, timeout=5)
+            raised.value.close()
+        assert raised.value.code == status
+        assert received == {"first": ["Bearer tok"], "elsewhere": []}
+
+    def test_an_answer_that_is_no_redirect_comes_back(self, real_open_no_redirect):
+        with _redirecting_pair(200) as (url, received):
+            with oauth.open_no_redirect(oauth.bearer_request(url, "tok", {}), timeout=5) as resp:
+                assert (resp.status, resp.read()) == (200, b"{}")
+        assert received == {"first": ["Bearer tok"], "elsewhere": []}
+
+    def test_a_redirected_usage_request_spends_no_refresh_token(self):
+        """What the refusal buys: the 3xx is a failed request, where a 401
+        from the address it names would have set a refresh off."""
+        creds = json.dumps({"claudeAiOauth": {"accessToken": "at", "refreshToken": "rt"}})
+        redirect = urllib.error.HTTPError(
+            "https://api.anthropic.com/api/oauth/usage", 302, "Found", None, None
+        )
+        refresh_via = MagicMock()
+        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=redirect):
+            outcome = oauth.try_fetch_usage_for_account(
+                "2", "a@example.com", creds, is_active=False, refresh_via=refresh_via
+            )
+        assert (outcome.usage, outcome.error) == (None, "http-302")
+        refresh_via.assert_not_called()
+
+
+@contextlib.contextmanager
+def _redirecting_pair(status: int, elsewhere_answer: tuple[int, bytes] = (200, b"{}")):
+    """Two loopback servers. The first answers every request with ``status``
+    and a ``Location`` naming the second (a plain ``{}`` when ``status`` is
+    200); the second answers with the status and body in ``elsewhere_answer``.
+    Yields the first one's URL and the ``Authorization`` header of each
+    request either one received."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    received: dict[str, list] = {"first": [], "elsewhere": []}
+
+    class _Quiet(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _take(self, name):
+            received[name].append(self.headers.get("Authorization"))
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+
+        def _answer(self, code, body=b"{}", location=None):
+            self.send_response(code)
+            if location:
+                self.send_header("Location", location)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    class Elsewhere(_Quiet):
+        def do_GET(self):
+            self._take("elsewhere")
+            self._answer(*elsewhere_answer)
+
+    class First(_Quiet):
+        def do_GET(self):
+            self._take("first")
+            if status == 200:
+                self._answer(200)
+            else:
+                self._answer(status, b"", f"http://localhost:{elsewhere.server_port}/")
+
+        do_POST = do_GET
+
+    elsewhere = HTTPServer(("127.0.0.1", 0), Elsewhere)
+    first = HTTPServer(("127.0.0.1", 0), First)
+    for server in (elsewhere, first):
+        # The default half-second poll is how long each shutdown() would wait.
+        threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        ).start()
+    try:
+        yield f"http://127.0.0.1:{first.server_port}/", received
+    finally:
+        for server in (elsewhere, first):
+            server.shutdown()
+            server.server_close()
 
 
 class TestAccountHeadroom:
@@ -128,6 +264,116 @@ class TestAccountHeadroom:
         }
         assert oauth.account_headroom(usage, ["all"]) == 3.0
         assert oauth.account_headroom(usage, ["ALL"]) == 3.0
+
+
+class TestAccountAvailability:
+    """account_availability: whether an account can serve requests now, and
+    when one at its limit can again."""
+
+    NOW = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc).timestamp()
+
+    def _at(self, seconds: float) -> str:
+        return datetime.fromtimestamp(self.NOW + seconds, tz=timezone.utc).isoformat()
+
+    def _availability(self, usage, models=()):
+        return oauth.account_availability(usage, self.NOW, models)
+
+    def test_under_every_limit_is_usable(self):
+        usage = {
+            "five_hour": {"pct": 99.0, "resets_at": self._at(600)},
+            "seven_day": {"pct": 50.0, "resets_at": self._at(86400)},
+        }
+        assert self._availability(usage) == oauth.Availability("usable")
+
+    @pytest.mark.parametrize("window", ["five_hour", "seven_day"])
+    def test_the_full_window_decides_when(self, window):
+        # The other window resets sooner, but it is not what holds the account.
+        other = "seven_day" if window == "five_hour" else "five_hour"
+        usage = {
+            window: {"pct": 100.0, "resets_at": self._at(7200)},
+            other: {"pct": 40.0, "resets_at": self._at(600)},
+        }
+        avail = self._availability(usage)
+        assert avail.state == "blocked"
+        assert avail.resets_at == self._at(7200)
+        assert avail.resets_ts == self.NOW + 7200
+
+    def test_two_full_windows_wait_for_the_later_reset(self):
+        usage = {
+            "five_hour": {"pct": 100.0, "resets_at": self._at(1800)},
+            "seven_day": {"pct": 100.0, "resets_at": self._at(3 * 86400)},
+        }
+        assert self._availability(usage).resets_at == self._at(3 * 86400)
+
+    def test_a_reset_that_has_passed_no_longer_blocks(self):
+        # Read before the reset: the 100% describes the window that ended.
+        usage = {
+            "five_hour": {"pct": 100.0, "resets_at": self._at(-60)},
+            "seven_day": {"pct": 30.0, "resets_at": self._at(86400)},
+        }
+        assert self._availability(usage) == oauth.Availability("usable")
+
+    def test_a_passed_reset_leaves_the_other_full_window_deciding(self):
+        usage = {
+            "five_hour": {"pct": 100.0, "resets_at": self._at(-60)},
+            "seven_day": {"pct": 100.0, "resets_at": self._at(86400)},
+        }
+        assert self._availability(usage).resets_at == self._at(86400)
+
+    @pytest.mark.parametrize("resets_at", [None, "", "not-a-date"])
+    def test_full_window_without_a_readable_reset_has_no_known_end(self, resets_at):
+        usage = {
+            "five_hour": {"pct": 100.0, "resets_at": resets_at},
+            "seven_day": {"pct": 100.0, "resets_at": self._at(86400)},
+        }
+        assert self._availability(usage) == oauth.Availability("blocked")
+
+    @pytest.mark.parametrize(
+        "usage",
+        [
+            None,
+            {},
+            {"spend": {"pct": 100.0}},
+            {"five_hour": {"pct": None}},
+            # An incomplete header-probe reading proves nothing.
+            {"five_hour": {"pct": 5.0}, "source": oauth.USAGE_SOURCE_HEADERS},
+        ],
+    )
+    def test_a_reading_without_windows_is_unknown_never_usable(self, usage):
+        assert self._availability(usage) == oauth.Availability("unknown")
+
+    def test_a_named_model_window_counts_like_any_other(self):
+        usage = {
+            "five_hour": {"pct": 10.0, "resets_at": self._at(600)},
+            "scoped": [{"name": "Fable", "pct": 100.0, "resets_at": self._at(5 * 86400)}],
+        }
+        assert self._availability(usage).state == "usable"
+        assert self._availability(usage, ("Fable",)).resets_at == self._at(5 * 86400)
+
+    def test_a_refused_probe_blocks_until_the_refusal_ends(self):
+        usage = {
+            "seven_day": {"pct": 20.0},
+            "source": oauth.USAGE_SOURCE_HEADERS,
+            "rejected": {"retry_after_s": 300, "resets_at": self._at(300)},
+        }
+        assert self._availability(usage).resets_at == self._at(300)
+
+    def test_an_ended_refusal_without_limits_is_unknown_not_usable(self):
+        # The refusal only said when to ask again; the reading has no 7d window.
+        usage = {
+            "five_hour": {"pct": 5.0},
+            "source": oauth.USAGE_SOURCE_HEADERS,
+            "rejected": {"retry_after_s": 300, "resets_at": self._at(-60)},
+        }
+        assert self._availability(usage) == oauth.Availability("unknown")
+
+    def test_an_ended_refusal_leaves_the_limits_deciding(self):
+        usage = {
+            "seven_day": {"pct": 20.0},
+            "source": oauth.USAGE_SOURCE_HEADERS,
+            "rejected": {"retry_after_s": 300, "resets_at": self._at(-60)},
+        }
+        assert self._availability(usage) == oauth.Availability("usable")
 
 
 class TestRelevantWindows:
@@ -378,6 +624,53 @@ class TestFetchUsage:
         assert result["seven_day"]["pct"] == 61.0
         assert "spend" not in result
 
+    def test_extra_usage_null_utilization_is_worked_out(self):
+        """A set limit with utilization null (nothing spent yet) still gives a spend entry."""
+        result = self._fetch_with_response({
+            "five_hour": None,
+            "seven_day": None,
+            "extra_usage": {
+                "is_enabled": True,
+                "used_credits": 0.0,
+                "monthly_limit": 7500,
+                "utilization": None,
+                "currency": "USD",
+            },
+        })
+        assert result is not None
+        assert result["spend"]["used"] == 0.0
+        assert result["spend"]["limit"] == 75.0
+        assert result["spend"]["pct"] == 0.0
+        assert result["spend"]["currency"] == "USD"
+
+    def test_extra_usage_null_utilization_uses_used_over_limit(self):
+        """The worked-out percentage is used credits over the monthly limit."""
+        result = self._fetch_with_response({
+            "extra_usage": {
+                "is_enabled": True,
+                "used_credits": 1500,
+                "monthly_limit": 7500,
+                "utilization": None,
+            },
+        })
+        assert result is not None
+        assert result["spend"]["pct"] == 20.0
+
+    def test_extra_usage_null_utilization_zero_limit_has_no_spend(self):
+        """A zero limit gives no percentage to work out, so the spend entry is left out."""
+        result = self._fetch_with_response({
+            "five_hour": {"utilization": 22.0, "resets_at": None},
+            "extra_usage": {
+                "is_enabled": True,
+                "used_credits": 0.0,
+                "monthly_limit": 0,
+                "utilization": None,
+            },
+        })
+        assert result is not None
+        assert result["five_hour"]["pct"] == 22.0
+        assert "spend" not in result
+
     def test_extra_usage_partial_keeps_other_rows(self):
         """A null in used_credits leaves the rest of the response untouched."""
         result = self._fetch_with_response({
@@ -509,11 +802,17 @@ class TestTryRefreshOAuthCredentials:
     _make_credentials = staticmethod(TestRefreshOAuthCredentials._make_credentials)
 
     @staticmethod
-    def _http_error(code, body: bytes, msg="err"):
+    def _http_error(code, body: bytes, msg="err", headers=None):
+        import email.message
         import io
 
+        hdrs = None
+        if headers is not None:
+            hdrs = email.message.Message()
+            for k, v in headers.items():
+                hdrs[k] = v
         return urllib.error.HTTPError(
-            oauth.OAUTH_TOKEN_URL, code, msg, hdrs=None, fp=io.BytesIO(body)
+            oauth.OAUTH_TOKEN_URL, code, msg, hdrs=hdrs, fp=io.BytesIO(body)
         )
 
     def test_success_rotates_and_has_no_error(self):
@@ -536,12 +835,34 @@ class TestTryRefreshOAuthCredentials:
         assert rotated["accessToken"] == "new-access"
         assert rotated["refreshToken"] == "new-refresh"
 
-    def test_invalid_grant_body_on_400_is_permanent(self):
+    def test_invalid_grant_body_on_400_is_permanent(self, caplog):
         err = self._http_error(400, b'{"error": "invalid_grant"}')
-        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=err):
-            outcome = oauth.try_refresh_oauth_credentials(self._make_credentials())
+        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=err), \
+             caplog.at_level(logging.INFO, logger="claude-swap"):
+            outcome = oauth.try_refresh_oauth_credentials(
+                self._make_credentials(), slot="3"
+            )
         assert outcome.credentials is None
         assert outcome.error == "invalid_grant"
+        assert any(
+            re.fullmatch(
+                r"Refresh POST for account 3: failed \(invalid_grant\) in \d+\.\d s",
+                r.getMessage(),
+            )
+            for r in caplog.records
+        ), [r.getMessage() for r in caplog.records]
+
+    def test_a_redirect_from_the_token_address_is_transient_and_not_followed(
+        self, real_open_no_redirect, monkeypatch
+    ):
+        """urllib's own opener repeats a 302'd POST as a GET to the address
+        named, and that address's answer here would mark the login dead."""
+        dead = (400, b'{"error": "invalid_grant"}')
+        with _redirecting_pair(302, elsewhere_answer=dead) as (url, received):
+            monkeypatch.setattr(oauth, "OAUTH_TOKEN_URL", url)
+            outcome = oauth.try_refresh_oauth_credentials(self._make_credentials())
+        assert outcome == oauth.RefreshOutcome(None, "transient")
+        assert received == {"first": [None], "elsewhere": []}
 
     def test_400_without_marker_is_transient(self):
         err = self._http_error(400, b'{"error": "temporarily_unavailable"}')
@@ -562,6 +883,30 @@ class TestTryRefreshOAuthCredentials:
         ):
             outcome = oauth.try_refresh_oauth_credentials(self._make_credentials())
         assert outcome.error == "transient"
+
+    @pytest.mark.parametrize(
+        "failure, not_sent",
+        [
+            (urllib.error.URLError("dns"), True),
+            (urllib.error.URLError(socket.gaierror()), True),
+            (urllib.error.URLError(ConnectionRefusedError()), True),
+            (urllib.error.URLError(ssl.SSLCertVerificationError()), False),
+            (urllib.error.URLError(TimeoutError()), False),
+            (urllib.error.URLError(socket.timeout()), False),
+            (urllib.error.URLError(OSError(errno.ENETUNREACH, "x")), True),
+            (urllib.error.URLError(OSError(errno.EHOSTUNREACH, "x")), True),
+            (urllib.error.URLError(OSError(errno.ENETDOWN, "x")), True),
+            (urllib.error.URLError(OSError(errno.EADDRNOTAVAIL, "x")), True),
+            (TimeoutError("timed out"), False),
+        ],
+    )
+    def test_a_network_layer_failure_is_marked_offline(
+        self, failure, not_sent
+    ):
+        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=failure):
+            outcome = oauth.try_refresh_oauth_credentials(self._make_credentials())
+        assert outcome.error == "transient"
+        assert outcome.offline is not_sent
 
     def test_no_reply_is_logged_with_the_generation(self, caplog):
         """A refresh that got no reply may still have been consumed server-side,
@@ -744,6 +1089,39 @@ class TestTryRefreshOAuthCredentials:
         outcome = oauth.try_refresh_oauth_credentials(creds)
         assert outcome.error == "no_refresh_token"
 
+    def test_condemned_true_refuses_before_any_network_call(self):
+        """A confirmed mismatch refuses before anything is sent."""
+        with patch("claude_swap.oauth.urllib.request.urlopen") as mock_urlopen:
+            outcome = oauth.try_refresh_oauth_credentials(
+                self._make_credentials(), condemned=lambda fp: True,
+            )
+        mock_urlopen.assert_not_called()
+        assert outcome.error == "foreign-lineage"
+        assert outcome.credentials is None
+
+    def test_CONTROL_condemned_false_or_absent_still_posts(self):
+        """Absent evidence never refuses a refresh."""
+        mock_response = MagicMock()
+        mock_response.read.return_value = json.dumps({
+            "access_token": "new-access",
+            "refresh_token": "new-refresh",
+            "expires_in": 3600,
+        }).encode()
+        mock_response.__enter__ = lambda s: s
+        mock_response.__exit__ = MagicMock(return_value=False)
+
+        with patch(
+            "claude_swap.oauth.urllib.request.urlopen", return_value=mock_response
+        ):
+            no_condemned = oauth.try_refresh_oauth_credentials(
+                self._make_credentials()
+            )
+            not_condemned = oauth.try_refresh_oauth_credentials(
+                self._make_credentials(), condemned=lambda fp: False,
+            )
+        assert no_condemned.error is None
+        assert not_condemned.error is None
+
     def test_invalid_json_is_transient(self):
         # Changed contract (stale-credential robustness): an unparseable blob
         # is more likely a torn read than a credential shape — it must not
@@ -755,6 +1133,185 @@ class TestTryRefreshOAuthCredentials:
         err = self._http_error(400, b'{"error": "invalid_grant"}')
         with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=err):
             assert oauth.refresh_oauth_credentials(self._make_credentials()) is None
+
+    def test_success_log_names_the_slot_and_the_time(self, caplog):
+        mock_response = MagicMock()
+        mock_response.read.return_value = json.dumps({
+            "access_token": "new-access",
+            "refresh_token": "new-refresh",
+            "expires_in": 3600,
+        }).encode()
+        mock_response.__enter__ = lambda s: s
+        mock_response.__exit__ = MagicMock(return_value=False)
+
+        with patch(
+            "claude_swap.oauth.urllib.request.urlopen", return_value=mock_response
+        ), caplog.at_level(logging.INFO, logger="claude-swap"):
+            oauth.try_refresh_oauth_credentials(self._make_credentials(), slot="3")
+
+        [message] = [r.getMessage() for r in caplog.records]
+        assert re.fullmatch(
+            r"Refresh POST for account 3: ok in \d+\.\d s", message
+        ), message
+
+    def _transient_info(self, caplog, exc):
+        """The INFO lines of one refresh POST that raised ``exc``."""
+        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=exc), \
+             caplog.at_level(logging.INFO, logger="claude-swap"):
+            outcome = oauth.try_refresh_oauth_credentials(
+                self._make_credentials(), slot="3"
+            )
+        assert outcome.error == "transient"
+        return [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+
+    @pytest.mark.parametrize(
+        "code,headers,cause",
+        [
+            (429, {"Retry-After": "30", "X-Request-Id": "req_abc"},
+             "HTTP 429, retry-after=30, x-request-id=req_abc"),
+            (500, None, "HTTP 500"),
+            (429, {}, "HTTP 429"),
+            # CR/LF dropped (no forged line), an emptied value omitted.
+            (429, {"Retry-After": "\r\n ", "X-Request-Id": "req_a\r\nForged: x"},
+             "HTTP 429, x-request-id=req_aForged: x"),
+            # An RFC 9110 HTTP-date keeps its spaces.
+            (429, {"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"},
+             "HTTP 429, retry-after=Wed 21 Oct 2015 07:28:00 GMT"),
+            (429, {"X-Request-Id": "A" * 200}, "HTTP 429, x-request-id=" + "A" * 64),
+            # str.isalnum() is True for non-ASCII letters and digits; they are dropped.
+            (429, {"X-Request-Id": "r\u00e9q\u0663"}, "HTTP 429, x-request-id=rq"),
+        ],
+    )
+    def test_transient_http_failure_log_names_status_and_headers(
+        self, caplog, code, headers, cause
+    ):
+        body = b'{"detail": "BODYTEXT old-access old-refresh"}'
+        err = self._http_error(code, body, headers=headers)
+        messages = self._transient_info(caplog, err)
+        assert len(messages) == 1
+        assert re.fullmatch(
+            rf"Refresh POST for account 3: failed \(transient\): {re.escape(cause)} in \d+\.\d s",
+            messages[0],
+        ), messages
+
+    def test_a_failure_past_the_send_logs_the_class_and_the_time(self, caplog):
+        """Never ``str(e)``: it can quote the reply."""
+        [message] = self._transient_info(caplog, TimeoutError("BODYTEXT old-refresh"))
+        assert re.fullmatch(
+            r"Refresh POST for account 3: failed \(transient\): TimeoutError in \d+\.\d s",
+            message,
+        ), message
+
+    def _answered_200(self, body, credentials=None, slot=None):
+        """The outcome of a refresh POST answered 200 with ``body``."""
+        mock_response = MagicMock()
+        mock_response.read.return_value = json.dumps(body).encode()
+        mock_response.__enter__ = lambda s: s
+        mock_response.__exit__ = MagicMock(return_value=False)
+        with patch(
+            "claude_swap.oauth.urllib.request.urlopen", return_value=mock_response
+        ):
+            return oauth.try_refresh_oauth_credentials(
+                credentials or self._make_credentials(), slot=slot
+            )
+
+    @pytest.mark.parametrize(
+        "fields,access_token",
+        [
+            # No access token: the old one must not get the new lifetime.
+            ({"expires_in": 3600}, "old-access"),
+            ({"access_token": "new-access", "expires_in": "soon"}, "new-access"),
+            # An int too large for a float must not raise past the save.
+            ({"access_token": "new-access", "expires_in": 10**400}, "new-access"),
+            # No real lifetime is this long: it must not stamp the login good.
+            ({"access_token": "new-access", "expires_in": 5e11}, "new-access"),
+        ],
+        ids=[
+            "no-access-token",
+            "non-numeric-expires-in",
+            "huge-int-expires-in",
+            "too-long-expires-in",
+        ],
+    )
+    def test_malformed_200_body_still_keeps_the_new_refresh_token(
+        self, fields, access_token
+    ):
+        """A 200 has consumed the grant whatever the body's shape, so reporting
+        ``transient`` would make the caller re-POST the spent refresh token."""
+        outcome = self._answered_200({"refresh_token": "new-refresh", **fields})
+
+        assert outcome.error is None
+        rotated = json.loads(outcome.credentials)["claudeAiOauth"]
+        assert rotated["refreshToken"] == "new-refresh"
+        assert rotated["accessToken"] == access_token
+        assert oauth.is_oauth_token_expired(rotated["expiresAt"])
+
+    @pytest.mark.parametrize(
+        "old_in_ms,fields,reads_expired",
+        [
+            (-60_000, {}, True),
+            (120_000, {}, True),
+            (3_600_000, {}, False),
+            (-60_000, {"access_token": "new-access", "expires_in": -3600}, True),
+            (None, {}, True),
+            ("soon", {}, True),
+        ],
+        ids=[
+            "passed",
+            "about-to-pass",
+            "hours-ahead",
+            "negative-lifetime",
+            "no-old-expiry",
+            "string-old-expiry",
+        ],
+    )
+    def test_a_kept_refresh_token_is_stored_newer(
+        self, old_in_ms, fields, reads_expired
+    ):
+        """The higher ``expiresAt`` marks the newer login, so the stored value
+        must sort after a number it replaces. It reads as expired where that
+        one had passed or was about to, or where there was no number."""
+        creds = json.loads(self._make_credentials())
+        stored = creds["claudeAiOauth"]
+        if old_in_ms is None:
+            del stored["expiresAt"]
+        elif isinstance(old_in_ms, str):
+            stored["expiresAt"] = old_in_ms
+        else:
+            now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+            stored["expiresAt"] = now_ms + old_in_ms
+
+        # A ``scope`` that is no string leaves the stored scopes.
+        outcome = self._answered_200(
+            {"refresh_token": "new-refresh", "scope": ["user:profile"], **fields},
+            json.dumps(creds),
+        )
+
+        assert outcome.error is None
+        rotated = json.loads(outcome.credentials)["claudeAiOauth"]
+        assert rotated["refreshToken"] == "new-refresh"
+        assert rotated["scopes"] == stored["scopes"]
+        if isinstance(old_in_ms, int):
+            assert rotated["expiresAt"] > stored["expiresAt"]
+        assert oauth.is_oauth_token_expired(rotated["expiresAt"]) is reads_expired
+
+    @pytest.mark.parametrize(
+        "body", [[], {"access_token": "", "refresh_token": "", "expires_in": 3600}]
+    )
+    def test_a_200_with_no_token_is_a_failure(self, body, caplog):
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            outcome = self._answered_200(body, slot="3")
+
+        assert (outcome.error, outcome.credentials) == ("transient", None)
+        assert "got no usable reply (200 with no token)" in caplog.text
+        [message] = [
+            r.getMessage() for r in caplog.records if r.levelno == logging.INFO
+        ]
+        assert re.fullmatch(
+            r"Refresh POST for account 3: failed \(transient\): "
+            r"200 with no token in \d+\.\d s",
+            message,
+        ), message
 
 
 class TestBuildTokenStatus:
@@ -836,7 +1393,9 @@ class TestFetchUsageForAccount:
         resp.__exit__ = MagicMock(return_value=False)
         return resp
 
-    def test_refreshes_expired_token_before_usage_fetch(self):
+    def test_expired_token_is_refreshed_after_the_usage_endpoint_refuses_it(self):
+        """The usage request goes first even when the stored expiry has
+        passed; the refresh follows the server's 401."""
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
         credentials = self._make_credentials(expires_at=now_ms - 1_000)
 
@@ -847,12 +1406,19 @@ class TestFetchUsageForAccount:
 
         usage_resp = self._make_usage_response()
         persist_mock = MagicMock()
+        order = []
 
         def mock_urlopen(req, timeout=0):
             if "oauth/token" in req.full_url:
+                order.append("token")
                 return token_resp
             if "oauth/usage" in req.full_url:
-                assert req.get_header("Authorization") == "Bearer new-access"
+                bearer = req.get_header("Authorization")
+                order.append(bearer)
+                if bearer == "Bearer old-access":
+                    raise urllib.error.HTTPError(
+                        req.full_url, 401, "Unauthorized", hdrs=None, fp=None,
+                    )
                 return usage_resp
             raise AssertionError(f"Unexpected URL: {req.full_url}")
 
@@ -863,6 +1429,7 @@ class TestFetchUsageForAccount:
                 persist_credentials=persist_mock,
             )
 
+        assert order == ["Bearer old-access", "token", "Bearer new-access"]
         assert result is not None
         assert result["five_hour"]["pct"] == 12.0
         persist_mock.assert_called_once()
@@ -986,6 +1553,10 @@ class TestFetchUsageForAccount:
                 assert "scope" not in body
                 return token_resp
             if "oauth/usage" in req.full_url:
+                if req.get_header("Authorization") == "Bearer old-access":
+                    raise urllib.error.HTTPError(
+                        req.full_url, 401, "Unauthorized", hdrs=None, fp=None,
+                    )
                 return usage_resp
             raise AssertionError(f"Unexpected URL: {req.full_url}")
 
@@ -2140,16 +2711,25 @@ class TestInvalidGrantPropagation:
             "expiresAt": future_ms,
         }})
 
-    def test_proactive_refresh_invalid_grant_short_circuits(self):
-        """Expired token + dead refresh: report invalid_grant without hitting usage."""
+    def test_expired_token_with_a_dead_refresh_is_permanent(self):
+        """Expired token, server 401, dead refresh: invalid_grant, and the
+        usage endpoint is not asked a second time."""
+        err = urllib.error.HTTPError(
+            "https://api.anthropic.com/api/oauth/usage", 401, "Unauthorized",
+            hdrs=None, fp=None,
+        )
         with patch("claude_swap.oauth.try_refresh_oauth_credentials",
                    return_value=oauth.RefreshOutcome(None, "invalid_grant")), \
-             patch("claude_swap.oauth.request_usage_data") as usage:
+             patch("claude_swap.oauth.request_usage_data",
+                   side_effect=err) as usage:
             outcome = oauth.try_fetch_usage_for_account(
                 "1", "a@b.c", self._expired_credentials(), is_active=False,
             )
         assert outcome.error == "invalid_grant"
-        usage.assert_not_called()  # no pointless 401/429 on a lost cause
+        assert outcome.struck_fp == oauth.credential_fingerprint(
+            self._expired_credentials()
+        )
+        usage.assert_called_once()
 
     def test_401_retry_invalid_grant_is_permanent(self):
         """Valid-looking token, server 401, dead refresh → invalid_grant."""
@@ -2178,6 +2758,19 @@ class TestInvalidGrantPropagation:
                 "1", "a@b.c", self._valid_credentials(), is_active=False,
             )
         assert outcome.error == "refresh-failed"
+
+    def test_the_usage_refresh_names_the_slot_it_posts_for(self):
+        err = urllib.error.HTTPError(
+            "https://api.anthropic.com/api/oauth/usage", 401, "Unauthorized",
+            hdrs=None, fp=None,
+        )
+        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=err), \
+             patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(None, "transient")) as refresh:
+            oauth.try_fetch_usage_for_account(
+                "3", "a@b.c", self._valid_credentials(), is_active=False,
+            )
+        assert refresh.call_args.kwargs["slot"] == "3"
 
 
 class TestCredentialFingerprint:
@@ -2211,6 +2804,50 @@ class TestCredentialFingerprint:
 
     def test_empty_input_is_none(self):
         assert oauth.credential_fingerprint("") is None
+
+
+class TestLoginAccountIds:
+    """The account ids Claude Code stores inside a login at sign-in."""
+
+    @staticmethod
+    def _login(**fields) -> str:
+        return json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-a", "refreshToken": "rt-a", **fields,
+        }})
+
+    def test_both_ids(self):
+        login = self._login(accountUuid="acct-1", organizationUuid="org-1")
+        assert oauth.login_account_ids(login) == ("acct-1", "org-1")
+
+    def test_account_without_an_organisation(self):
+        assert oauth.login_account_ids(self._login(accountUuid="acct-1")) == (
+            "acct-1", "",
+        )
+        login = self._login(accountUuid="acct-1", organizationUuid=None)
+        assert oauth.login_account_ids(login) == ("acct-1", "")
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {},
+            {"organizationUuid": "org-1"},
+            {"accountUuid": ""},
+            {"accountUuid": "   "},
+            {"accountUuid": None},
+            {"accountUuid": 7},
+        ],
+        ids=["none", "organisation-only", "empty", "blank", "null", "number"],
+    )
+    def test_no_account_uuid_is_none(self, fields):
+        assert oauth.login_account_ids(self._login(**fields)) is None
+
+    @pytest.mark.parametrize(
+        "credentials",
+        ["", "sk-ant-api03-xyz", "[]", json.dumps({"mcpOAuth": {}})],
+        ids=["empty", "api-key", "not-an-object", "no-login"],
+    )
+    def test_not_a_login_is_none(self, credentials):
+        assert oauth.login_account_ids(credentials) is None
 
 
 class TestTokenAccountParsing:
@@ -2315,7 +2952,7 @@ class TestFetchOauthProfile:
 
         def mock_urlopen(req, timeout=0):
             seen["url"] = req.full_url
-            seen["auth"] = req.headers.get("Authorization")
+            seen["auth"] = req.get_header("Authorization")
             return self._profile_response({
                 "account": {"uuid": "acc-uuid", "email": "a@b.c"},
                 "organization": {"uuid": "org-uuid"},
@@ -2526,51 +3163,112 @@ class TestNoRefreshTokenStructuralGuard:
         assert out.error == "transient"
 
 
-class TestConsumeBusyIsDeterministic:
-    """A busy consume gate must not fall through to a guaranteed 401.
+def _usage_refused() -> urllib.error.HTTPError:
+    """The usage endpoint's answer to an expired access token."""
+    return urllib.error.HTTPError(
+        "https://api.anthropic.com/api/oauth/usage", 401, "Unauthorized",
+        hdrs=None, fp=None,
+    )
 
-    `consume-busy` means another process holds the gate — the token in hand is
-    known-expired, so calling the usage endpoint with it 401s every time, and
-    the retry re-enters the gate and gets busy again. The kind then arrives as
-    generic "refresh-failed", hiding the distinct kind this PR added and
-    spending a request per pass to learn nothing.
+
+_EXPIRED = json.dumps({
+    "claudeAiOauth": {
+        "accessToken": "expired",
+        "refreshToken": "r",
+        "expiresAt": 1,  # long past
+    }
+})
+
+
+class TestUsageRequestGoesBeforeTheRefresh:
+    """A refresh token is spent once it is sent, so an inactive account's
+    token is refreshed only after the usage endpoint has answered 401. A
+    request that fails on the way is the sign of a network that would lose
+    the refresh's reply too (issue #596)."""
+
+    @pytest.mark.parametrize(
+        "failure, kind",
+        [
+            (TimeoutError("timed out"), "timeout"),
+            (urllib.error.URLError("unreachable"), "network"),
+            (urllib.error.HTTPError(
+                "https://api.anthropic.com/api/oauth/usage", 429, "Too Many",
+                hdrs=None, fp=None,
+            ), "http-429"),
+            (urllib.error.HTTPError(
+                "https://api.anthropic.com/api/oauth/usage", 503, "Unavailable",
+                hdrs=None, fp=None,
+            ), "http-503"),
+        ],
+        ids=["timeout", "unreachable", "rate-limited", "server-error"],
+    )
+    def test_no_refresh_when_the_usage_request_gets_no_401(self, failure, kind):
+        gate = MagicMock()
+        with patch("claude_swap.oauth.request_usage_data", side_effect=failure), \
+             patch("claude_swap.oauth.try_refresh_oauth_credentials") as post:
+            out = oauth.try_fetch_usage_for_account(
+                "1", "a@example.com", _EXPIRED, is_active=False,
+                refresh_via=gate,
+            )
+        gate.assert_not_called()
+        post.assert_not_called()
+        assert out.usage is None
+        assert out.error == kind
+        assert out.struck_fp is None
+
+    def test_a_token_the_server_still_takes_is_not_refreshed(self):
+        """The stored expiry has passed, but the answer is what counts."""
+        gate = MagicMock()
+        with patch("claude_swap.oauth.request_usage_data",
+                   return_value={"five_hour": {"utilization": 7}}):
+            out = oauth.try_fetch_usage_for_account(
+                "1", "a@example.com", _EXPIRED, is_active=False,
+                refresh_via=gate,
+            )
+        gate.assert_not_called()
+        assert out.error is None
+        assert out.usage is not None
+
+    def test_one_refresh_attempt_per_call(self):
+        """A refresh that ends without an answer is not tried again in the
+        same pass: the store's backoff paces the next one."""
+        gate = MagicMock(return_value=oauth.RefreshOutcome(None, "transient"))
+        with patch("claude_swap.oauth.request_usage_data",
+                   side_effect=_usage_refused()) as usage:
+            out = oauth.try_fetch_usage_for_account(
+                "1", "a@example.com", _EXPIRED, is_active=False,
+                refresh_via=gate,
+            )
+        gate.assert_called_once()
+        usage.assert_called_once()
+        assert out.error == "refresh-failed"
+        assert out.struck_fp is None
+
+
+class TestConsumeBusyIsDeterministic:
+    """A gate refusal keeps its own kind instead of "refresh-failed".
+
+    `consume-busy` means another process holds the gate; `live-login` means
+    the live login holds the same grant. Neither is a verdict on the token,
+    each has its own note, and the usage endpoint is not asked again.
     """
 
-    def test_a_busy_gate_does_not_spend_a_doomed_request(self):
-        creds = json.dumps({
-            "claudeAiOauth": {
-                "accessToken": "expired",
-                "refreshToken": "r",
-                "expiresAt": 1,  # long past
-            }
-        })
-        with patch("claude_swap.oauth.request_usage_data") as usage:
+    @pytest.mark.parametrize(
+        "kind", [
+            "consume-busy", "live-login", "foreign-lineage",
+            "stash-write-failed",
+        ]
+    )
+    def test_a_gate_refusal_keeps_its_kind_and_asks_once(self, kind):
+        with patch("claude_swap.oauth.request_usage_data",
+                   side_effect=_usage_refused()) as usage:
             out = oauth.try_fetch_usage_for_account(
-                "1", "a@example.com", creds, is_active=False,
-                refresh_via=lambda *_: oauth.RefreshOutcome(None, "consume-busy"),
+                "1", "a@example.com", _EXPIRED, is_active=False,
+                refresh_via=lambda *_: oauth.RefreshOutcome(None, kind),
             )
-        assert out.error == "consume-busy", out.error
-        usage.assert_not_called()
-
-    def test_a_grant_left_to_the_live_login_does_not_spend_a_doomed_request(self):
-        """The gate declines a grant the live login holds. The token in hand
-        is still expired, and the retry after its 401 would be declined the
-        same way."""
-        creds = json.dumps({
-            "claudeAiOauth": {
-                "accessToken": "expired",
-                "refreshToken": "r",
-                "expiresAt": 1,  # long past
-            }
-        })
-        with patch("claude_swap.oauth.request_usage_data") as usage:
-            out = oauth.try_fetch_usage_for_account(
-                "1", "a@example.com", creds, is_active=False,
-                refresh_via=lambda *_: oauth.RefreshOutcome(None, "live-login"),
-            )
-        assert out.error == "live-login", out.error
+        assert out.error == kind, out.error
         assert out.struck_fp is None
-        usage.assert_not_called()
+        usage.assert_called_once()
 
     def test_every_deterministic_kind_has_a_note(self):
         """The reason these kinds stay distinct is the note they carry.
