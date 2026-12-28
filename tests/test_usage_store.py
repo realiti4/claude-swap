@@ -2173,3 +2173,60 @@ def test_a_no_plan_answer_backs_off_for_a_day(store, clock):
     store.record(no_plan, IDENT)
     store.clear_dead_token(["1"], IDENT)  # a new login
     assert set(store.reserve(["1"], IDENT, respect_plans=True)) == {"1"}
+
+
+AHEAD_S = 6 * 3600.0
+
+
+class TestAStampFromAClockSetBack:
+    """The clock ran ``AHEAD_S`` ahead, wrote, and was corrected."""
+
+    @staticmethod
+    def _write_ahead(clock, write):
+        clock.advance(AHEAD_S)
+        write()
+        clock.advance(-AHEAD_S)
+
+    def test_the_account_is_polled_again(self, store, clock):
+        self._write_ahead(clock, lambda: store.record(
+            {"1": FetchRecord(usage=USAGE)}, IDENT,
+            plans={"1": (clock.now + 360, 360.0)}))
+        entry = store.entries(IDENT)["1"]
+        assert entry.decision_value() is None
+        assert store.reserve(["1"], IDENT, respect_plans=True)
+
+    def test_a_backoff_and_a_hold_are_dropped(self, store, clock):
+        def write():
+            store.adopt({"2": (USAGE, 0.0)}, IDENT, hold_s=600)
+            store.record(
+                {"1": FetchRecord(error="http-429", retry_after_s=600)}, IDENT)
+
+        self._write_ahead(clock, write)
+        entries = store.entries(IDENT)
+        assert not entries["1"].recent_429(clock.now)
+        assert not entries["2"].held(clock.now)
+        assert set(store.reserve(["1", "2"], IDENT, respect_plans=False)) == {"1", "2"}
+
+    def test_a_429_stamp_on_its_own_goes_with_its_backoff(self, store, clock):
+        store._write_rows({"1": {
+            "email": "a@x.com", "lastAttemptAt": clock.now,
+            "last429At": clock.now + AHEAD_S, "backoffUntil": clock.now + AHEAD_S,
+        }})
+        entry = store.entries(IDENT)["1"]
+        assert entry.last_429_at is None
+        assert entry.backoff_until is None
+        assert entry.last_attempt_at == clock.now
+
+    def test_what_a_right_clock_wrote_stands(self, store, clock):
+        row = {
+            "email": "a@x.com",
+            "fetchedAt": clock.now + 30,  # another process, a moment ahead
+            "lastAttemptAt": clock.now - 100,
+            "nextPollAt": clock.now + 900,
+            "backoffUntil": clock.now + 900,
+            "claimUntil": clock.now + 90,
+            "heldUntil": clock.now + 900,
+            "last429At": clock.now - 100,
+        }
+        store._write_rows({"1": dict(row)})
+        assert store._read_rows() == {"1": row}

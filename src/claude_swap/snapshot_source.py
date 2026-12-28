@@ -22,7 +22,7 @@ from dataclasses import replace
 from claude_swap.json_output import USAGE_TOKEN_EXPIRED
 from claude_swap.models import AccountSnapshot, AccountsSnapshot
 from claude_swap.switcher import ClaudeAccountSwitcher
-from claude_swap.usage_store import UsageEntry
+from claude_swap.usage_store import CLOCK_SLACK_S, UsageEntry
 
 _logger = logging.getLogger("claude-swap")
 
@@ -91,7 +91,13 @@ class SnapshotSource:
 
         prev_fetched = prev.usage.fetched_at
         fetched = acc.usage.fetched_at
-        if prev_fetched is not None and (fetched is None or fetched < prev_fetched):
+        # A previous reading stamped ahead of the clock is not a newer one: the
+        # clock was set back since, and keeping it would freeze the account.
+        if (
+            prev_fetched is not None
+            and prev_fetched <= taken_at + CLOCK_SLACK_S
+            and (fetched is None or fetched < prev_fetched)
+        ):
             return replace(acc, usage=_with_current_age(prev.usage, taken_at))
         if acc.usage.sentinel is not None:
             return acc

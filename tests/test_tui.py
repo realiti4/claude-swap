@@ -530,6 +530,15 @@ class TestSnapshotSource:
         fake._accounts = [healthy_same_stamp]
         assert source.take(store_only=True).accounts[0].usage.sentinel is None
 
+    def test_a_reading_from_a_clock_set_back_is_not_kept(self, tmp_path):
+        fake, source = self._source(
+            tmp_path, [make_account(1, entry=make_usage_at(time.time() + 6 * 3600))]
+        )
+        source.take()
+        now = time.time()
+        fake._accounts = [make_account(1, entry=make_usage_at(now))]
+        assert source.take(store_only=True).accounts[0].usage.fetched_at == now
+
     def test_expired_sentinel_clears_on_superseding_sentinel(self, tmp_path):
         expired = make_account(
             1,
