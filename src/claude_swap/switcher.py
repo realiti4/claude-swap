@@ -3054,7 +3054,8 @@ class ClaudeAccountSwitcher:
         now-current credential on success (ours, or a racing writer's adopted
         newer lineage); ``error`` carries the refresh failure unchanged. Every
         outcome carries ``consumed_fp`` — strike binding must follow the bytes
-        the gate actually POSTed, which may differ from the caller's snapshot.
+        the gate consumed or judged, which may differ from the caller's
+        snapshot.
 
         The caller must NOT hold ``self.lock_file`` (non-reentrant).
         """
@@ -4155,7 +4156,7 @@ class ClaudeAccountSwitcher:
             # quarantine; ids naming another slot are another account's login.
             if oauth.refresh_token_spent(profile):
                 return False
-            ids = oauth.login_account_ids(profile)
+            ids = pin.login_ids(self, profile)
             owner = ids and self._slot_for_login_ids(
                 self._get_sequence_data() or {}, *ids
             )

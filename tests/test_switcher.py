@@ -20492,6 +20492,27 @@ class TestSessionProfileQuarantineRecovery:
         assert s._usage_store.entries(self._ident())["2"].token_dead()
         net.refresh.assert_not_called()
 
+    def test_after_a_pin_the_ids_do_not_keep_a_renewed_profile_out(
+        self, temp_home: Path, monkeypatch
+    ):
+        """Once a pin has run, any login can carry another account's ids, so
+        they say nothing about whose login the profile holds."""
+        old = self._cred("old", -3600)
+        s, _net = self._quarantined_idle_slot(temp_home, monkeypatch, old)
+        (s.backup_dir / "pin-proxy").mkdir()
+        renewed = self._cred_with(
+            self._cred("new", 7200),
+            accountUuid="active-uuid", organizationUuid="active-org",
+        )
+        self._seed_session(s, renewed)
+
+        entries = s._collect_usage_entries(s._build_accounts_info(), fetch={"2"})
+        assert entries["2"].sentinel is None
+        stored = json.loads(s._read_account_credentials("2", self.EMAIL))
+        assert stored["claudeAiOauth"]["refreshToken"] == "rt-new"
+        assert "accountUuid" not in stored["claudeAiOauth"]
+        assert not s._usage_store.entries(self._ident())["2"].token_dead()
+
     @staticmethod
     def _cred_with(creds: str, **fields) -> str:
         """``creds`` with extra ``claudeAiOauth`` fields (ids, refresh expiry)."""
