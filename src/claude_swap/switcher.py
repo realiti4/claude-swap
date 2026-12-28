@@ -3883,12 +3883,13 @@ class ClaudeAccountSwitcher:
         )
 
     def list_unclaimed_credentials(self) -> dict[str, dict]:
-        """Internal safety copies preserved at switch time (diagnostics only).
+        """Internal safety copies of credential bytes (diagnostics only).
 
         Write-only storage: entries are created when a switch replaces live
-        credential bytes without storing them in the slot it leaves, and are
-        never consumed automatically — recovery from any such state is the
-        documented ``cswap login N``.
+        credential bytes without storing them in the slot it leaves, or a live
+        login replaces a later stored one, and are never consumed
+        automatically — recovery from any such state is the documented
+        ``cswap login N``.
         """
         return self._store._list_unclaimed_credentials()
 
@@ -9779,9 +9780,10 @@ class ClaudeAccountSwitcher:
           (:meth:`_verdict_without_lookup`); back up normally (the
           live→backup re-sync that keeps slots alive across Claude Code's
           routine refresh-token rotations), except that a login older than the
-          stored one (:meth:`_backup_is_ahead`) is set aside instead. Also a
-          rotated API key live in an API-key slot, which has no OAuth lineage
-          to resolve, when no other slot stores it and the slot is not
+          stored one (:meth:`_backup_is_ahead`) is set aside instead; a stored
+          one replaced may be copied first (:meth:`_set_aside_replaced_login`).
+          Also a rotated API key live in an API-key slot, which has no OAuth
+          lineage to resolve, when no other slot stores it and the slot is not
           ``disputed``.
         - ``"foreign"``        — *another* managed slot's (``foreign_slot``),
           which holds a different lineage: resolved by the profile endpoint,
@@ -10496,6 +10498,7 @@ class ClaudeAccountSwitcher:
         server refused gets no copy.
 
         Raises when the copy cannot be made, and the caller must not write.
+        A refusal that cannot be read counts as none.
         """
         if not self._has_oauth_token_pair(stored):
             return
@@ -10511,8 +10514,15 @@ class ClaudeAccountSwitcher:
                 ("refreshTokenExpiresAt", _LINEAGE_STAMP_JITTER_MS),
             )
         )
-        if not later or self._stored_login_refused(account_num, email, stored):
+        if not later:
             return
+        try:
+            if self._stored_login_refused(account_num, email, stored):
+                return
+        except Exception as e:  # a damaged usage cache must not stop a switch
+            self._logger.debug(
+                "Account-%s's refusal cannot be read: %s", account_num, e
+            )
         entry_id = self._store._write_unclaimed_credential(
             stored,
             {
@@ -10520,6 +10530,7 @@ class ClaudeAccountSwitcher:
                 "configSlot": account_num,
                 "fingerprint": oauth.credential_fingerprint(stored),
             },
+            reuse=True,  # a failed write after the copy is tried again
         )
         self._logger.info(
             "Account-%s's stored login is being replaced by the live one: a "

@@ -1917,8 +1917,8 @@ class CredentialStore:
     # Write-only preservation for live credential bytes a switch replaces
     # without storing them in the slot it leaves (invariant: never
     # overwrite the live store without preserving what was in it — the bytes
-    # may be the only live copy of some account's refresh token). Entries are
-    # append-only base64 files with a JSON manifest carrying the
+    # may be the only live copy of some account's refresh token), and for a
+    # stored login a live one replaces. Entries are append-only base64 files with a JSON manifest carrying the
     # classification evidence; nothing consumes them automatically — recovery
     # is the documented `cswap login N`, and these files are
     # forensic material for maintainers.
@@ -2127,13 +2127,18 @@ class CredentialStore:
             mutate(entries)
             self._write_stash_manifest(entries)
 
-    def _write_unclaimed_credential(self, credentials: str, context: dict) -> str:
+    def _write_unclaimed_credential(
+        self, credentials: str, context: dict, *, reuse: bool = False
+    ) -> str:
         """Stash a credential of unknown provenance. Returns the entry id.
 
         Raises on any failure — callers use a successful stash as the license
         to overwrite the live store, so a failed one must be loud. The entry
         file is written before the manifest: an entry without manifest metadata
         is recoverable; a manifest row without bytes is not.
+
+        ``reuse`` returns the id of an entry that already holds these bytes,
+        with or without a manifest row, and writes nothing.
         """
         import hashlib
         import secrets
@@ -2141,6 +2146,12 @@ class CredentialStore:
 
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
         digest = hashlib.sha256(credentials.encode("utf-8")).hexdigest()[:12]
+        if reuse:
+            held = self._host.credentials_dir.glob(f".unclaimed-*-{digest}-*.enc")
+            for path in held:
+                entry_id = path.name[len(".unclaimed-"):-len(".enc")]
+                if self._read_unclaimed_credential(entry_id)[0] == credentials:
+                    return entry_id
         # Nonce keeps ids unique even for identical bytes preserved in the
         # same second — append-only means no write may ever land on an
         # existing id.

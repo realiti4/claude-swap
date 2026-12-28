@@ -1185,12 +1185,19 @@ class TestActiveSlotFromLogin:
         assert self._backup(s, "1") == live
         assert self._stash_rows(s) == []
 
+    @pytest.mark.parametrize("shape", [None, *_REPLACED])
     def test_a_damaged_usage_cache_does_not_stop_a_switch_from_a_newer_login(
-        self, temp_home, sample_sequence_data
+        self, temp_home, sample_sequence_data, shape
     ):
-        live = self._login("rt-live")
-        stored = self._login("rt-stored", expires_at=8_000_000_000_000)
-        s = self._switcher(sample_sequence_data, live, backups={"1": stored})
+        """Where the refusal cannot be read, the copy is made."""
+        if shape:
+            s, live, stored = self._replacing(sample_sequence_data, shape)
+        else:
+            live = self._login("rt-live")
+            stored = self._login("rt-stored", expires_at=8_000_000_000_000)
+            s = self._switcher(
+                sample_sequence_data, live, backups={"1": stored}
+            )
         with self._lookup(True), patch.object(
             s._usage_store, "entries", side_effect=ValueError("damaged cache"),
         ):
@@ -1198,6 +1205,32 @@ class TestActiveSlotFromLogin:
 
         assert self._backup(s, "1") == live
         assert s._get_sequence_data()["activeAccountNumber"] == 2
+        assert self._stash_rows(s) == (
+            [("replaced-stored-login", "1", stored)] if shape else []
+        )
+
+    @pytest.mark.parametrize("failing", ["_write_account_credentials",
+                                         "_write_stash_manifest"])
+    def test_a_repeated_usage_pass_keeps_one_copy(
+        self, temp_home, sample_sequence_data, failing
+    ):
+        s, live, stored = self._replacing(
+            sample_sequence_data, "stored-ends-later"
+        )
+        target = s if failing == "_write_account_credentials" else s._store
+        now = s._usage_store.clock()
+
+        with patch.object(target, failing, side_effect=OSError("disk full")):
+            for later in (0, 600):  # past the row's poll interval
+                s._usage_store.clock = lambda: now + later
+                self._store_the_live_login(s, usage_pass=True)
+
+        assert [
+            s._store._read_unclaimed_credential(i)[0]
+            for i in s._store._list_unclaimed_credentials()
+        ] == [stored]
+        # The copy counts as kept even where its manifest row was never written.
+        assert self._backup(s, "1") == (stored if target is s else live)
 
     def test_a_usage_pass_leaves_the_newer_stored_login(
         self, temp_home, sample_sequence_data
