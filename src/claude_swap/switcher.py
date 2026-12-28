@@ -7923,10 +7923,10 @@ class ClaudeAccountSwitcher:
         live generation unhealable, and that is the slot most likely to be
         quarantined in the first place.
 
-        ``_entry_token_dead`` can also answer ``None``: cannot determine. Both
-        callers, the import and ``cswap login`` without a number
-        (``_store_sign_in``), overwrite the slot on ``True``, so ``None``
-        coerces to ``False``: keep what is there.
+        ``_entry_token_dead`` can also answer ``None``: cannot determine. The
+        import and ``cswap login`` without a number (``_store_sign_in``)
+        overwrite the slot on ``True``, and ``switch`` skips it, so ``None``
+        coerces to ``False``.
         """
         # The org uuid is part of the row identity (UsageStore._matches
         # compares it for EQUALITY), so an empty one silently matches nothing:
@@ -7946,8 +7946,8 @@ class ClaudeAccountSwitcher:
         # The backup is a stored source on BOTH paths: directly when idle,
         # and as _entry_token_dead's second source when active. When idle, an
         # unreadable one would read as "dead" (an empty fingerprint skips
-        # token_dead's binding check) and the caller would replace a healthy
-        # slot. We cannot see it, so we cannot condemn it.
+        # token_dead's binding check) and the caller would replace or skip a
+        # healthy slot. We cannot see it, so we cannot condemn it.
         backup, unreadable = self._read_account_credentials_ex(num, email)
         if unreadable:
             return False
