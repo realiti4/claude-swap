@@ -33,7 +33,12 @@ from claude_swap.autoswitch import (
 )
 from claude_swap.lines import binding_window
 from claude_swap.models import AccountSnapshot, AccountsSnapshot
-from claude_swap.settings import SETTING_SPECS, load_settings, parse_model_names
+from claude_swap.settings import (
+    SETTING_SPECS,
+    engine_settings,
+    load_settings,
+    parse_model_names,
+)
 from claude_swap.tui import data
 from claude_swap.tui.modals import ConfirmModal
 from claude_swap.tui.theme import Palette
@@ -109,7 +114,8 @@ class AutoScreen(Screen):
 
     def on_mount(self) -> None:
         self.app.set_store_only(True)
-        self._settings = load_settings(self.app.switcher.backup_dir)
+        self._settings = engine_settings(load_settings(self.app.switcher.backup_dir))
+        self.refresh_bindings()  # `check_action` reads the strategy
         # The bar tick reads app.threshold_pct unless the account has its own.
         # It is loaded once at app startup: sync it so bars and engine agree,
         # and remember that value: unmount restores it (only the session
@@ -159,6 +165,8 @@ class AutoScreen(Screen):
     def check_action(self, action: str, parameters: tuple) -> bool | None:
         if action in ("threshold_step", "adjust_done") and not self._adjusting:
             return False  # hidden and inert until adjust mode is armed
+        if action == "adjust_threshold" and self._settings is not None:
+            return self._settings.strategy != "dynamic"  # its line is fixed
         return True
 
     def action_adjust_threshold(self) -> None:

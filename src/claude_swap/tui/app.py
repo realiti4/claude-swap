@@ -20,7 +20,12 @@ from textual.worker import WorkerState
 from claude_swap import printer
 from claude_swap.models import AccountSnapshot, AccountsSnapshot, org_tag_shown
 from claude_swap.snapshot_source import account_identity
-from claude_swap.settings import load_settings, load_ui_settings, set_setting
+from claude_swap.settings import (
+    engine_settings,
+    load_settings,
+    load_ui_settings,
+    set_setting,
+)
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.tui.autoview import AutoScreen
 from claude_swap.tui.dashboard import DashboardScreen, WatchScreen
@@ -76,7 +81,7 @@ class CswapApp(App):
         # set) on the 7d and per-model rows. An account's own threshold goes
         # before the global one. Missing/invalid settings fall back to the default.
         try:
-            loaded = load_settings(switcher.backup_dir)
+            loaded = engine_settings(load_settings(switcher.backup_dir))
             self.threshold_pct: float | None = loaded.threshold
             self.weekly_threshold_pct: float | None = loaded.weekly_threshold
         except Exception:

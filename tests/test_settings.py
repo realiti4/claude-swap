@@ -17,6 +17,7 @@ from claude_swap.settings import (
     CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV,
     SETTING_SPECS,
     atomic_write_json,
+    engine_settings,
     AutoSwitchSettings,
     ClaudeSettings,
     RunSettings,
@@ -137,6 +138,13 @@ class TestLoadSettings:
     def test_set_strategy_consume_first(self, tmp_path: Path):
         set_setting(tmp_path, "autoswitch.strategy", "consume-first")
         assert load_settings(tmp_path).strategy == "consume-first"
+
+    def test_dynamic_is_a_valid_strategy_and_best_stays_the_default(
+        self, tmp_path: Path
+    ):
+        assert load_settings(tmp_path).strategy == "best"
+        set_setting(tmp_path, "autoswitch.strategy", "dynamic")
+        assert load_settings(tmp_path).strategy == "dynamic"
 
 
 class TestSaveSettings:
@@ -625,6 +633,17 @@ class TestMergedWithCli:
     def test_strategy_override(self):
         merged = merged_with_cli(AutoSwitchSettings(), _args(strategy="consume-first"))
         assert merged.strategy == "consume-first"
+
+    def test_dynamic_lines_apply_to_the_merged_strategy_only(self):
+        stored = AutoSwitchSettings(
+            strategy="dynamic", threshold=80.0, weekly_threshold=95.0
+        )
+        assert engine_settings(stored) == AutoSwitchSettings(
+            strategy="dynamic", threshold=99.0, hysteresis_pct=2.0
+        )
+        flagged = merged_with_cli(stored, _args(strategy="best"))
+        assert engine_settings(flagged) is flagged
+        assert (flagged.threshold, flagged.weekly_threshold) == (80.0, 95.0)
 
 
 class TestAtomicWriteThroughSymlink:

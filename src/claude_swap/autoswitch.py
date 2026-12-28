@@ -66,6 +66,7 @@ from claude_swap.poll_policy import (
 from claude_swap.settings import (
     AutoSwitchSettings,
     atomic_write_json,
+    engine_settings,
     log_unrecognized_keys,
     parse_model_names,
 )
@@ -614,6 +615,71 @@ def _binding_recovery_ts(
     return ts if ts is not None and ts > now else float("inf")
 
 
+# ``dynamic``'s test before an early move (`_quota_would_lapse`), and the burn
+# it is measured against (`_observe_burn`).
+LAPSE_MARGIN = 0.5
+BURN_WINDOW_S = 3 * 3600.0
+BURN_MIN_SPAN_S = 600.0
+
+
+def _observe_burn(
+    raw: object, levels: Mapping[str, float], now: float
+) -> tuple[dict, float]:
+    """Add this tick's weekly percents (by account number) to the burn record
+    ``raw``. Returns the new record and the burn: weekly points per second, all
+    accounts together, from the rises over the last ``BURN_WINDOW_S``. A record
+    that is malformed, from the future or older than that starts afresh.
+
+    Two limits: points are counted alike on every plan, so plans of different
+    sizes are judged roughly (``LAPSE_MARGIN`` allows a factor of two), and
+    readings are whole percents.
+    """
+    try:
+        since, at = float(raw["since"]), float(raw["at"])
+        seen = {str(n): float(v) for n, v in raw["levels"].items()}
+        rises = [[float(t), float(p)] for t, p in raw["rises"]]
+    except (AttributeError, KeyError, TypeError, ValueError):
+        at = -math.inf
+    if not 0 <= now - at <= BURN_WINDOW_S:
+        since, seen, rises = now, {}, []
+    for num, pct in levels.items():
+        last = seen.get(num)
+        if last is not None and pct > last:
+            rises.append([now, pct - last])
+        # A fall of up to a point is jitter; a larger one is a window reset.
+        if last is None or pct > last or pct < last - 1:
+            seen[num] = pct
+    rises = [[t, p] for t, p in rises if now - t <= BURN_WINDOW_S]
+    span = min(BURN_WINDOW_S, max(BURN_MIN_SPAN_S, now - since))
+    record = {"since": since, "at": now, "levels": seen, "rises": rises}
+    return record, sum(p for _, p in rises) / span
+
+
+def _quota_would_lapse(
+    current: str, sooner: Sequence[str], usage: dict,
+    thresholds: Mapping[str, float], burn: float, now: float,
+) -> bool:
+    """Whether staying on ``current`` could leave weekly quota unspent.
+
+    ``sooner`` holds accounts that reset before it, soonest first. Staying,
+    their quota is spent after ``current``'s in that order, so at each reset
+    all that is due by then is compared with ``LAPSE_MARGIN`` of the burn.
+    """
+
+    def unspent(num: str) -> float:
+        value = usage.get(num)
+        pcts = _window_pcts(value if isinstance(value, dict) else None)
+        return thresholds[num] - pcts.get("7d", 0.0)
+
+    due = unspent(current)
+    for num in sooner:
+        due += unspent(num)
+        reset = _seven_day_reset_ts(usage.get(num), now)
+        if due > LAPSE_MARGIN * burn * (reset - now):
+            return True
+    return False
+
+
 class ThresholdMap(dict):
     """Effective switch threshold per account number — total by construction.
 
@@ -799,6 +865,8 @@ class AutoSwitchEngine:
         clock: Callable[[], float] = time.time,
     ):
         self.switcher = switcher
+        # ``dynamic`` decides on lines of its own, whoever built the settings.
+        settings = engine_settings(settings)
         self.settings = settings
         # Model(s) whose per-model weekly limit also binds the switch decision
         # (empty = account-wide 5h/7d only). ``settings.model`` is a comma-
@@ -856,6 +924,8 @@ class AutoSwitchEngine:
         # interrupt the thread that holds it.
         self._stop_lock = threading.RLock()
         self._unhealthy_ticks = 0
+        # A dry run's own burn record (`_measure_burn`).
+        self._dry_burn: dict | None = None
         # Set once the network cause of an expired active token is logged;
         # cleared when the outage ends so the next one is logged again.
         self._network_outage_logged = False
@@ -1433,6 +1503,29 @@ class AutoSwitchEngine:
             return
         self._mutate_state(store)
 
+    def _measure_burn(self, usage: dict[str, dict | str | None]) -> float:
+        """This tick's burn (``_observe_burn``), kept in the state file so that
+        a new engine per tick measures too. A dry run writes nothing: it keeps
+        its own record, seeded once from the file."""
+        levels = {
+            num: pct
+            for num, value in usage.items()
+            if isinstance(value, dict)
+            and (pct := _window_pcts(value).get("7d")) is not None
+        }
+        record = self._dry_burn if self.dry_run else None
+        if record is None:
+            record = self._read_state().get("burn")
+        record, burn = _observe_burn(record, levels, self.clock())
+        if self.dry_run:
+            self._dry_burn = record
+        else:
+            try:
+                self._mutate_state(lambda state: state.update(burn=record))
+            except (OSError, LockError) as exc:
+                _logger.warning("Could not record the burn rate: %s", exc)
+        return burn
+
     def _tick_inner(self) -> TickOutcome:
         self._sleep_until_ts = None
         self._blocked_wait_long = False
@@ -1442,6 +1535,7 @@ class AutoSwitchEngine:
             raise _EngineStopped()
         settings = self.settings
         priority_mode = settings.strategy == "priority-consume-first"
+        dynamic = settings.strategy == "dynamic"
         state = self._read_state()
         if not self.dry_run:
             # Dry-run must not write anything, so recovered quarantines are
@@ -1535,6 +1629,9 @@ class AutoSwitchEngine:
             )
         )
 
+        # Measured on every such tick, whatever it goes on to decide.
+        burn = self._measure_burn(usage) if dynamic else 0.0
+
         if not self._model_check_done:
             self._check_model_names(quarantined, usage)
 
@@ -1591,7 +1688,7 @@ class AutoSwitchEngine:
             self._idle_hold_since = None
             self._network_outage_logged = False
             if below:
-                if settings.strategy != "consume-first" and not priority_mode:
+                if not (dynamic or priority_mode or settings.strategy == "consume-first"):
                     self._emit(
                         NoSwitchEvent(
                             reason="below-threshold",
@@ -1605,7 +1702,7 @@ class AutoSwitchEngine:
                         )
                     )
                     return TickOutcome.NO_ACTION
-                # consume-first: below the threshold we still proactively move to
+                # consume-first and dynamic: below the threshold we still move to
                 # whichever account's weekly window resets soonest, to burn the
                 # most-perishable quota first. Candidate selection decides whether
                 # a sooner-resetting account with room actually exists.
@@ -1750,7 +1847,7 @@ class AutoSwitchEngine:
             self._emit(NoSwitchEvent(reason="no-candidates"))
             return TickOutcome.BLOCKED
 
-        consume_first = settings.strategy == "consume-first"
+        consume_first = dynamic or settings.strategy == "consume-first"
 
         def _rank(**kw):
             """Rank with the no-return bar, and WITHOUT it if that empties AND
@@ -1904,6 +2001,29 @@ class AutoSwitchEngine:
         if trigger == "active-stale" and not ordered:
             return self._stay_blind(active_binding, active_entry)
 
+        def _can_wait() -> bool:
+            """``dynamic`` only: hold an early move while no weekly quota would
+            lapse, since each move rewrites the prompt cache. An active account
+            that reached a line by the refetch does not wait."""
+            if not (dynamic and trigger == "consume-first" and ordered):
+                return False
+            binding = self._binding(usage.get(current), settings, thresholds[current])
+            if (binding is not None and binding.over) or _quota_would_lapse(
+                current, ordered, usage, thresholds, burn, decided_now
+            ):
+                return False
+            self._emit(NoSwitchEvent(
+                reason="soonest-can-wait",
+                detail=(
+                    f"account {ordered[0]} resets sooner, and its weekly quota "
+                    "still fits before then at the measured burn"
+                ),
+            ))
+            return True
+
+        if _can_wait():
+            return TickOutcome.NO_ACTION
+
         if (
             trigger != "active-stale"
             and (trigger == "consume-first" or priority_mode)
@@ -1941,6 +2061,8 @@ class AutoSwitchEngine:
                 now=decided_now,
                 thresholds=thresholds,
             )
+            if _can_wait():
+                return TickOutcome.NO_ACTION
 
         priority_active_ready = priority_mode and current in switchable and self._priority_ready(
             usage.get(current), headroom.get(current), settings, thresholds[current]
@@ -1992,8 +2114,8 @@ class AutoSwitchEngine:
                             reason="reset-unknown",
                             detail=(
                                 "active account's weekly reset time is "
-                                "unknown; consume-first is idle until it "
-                                "is reported"
+                                f"unknown; {settings.strategy} is idle until "
+                                "it is reported"
                             ),
                         )
                     )
@@ -2254,6 +2376,11 @@ class AutoSwitchEngine:
             thresholds = ThresholdMap({}, settings.threshold)
         came_from = state.get("lastSwitchFrom")
         if trigger not in ("proactive", "consume-first") or came_from is None:
+            return None
+        # ``dynamic``'s early move needs a strictly sooner weekly reset, so burn
+        # cannot flip it back, and an account left early must be taken back once
+        # it is the soonest.
+        if trigger == "consume-first" and settings.strategy == "dynamic":
             return None
         # Only while we are still standing where that switch put us. A manual
         # switch away already undid the move, so there is nothing left to
@@ -2666,10 +2793,10 @@ class AutoSwitchEngine:
 
         Ordered as the strategy orders a forced move: by tier then soonest
         weekly reset under ``priority-consume-first``, soonest weekly reset
-        under ``consume-first`` and ``weekly-first``, else most headroom
-        against the account's own lines.
+        under ``consume-first``, ``dynamic`` and ``weekly-first``, else most
+        headroom against the account's own lines.
         """
-        by_reset = settings.strategy in ("consume-first", "weekly-first")
+        by_reset = settings.strategy in ("consume-first", "dynamic", "weekly-first")
         by_tier = settings.strategy == "priority-consume-first"
         ranked: list[tuple[tuple, str]] = []
         for num in oauth_candidates:

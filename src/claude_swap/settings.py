@@ -43,7 +43,7 @@ SETTINGS_FILENAME = "settings.json"
 LOCAL_SETTINGS_FILENAME = "settings.local.json"
 CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
 AUTOSWITCH_STRATEGIES = (
-    "best", "weekly-first", "consume-first", "priority-consume-first",
+    "best", "weekly-first", "consume-first", "priority-consume-first", "dynamic",
 )
 
 _logger = logging.getLogger("claude-swap")
@@ -67,9 +67,10 @@ class AutoSwitchSettings:
     re-triggers next tick) and beat the active account by at least
     ``hysteresis_pct`` points of headroom measured against those lines, so two
     accounts hovering at the line never ping-pong while a strictly better
-    account is always taken. Under the ``consume-first`` strategy
-    ``hysteresis_pct`` is instead the room a landing needs: that many points
-    left under each of the target's own lines (``lines.line_room``).
+    account is always taken. Under the ``consume-first`` and ``dynamic``
+    strategies ``hysteresis_pct`` is instead the room a landing needs: that
+    many points left under each of the target's own lines
+    (``lines.line_room``). ``dynamic`` has fixed lines (``engine_settings``).
     """
 
     threshold: float = 90.0
@@ -89,6 +90,21 @@ class AutoSwitchSettings:
     # 5h/7d windows still have headroom. None = account-wide 5h/7d only
     # (default).
     model: str | None = None
+
+
+def engine_settings(settings: AutoSwitchSettings) -> AutoSwitchSettings:
+    """The settings the engine decides on.
+
+    ``dynamic`` spends every window up to 99% (an account's own threshold
+    replaces that) and lands an early move 2 points under it, whatever the
+    stored lines and margin say. Applied by whoever uses the settings, not on
+    load, so ``--strategy`` over a stored ``dynamic`` keeps the stored lines.
+    """
+    if settings.strategy != "dynamic":
+        return settings
+    return dataclasses.replace(
+        settings, threshold=99.0, weekly_threshold=None, hysteresis_pct=2.0
+    )
 
 
 @dataclass(frozen=True)
