@@ -133,6 +133,7 @@ def _ps(pid: int, *columns: str, timeout: float = 5) -> str | None:
             text=True,
             timeout=timeout,
             env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+            rerun_if_signalled=True,
         )
     except (OSError, ValueError, subprocess.TimeoutExpired):
         # ValueError: output that does not decode (UnicodeDecodeError).
