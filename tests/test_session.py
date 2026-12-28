@@ -964,6 +964,7 @@ class TestBootstrap:
         ):
             manager.setup_session("2", share=False)
 
+        assert refresh_rotates == []
         assert (creds.read_bytes(), config.read_bytes()) == before
 
         shutil.rmtree(session_dir / "sessions")  # the session exits
@@ -1000,6 +1001,7 @@ class TestBootstrap:
         with pytest.raises(SessionError, match="could not be read"):
             manager.setup_session("2", share=False)
 
+        assert refresh_rotates == []
         assert (creds.read_bytes(), config.read_bytes()) == before
 
         shutil.rmtree(session_dir / "sessions")  # the record is gone

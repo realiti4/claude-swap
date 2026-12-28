@@ -1363,6 +1363,11 @@ class SessionManager:
             self._sync_sharing(session_dir, share, share_history)
             return session_dir, account_num, email
 
+        # A running session may still hold the backup's refresh token, so a
+        # launch that must leave its profile alone is refused before the POST.
+        self._refuse_to_reseed_under_a_session(
+            session_dir, account_num, email, org_uuid
+        )
         # One refresh so the profile starts with a fresh access token —
         # BEFORE the bootstrap lock (the gate takes the same non-reentrant
         # FileLock and POSTs over the network, which must never run under a
@@ -1372,12 +1377,6 @@ class SessionManager:
         # valid, and claude refreshes on its own at runtime. Setup-token
         # accounts (--add-token) have no refresh token by design — skip
         # silently instead of warning about a flow that can't happen.
-        #
-        # A running session may still hold the backup's refresh token, so a
-        # launch that must leave its profile alone is refused before the POST.
-        self._refuse_to_reseed_under_a_session(
-            session_dir, account_num, email, org_uuid
-        )
         pre_creds = self.switcher.read_account_credentials(account_num, email)
         if pre_creds and self._has_refresh_token(pre_creds):
             outcome = self.switcher.consume_backup_grant(
