@@ -1280,7 +1280,7 @@ class TestIsSessionValid:
 
         Claude's first credential write moves the material into the hashed
         keychain entry and deletes the plaintext seed — the steady state for
-        any used macOS profile. Only stale invalidation removes both, so
+        any used macOS profile. Only an invalidation removes both, so
         the timeout fallback must consult the keychain before declaring the
         profile cred-less and forcing a re-bootstrap that would discard the
         profile's freshest token family (#224 follow-up).
@@ -1348,11 +1348,10 @@ class TestIsSessionValid:
         """A broken .claude.json degrades to trusting the profile.
 
         Mirrors session_identity_drifted's stance: unreadable metadata is
-        not drift. Failing closed here would re-open the destructive
-        cleanup path #224 removed: a backup whose oauthAccount lacks an
-        emailAddress keeps the identity unreadable even after re-bootstrap,
-        so the post-bootstrap check would drop the login on every
-        loaded launch.
+        not drift. Failing closed here would re-open #224: a backup whose
+        oauthAccount lacks an emailAddress keeps the identity unreadable
+        even after re-bootstrap, so every loaded launch would fail with
+        "could not be verified".
         """
         tmp_path.mkdir(exist_ok=True)
         self._seed_profile(tmp_path)
@@ -6510,8 +6509,12 @@ class TestAConsumedGrantIsNotSpentOnAProfileThatWonBootstrap:
         assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
 
     def test_a_login_that_cannot_be_removed_still_reports_the_failed_validation(
-        self, manager, auth_status_tracks_seed, refresh_rotates, monkeypatch,
+        self, manager, seeded_switcher, auth_status_tracks_seed, refresh_rotates,
+        monkeypatch,
     ):
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
         real_unlink = Path.unlink
 
         def denied(path, missing_ok=False):
@@ -6530,6 +6533,54 @@ class TestAConsumedGrantIsNotSpentOnAProfileThatWonBootstrap:
 
         with pytest.raises(SessionError, match="failed validation"):
             manager.setup_session(ACCOUNT_NUM, share=False)
+
+        assert session_mod.is_session_stale(session_dir)
+
+    def test_a_login_the_keychain_will_not_delete_is_not_read_as_this_accounts(
+        self, manager, seeded_switcher, refresh_rotates, block_real_keychain,
+        monkeypatch,
+    ):
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        other_login = json.dumps(
+            {
+                "claudeAiOauth": {
+                    "accessToken": "other-access",
+                    "refreshToken": "other-refresh",
+                    "expiresAt": 99999999999999,
+                }
+            }
+        )
+        block_real_keychain.set_password(
+            session_mod.keychain_service_name(session_dir),
+            session_mod._keychain_account_name(),
+            other_login,
+        )
+
+        def refuse(service, account):
+            raise session_mod.macos_keychain.KeychainError("delete refused")
+
+        monkeypatch.setattr(session_mod.macos_keychain, "delete_password", refuse)
+        monkeypatch.setattr(
+            session_mod.subprocess,
+            "run",
+            lambda *a, **k: SimpleNamespace(
+                returncode=0, stdout=json.dumps({"loggedIn": False}), stderr=""
+            ),
+        )
+
+        with pytest.raises(SessionError, match="failed validation"):
+            manager.setup_session(ACCOUNT_NUM, share=False)
+
+        assert session_mod.read_session_credentials(session_dir) == other_login
+        assert (
+            seeded_switcher._session_profile_ahead(
+                ACCOUNT_NUM, ACCOUNT_EMAIL, ORG_UUID
+            )
+            is None
+        )
+        assert session_mod.is_session_stale(session_dir)
 
     def test_a_failed_persist_does_not_seed_the_profile_from_a_spent_grant(
         self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch
