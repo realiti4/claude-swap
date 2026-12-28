@@ -19,12 +19,13 @@ from pathlib import Path
 
 import pytest
 
-from claude_swap.autoswitch import NoSwitchEvent, SwitchEvent
+from claude_swap.autoswitch import ConfigWarningEvent, NoSwitchEvent, SwitchEvent
 from claude_swap.json_output import USAGE_API_KEY, USAGE_TOKEN_EXPIRED
-from claude_swap.models import AccountSnapshot, AccountsSnapshot
+from claude_swap.models import AccountPolicy, AccountSnapshot, AccountsSnapshot
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.tui import data as tui_data
 from claude_swap.usage_store import UsageEntry
+from tests.test_switcher import _TWO_ORGS, _managing
 
 
 # ---------------------------------------------------------------------------
@@ -71,6 +72,17 @@ def make_entry(
     )
 
 
+def _spend(pct: float) -> dict:
+    """A monthly budget ``pct`` percent used, with a reset still to come."""
+    return {
+        "used": pct,
+        "limit": 100.0,
+        "pct": pct,
+        "currency": "USD",
+        "resets_at": _iso_in(86400 * 9),
+    }
+
+
 def make_account(
     number: int | str,
     *,
@@ -81,6 +93,7 @@ def make_account(
     email: str | None = None,
     alias: str = "",
     disabled: bool = False,
+    access_token_fp: str | None = None,
 ) -> AccountSnapshot:
     return AccountSnapshot(
         number=str(number),
@@ -93,6 +106,7 @@ def make_account(
         usage=entry if entry is not None else make_entry(),
         alias=alias,
         disabled=disabled,
+        access_token_fp=access_token_fp,
     )
 
 
@@ -123,6 +137,8 @@ class FakeSwitcher:
         self.fetch_sets: list[set[str] | None] = []
         self.plan_refreshes = 0
         self.desktop_notes: dict[str, str] = {}
+        #: The ``shown`` row each add-token was handed.
+        self.shown: list[dict | None] = []
 
     # -- surface the TUI consumes ------------------------------------------
 
@@ -142,6 +158,12 @@ class FakeSwitcher:
 
     def current_account_number(self) -> str | None:
         return self.active
+
+    def account_policies(self) -> dict:
+        return {}
+
+    def switchable_account_numbers(self) -> list[str]:
+        return []
 
     def switch_to(
         self, identifier: str, json_output: bool = False, force: bool = False
@@ -167,7 +189,9 @@ class FakeSwitcher:
         self.calls.append(("switch", strategy))
         return {"switched": False, "from": None, "to": None, "reason": "no-better-target"}
 
-    def remove_account(self, identifier: str, assume_yes: bool = False) -> None:
+    def remove_account(
+        self, identifier: str, assume_yes: bool = False, shown: dict | None = None
+    ) -> None:
         self.calls.append(("remove", str(identifier), assume_yes))
         self._accounts = [a for a in self._accounts if a.number != str(identifier)]
         print(f"Removed account {identifier}")
@@ -193,7 +217,9 @@ class FakeSwitcher:
         email: str | None = None,
         slot: int | None = None,
         assume_yes: bool = False,
+        shown: dict | None = None,
     ) -> None:
+        self.shown.append(shown)
         self.calls.append(("add_token", token, email, slot, assume_yes))
         print(f"Added Account {slot or 9}")
 
@@ -248,6 +274,31 @@ class BlockingSnapshotSwitcher(FakeSwitcher):
             accounts=(account,),
             taken_at=time.time(),
         )
+
+
+class RealRosterSwitcher(FakeSwitcher):
+    """The dashboard's snapshot and remove over a real account list."""
+
+    def __init__(self, real: ClaudeAccountSwitcher, backup_dir: Path):
+        super().__init__([], backup_dir)
+        self.real = real
+
+    def rows(self) -> dict:
+        return self.real._get_sequence_data()["accounts"]
+
+    def accounts_snapshot(self, fetch: set[str] | None = None) -> AccountsSnapshot:
+        self._accounts = [
+            dataclasses.replace(
+                make_account(int(num), email=row["email"]),
+                org_name=row["organizationName"],
+                org_uuid=row["organizationUuid"],
+            )
+            for num, row in sorted(self.rows().items())
+        ]
+        return super().accounts_snapshot(fetch)
+
+    def remove_account(self, identifier: str, assume_yes: bool = False, **shown) -> None:
+        self.real.remove_account(identifier, assume_yes, **shown)
 
 
 def make_app(fake: FakeSwitcher):
@@ -439,12 +490,18 @@ class TestSnapshotSource:
         assert fake.fetch_sets == [set()]
 
     def test_expired_sentinel_retained_until_fetched_at_advances(self, tmp_path):
+        # The credential is still the rejected bytes (same access_token_fp on
+        # both passes): the worker just has not produced a new fetch yet.
         expired = make_account(
             1,
             active=True,
             entry=make_usage_at(100.0, sentinel=USAGE_TOKEN_EXPIRED),
+            access_token_fp="fp-rejected",
         )
-        fresh_same_stamp = make_account(1, active=True, entry=make_usage_at(100.0))
+        fresh_same_stamp = make_account(
+            1, active=True, entry=make_usage_at(100.0),
+            access_token_fp="fp-rejected",
+        )
         fresh_new_stamp = make_account(1, active=True, entry=make_usage_at(101.0))
         fake, source = self._source(tmp_path, [expired])
 
@@ -452,6 +509,25 @@ class TestSnapshotSource:
         fake._accounts = [fresh_same_stamp]
         assert source.take(store_only=True).accounts[0].usage.sentinel == USAGE_TOKEN_EXPIRED
         fake._accounts = [fresh_new_stamp]
+        assert source.take(store_only=True).accounts[0].usage.sentinel is None
+
+    def test_expired_sentinel_clears_once_credential_is_healthy_again(self, tmp_path):
+        # Claude Code refreshed the rejected credential (a new fingerprint)
+        # while a 429 backoff held `fetched_at` still: the badge must go.
+        expired = make_account(
+            1,
+            active=True,
+            entry=make_usage_at(100.0, sentinel=USAGE_TOKEN_EXPIRED),
+            access_token_fp="fp-rejected",
+        )
+        healthy_same_stamp = make_account(
+            1, active=True, entry=make_usage_at(100.0),
+            access_token_fp="fp-refreshed",
+        )
+        fake, source = self._source(tmp_path, [expired])
+
+        assert source.take().accounts[0].usage.sentinel == USAGE_TOKEN_EXPIRED
+        fake._accounts = [healthy_same_stamp]
         assert source.take(store_only=True).accounts[0].usage.sentinel is None
 
     def test_expired_sentinel_clears_on_superseding_sentinel(self, tmp_path):
@@ -750,6 +826,31 @@ class TestMiniAccountText:
         acc = make_account(1, entry=entry)
         assert "pace" not in mini_account_text(acc, now).plain
 
+    @pytest.mark.parametrize(
+        "pct5, pct7, scoped, spent, usage",
+        [
+            (30.0, 50.0, None, 95.0, "5h 30% · 7d 50% · $$ 95%"),
+            (30.0, None, [("Fable", 100.0)], 95.0, "5h 30% · Fable (!) · $$ 95%"),
+            (None, None, None, 95.0, "$$ 95%"),
+            (None, None, None, 100.0, "$$ 100%"),
+        ],
+    )
+    def test_spend_percentage_ends_the_usage(self, pct5, pct7, scoped, spent, usage):
+        from claude_swap.tui.widgets import mini_account_text
+
+        entry = make_entry(pct5, pct7, scoped=scoped, spend=_spend(spent))
+        text = mini_account_text(make_account(1, entry=entry), time.time()).plain
+        assert text.partition("]   ")[2] == usage
+
+    def test_stale_spend_percentage_is_dimmed(self):
+        from claude_swap.tui.widgets import mini_account_text
+        from claude_swap.usage_store import STALE_OK_S
+
+        entry = make_entry(spend=_spend(95.0), age_s=STALE_OK_S + 1)
+        text = mini_account_text(make_account(1, entry=entry), time.time())
+        (style,) = [s.style for s in text.spans if text.plain[s.start:s.end] == "95%"]
+        assert str(style).endswith(" dim")
+
     @pytest.mark.parametrize("show", [True, False])
     def test_org_tag_follows_show_tag(self, show):
         from claude_swap.tui.widgets import account_card_text, mini_account_text
@@ -841,6 +942,23 @@ class TestDashboard:
             mini_part = panel.split("user2@example.com", 1)[1]
             assert "━" not in mini_part
 
+    async def test_the_active_cards_tick_is_at_the_accounts_own_line(self, tmp_path):
+        from claude_swap.tui.widgets import AccountsPanel
+        from claude_swap.usage_bars import bar_cells
+
+        active = dataclasses.replace(
+            make_account(1, active=True), policy=AccountPolicy(threshold=50.0)
+        )
+        app = make_app(FakeSwitcher([active, make_account(2)], tmp_path))
+        async with app.run_test(size=(80, 40)) as pilot:
+            await settle(pilot)
+            card = app.screen.query_one(AccountsPanel).render().plain
+        line = next(ln for ln in card.splitlines() if ln.strip().startswith("5h"))
+        bar = line.split()[1]
+        width = len(bar)
+        assert bar == bar_cells(25.0, width, threshold=50.0).plain
+        assert bar != bar_cells(25.0, width, threshold=90.0).plain
+
     async def test_disabled_marker_on_active_card_and_mini(self, tmp_path):
         # A disabled account is still shown; it's just annotated so the user
         # can see it's held out of auto-rotation — on the full card when it's
@@ -901,6 +1019,24 @@ class TestDashboard:
             mini_part = panel.split("user2@example.com", 1)[1]
             assert "5h 92%" in mini_part
             assert "7d" not in mini_part
+
+    async def test_mini_line_shows_a_budget_only_account(self, tmp_path):
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True),
+                make_account(2, entry=make_entry(None, None, spend=_spend(95.0))),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            from claude_swap.tui.widgets import AccountsPanel
+
+            panel = app.screen.query_one(AccountsPanel).render().plain
+            mini_part = panel.split("user2@example.com", 1)[1]
+            assert "$$ 95%" in mini_part
+            assert "usage unknown" not in mini_part
 
     async def test_menu_is_default_navigation_and_nests(self, tmp_path):
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
@@ -1136,6 +1272,39 @@ class TestDashboard:
             await settle(pilot)
             assert not fake.calls
 
+    async def test_an_unexpected_sign_in_error_keeps_the_dashboard_open(
+        self, tmp_path, monkeypatch
+    ):
+        """Reported like the error of any other action, once the app has the
+        terminal back."""
+        import contextlib
+
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        app = make_app(fake)
+        resumed: list[bool] = []
+
+        @contextlib.contextmanager
+        def suspend():
+            yield
+            resumed.append(True)
+
+        def login_account():
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(app, "suspend", suspend)
+        monkeypatch.setattr(fake, "login_account", login_account)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            app._on_signin_confirm(True)
+            await settle(pilot)
+            from claude_swap.tui.dashboard import DashboardScreen
+
+            assert resumed == [True]
+            assert isinstance(app.screen, DashboardScreen)
+            assert [n.message for n in app._notifications] == [
+                "Action failed: [Errno 28] No space left on device"
+            ]
+
     async def test_sign_in_where_the_terminal_cannot_be_handed_over(self, tmp_path):
         """No sign-in is started; the notice names the command to run."""
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
@@ -1181,9 +1350,9 @@ class TestDashboard:
         app.push_screen = push
         async with app.run_test(size=(100, 32)) as pilot:
             await settle(pilot)
-            app.confirm_remove("2", "two@example.com")
+            app.confirm_remove(make_account(2))
             await settle(pilot)
-            app.confirm_remove("1", "one@example.com")
+            app.confirm_remove(make_account(1))
             await settle(pilot)
         asked = [m for m in seen if "Remove account" in m]
         assert "Its Claude Desktop folder (3 MB) is deleted too." in asked[0]
@@ -1290,6 +1459,108 @@ class TestDashboard:
             await pilot.click("#add")
             await settle(pilot)
             assert ("add_token", "sk-ant-oat01-test", None, 5, True) in fake.calls
+            assert fake.shown == [{}]  # slot 5 was shown as free
+
+    async def test_add_token_overwrite_hands_over_the_row_it_named(self, tmp_path):
+        fake = FakeSwitcher(
+            [make_account(1, active=True), make_account(2)], tmp_path
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            await menu_select(pilot, "add-menu")
+            await menu_select(pilot, "add-token")
+            from textual.widgets import Input
+
+            app.screen.query_one("#token", Input).value = "sk-ant-oat01-test"
+            app.screen.query_one("#slot", Input).value = "2"
+            await pilot.click("#add")
+            await pilot.pause()
+            fake._accounts[1] = make_account(2, email="later@example.com")
+            app.snapshot = fake.accounts_snapshot()
+            await pilot.press("y")
+            await settle(pilot)
+            assert [row["email"] for row in fake.shown] == ["user2@example.com"]
+
+    async def test_add_token_with_a_slot_waits_for_the_account_list(self, tmp_path):
+        release = threading.Event()
+
+        class NoListYet(FakeSwitcher):
+            def accounts_snapshot(self, fetch: set[str] | None = None):
+                release.wait(timeout=5)
+                return super().accounts_snapshot(fetch)
+
+        fake = NoListYet([make_account(2)], tmp_path)
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            try:
+                await menu_select(pilot, "add-menu")
+                await menu_select(pilot, "add-token")
+                from textual.widgets import Input
+
+                app.screen.query_one("#token", Input).value = "sk-ant-oat01-test"
+                app.screen.query_one("#slot", Input).value = "2"
+                await pilot.click("#add")
+                await pilot.pause()
+                said = [n.message for n in app._notifications]
+            finally:
+                release.set()
+            await settle(pilot)
+        assert any("account list is still loading" in message for message in said)
+        assert not any(call[0] == "add_token" for call in fake.calls)
+
+    async def test_remove_acts_on_the_row_the_user_picked(self, temp_home):
+        """The list is drawn once and the snapshot is polled under it: the slot
+        holds another account by the pick, and a third by the answer."""
+        switcher = _managing(_TWO_ORGS)
+        fake = RealRosterSwitcher(switcher, temp_home)
+        app = make_app(fake)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            await menu_select(pilot, "remove-menu")
+            ClaudeAccountSwitcher().swap_accounts("1", "2")
+            app.snapshot = fake.accounts_snapshot()
+            await menu_select(pilot, "remove:2")
+            dialog = app.screen.query_one(".modal-body").render().plain
+            ClaudeAccountSwitcher().add_account_from_token(
+                "tok-c", "c@x.com", slot=2, assume_yes=True
+            )
+            app.snapshot = fake.accounts_snapshot()
+            await pilot.press("y")
+            await settle(pilot)
+            from claude_swap.tui.modals import OutputModal
+
+            assert isinstance(app.screen, OutputModal)
+            screen = app.screen.query_one(".modal-output Static").render().plain
+        assert "Remove account 2 (me@x.com [org-two])?" in dialog
+        assert "Slot 2 now holds c@x.com [personal]; it held me@x.com [org-two]" in (
+            " ".join(screen.split())
+        )
+        assert sorted(row["email"] for row in fake.rows().values()) == [
+            "c@x.com", "me@x.com",
+        ]
+
+    async def test_remove_line_keeps_its_row_when_the_menu_is_built_twice(
+        self, tmp_path
+    ):
+        fake = FakeSwitcher([make_account(1, active=True), make_account(2)], tmp_path)
+        app = make_app(fake)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            await menu_select(pilot, "remove-menu")
+            fake._accounts[1] = make_account(2, email="later@example.com")
+            app.snapshot = fake.accounts_snapshot()
+            await app.screen._dispatch("remove-menu")  # a second Enter, before a redraw
+            await pilot.pause()
+            await menu_select(pilot, "back")
+            from textual.widgets import ListView, Static
+
+            line = app.screen.query_one("#menu", ListView).children[1]
+            label = line.query_one(Static).render().plain
+            await menu_select(pilot, "remove:2")
+            dialog = app.screen.query_one(".modal-body").render().plain
+        assert "user2@example.com" in label
+        assert "user2@example.com" in dialog
 
     async def test_add_token_occupied_slot_asks_first(self, tmp_path):
         fake = FakeSwitcher(
@@ -1537,6 +1808,7 @@ class _FakeEngine:
         self.settings = settings
         self.on_event = on_event
         self.dry_run = dry_run
+        self.demoted_from_live = False
         self.stopped = False
         self.applied_thresholds: list[float] = []
         self.wakes = 0
@@ -1594,6 +1866,55 @@ class TestAutoScreen:
             from textual.widgets import RichLog
 
             assert len(app.screen.query_one("#event-log", RichLog).lines) > 0
+
+    async def test_the_auto_flag_opens_the_view_and_starts_live(
+        self, tmp_path, fake_engine
+    ):
+        """Both halves in one: `--auto` must SHOW the auto view (not merely
+        construct it and never push it) and the engine it starts must be LIVE."""
+        from textual.widgets import Static
+
+        from claude_swap.tui.app import CswapApp
+        from claude_swap.tui.autoview import AutoScreen
+
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        app = CswapApp(fake, start="auto")
+        async with app.run_test(size=(100, 40)) as pilot:
+            await pilot.pause(0)  # `pause()` waits for cpu idle, about 0.1 s
+            assert isinstance(app.screen, AutoScreen)
+            assert fake_engine.instances, "no engine was constructed"
+            assert fake_engine.instances[-1].dry_run is False, (
+                "--auto did not start a LIVE engine"
+            )
+            badge = app.screen.query_one("#mode-badge", Static)
+            assert badge.render().plain.strip() == "LIVE"
+
+    async def test_summary_shows_snapshot_age(self, tmp_path, fake_engine):
+        """An old snapshot, or a refresh running long, leads the summary line:
+        the auto screen only reads the store, so a hung read must show."""
+        from textual.widgets import Static
+
+        fake = FakeSwitcher(
+            [make_account(1, active=True), make_account(2)], tmp_path
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)  # on_mount starts a store worker
+            summary = app.screen.query_one("#auto-summary", Static)
+            assert "snapshot" not in summary.render().plain
+            app.snapshot = dataclasses.replace(
+                app.snapshot, taken_at=time.time() - app.SNAPSHOT_AGE_NOTE_S - 1.0
+            )
+            app._update_refresh_status()
+            await pilot.pause()
+            # leading: the title row is one line and clips the end of the text
+            assert summary.render().plain.startswith("snapshot 1m ago · auto-switch")
+            app._normal_refreshing = True
+            app._normal_started_at = time.time() - app.POLL_INTERVAL_S - 1.0
+            app._update_refresh_status()
+            await pilot.pause()
+            assert "refreshing" in summary.render().plain
 
     async def test_go_live_requires_confirmation(self, tmp_path, fake_engine):
         fake = FakeSwitcher(
@@ -1874,6 +2195,283 @@ class TestAutoScreen:
                 "user2@example.com"
             )
 
+    async def test_a_promoted_engine_updates_the_badge(
+        self, tmp_path, contended_fake_engine
+    ):
+        """Another engine holds the lock, then exits: the screen says dry-run
+        for the refused LIVE request, and LIVE once the engine promotes."""
+        from textual.widgets import RichLog, Static
+
+        fake = FakeSwitcher(
+            [make_account(1, active=True), make_account(2)], tmp_path
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await pilot.press("l")
+            await pilot.pause()
+            await pilot.press("y")
+            await settle(pilot)
+            engine = contended_fake_engine.instances[-1]
+            badge = app.screen.query_one("#mode-badge", Static)
+            log = app.screen.query_one("#event-log", RichLog)
+            assert badge.has_class("dry")
+            assert "LIVE (will" not in "".join(line.text for line in log.lines)
+
+            engine.promote.set()
+            await wait_event(engine.promoted)
+
+            assert badge.has_class("live")
+
+    async def test_a_dead_engine_does_not_keep_the_live_badge(
+        self, tmp_path, monkeypatch
+    ):
+        """The real engine, ending on an error rather than by `stop()`: the
+        badge redraws on the event the exit emits."""
+        from textual.widgets import Static
+
+        from claude_swap.autoswitch import AutoSwitchEngine, TickOutcome
+
+        die = threading.Event()
+
+        def broken_wait(timeout=None):
+            raise RuntimeError("boom")
+
+        def tick(engine):
+            die.wait(5)
+            engine._wake.wait = broken_wait
+            return TickOutcome.NO_ACTION
+
+        monkeypatch.setattr(AutoSwitchEngine, "tick", tick)
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await pilot.press("l")
+            await pilot.pause()
+            await pilot.press("y")
+            await settle(pilot)
+            engine = app.screen._engine
+            badge = app.screen.query_one("#mode-badge", Static)
+            assert badge.has_class("live")
+
+            die.set()
+            for _ in range(200):
+                if badge.has_class("dry"):
+                    break
+                await asyncio.sleep(0.01)
+
+            assert engine.dry_run is True
+            assert badge.has_class("dry")
+
+    async def test_the_key_asks_again_after_a_demoted_engine_dies(
+        self, tmp_path, monkeypatch
+    ):
+        """A crashed engine waits for no lock, so there is no request to
+        withdraw."""
+        from textual.widgets import RichLog
+
+        from claude_swap.autoswitch import (
+            LIVE_LOCK_FILENAME,
+            AutoSwitchEngine,
+            TickOutcome,
+        )
+        from claude_swap.locking import FileLock
+        from claude_swap.tui.modals import ConfirmModal
+
+        die = threading.Event()
+
+        def broken_wait(timeout=None):
+            raise RuntimeError("boom")
+
+        def tick(engine):
+            die.wait(5)
+            engine._wake.wait = broken_wait
+            return TickOutcome.NO_ACTION
+
+        monkeypatch.setattr(AutoSwitchEngine, "tick", tick)
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        holder = FileLock(fake.backup_dir / LIVE_LOCK_FILENAME, timeout=0)
+        assert holder.acquire()
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await pilot.press("l")
+            await pilot.pause()
+            await pilot.press("y")
+            await settle(pilot)
+            engine = app.screen._engine
+            assert engine.demoted_from_live
+
+            log = app.screen.query_one("#event-log", RichLog)
+            die.set()
+            for _ in range(200):
+                if "engine stopped" in "".join(line.text for line in log.lines):
+                    break
+                await asyncio.sleep(0.01)
+            assert "engine stopped" in "".join(line.text for line in log.lines)
+
+            await pilot.press("l")
+            await pilot.pause()
+
+            assert isinstance(app.screen, ConfirmModal)
+        holder.release()
+
+    async def test_the_key_withdraws_a_waiting_live_request(
+        self, tmp_path, monkeypatch
+    ):
+        """The real engine, demoted by a held lock, shows standby: the key
+        returns it to a plain dry run, which does not take over when the lock
+        comes free."""
+        from textual.widgets import RichLog, Static
+
+        from claude_swap.autoswitch import (
+            LIVE_LOCK_FILENAME,
+            AutoSwitchEngine,
+            TickOutcome,
+        )
+        from claude_swap.locking import FileLock
+        from claude_swap.tui.modals import ConfirmModal
+
+        monkeypatch.setattr(
+            AutoSwitchEngine, "tick", lambda engine: TickOutcome.NO_ACTION
+        )
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        holder = FileLock(fake.backup_dir / LIVE_LOCK_FILENAME, timeout=0)
+        assert holder.acquire()
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await pilot.press("l")
+            await pilot.pause()
+            await pilot.press("y")
+            await settle(pilot)
+            assert app.screen._engine.demoted_from_live
+            badge = app.screen.query_one("#mode-badge", Static)
+            log = app.screen.query_one("#event-log", RichLog)
+            assert str(badge.render()) == " STANDBY "
+            assert "engine started: STANDBY" in "".join(l.text for l in log.lines)
+
+            await pilot.press("l")
+            await pilot.pause()
+
+            assert not isinstance(app.screen, ConfirmModal)
+            engine = app.screen._engine
+            holder.release()
+            engine._retry_live_promotion()
+            assert engine.dry_run and not engine.demoted_from_live
+            assert str(badge.render()) == " DRY-RUN "
+
+    async def test_the_key_withdraws_a_request_being_promoted(
+        self, tmp_path, monkeypatch, fake_engine
+    ):
+        """A promotion landing while the key reads the flags: still a
+        withdrawal, with no question asked."""
+        from claude_swap.tui.modals import ConfirmModal
+
+        class Promoting(fake_engine):
+            armed = False
+
+            @property
+            def dry_run(self):
+                value = self._dry_run
+                if self.armed:
+                    self._dry_run = self.demoted_from_live = False
+                return value
+
+            @dry_run.setter
+            def dry_run(self, value):
+                self._dry_run = value
+
+        monkeypatch.setattr(
+            "claude_swap.tui.autoview.AutoSwitchEngine", Promoting
+        )
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            screen = app.screen
+            engine = screen._engine
+            engine.demoted_from_live = True
+            toggle = screen.action_toggle_live
+
+            def toggle_armed():
+                # Armed at the key press, so no earlier redraw uses it up.
+                engine.armed = True
+                toggle()
+
+            monkeypatch.setattr(screen, "action_toggle_live", toggle_armed)
+
+            await pilot.press("l")
+            await pilot.pause()
+
+            assert engine.armed
+            assert not isinstance(app.screen, ConfirmModal)
+            assert engine.stopped and app.screen._engine.dry_run
+
+    async def test_candidates_show_the_spend_of_a_budget_only_account(
+        self, tmp_path, fake_engine
+    ):
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True),
+                make_account(2, entry=make_entry(None, None, spend=_spend(95.0))),
+                make_account(3, entry=make_entry(42.0, 10.0, spend=_spend(60.0))),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            from textual.widgets import Static
+
+            plain = app.screen.query_one("#candidates", Static).render().plain
+            rows = plain.splitlines()[1:]
+            # Ranked last, as an account without a binding window is.
+            assert rows[0].endswith("user3@example.com  5h  42% used")
+            assert rows[1].endswith("user2@example.com  $$ 95%")
+
+
+class _ContendedFakeEngine:
+    """An engine that always starts demoted, as one does while another holds
+    the LIVE lock; setting ``promote`` makes it take over from its worker."""
+
+    instances: list["_ContendedFakeEngine"] = []
+
+    def __init__(self, switcher, settings, on_event, *, dry_run=False, **kwargs):
+        self.settings = settings
+        self.on_event = on_event
+        self.dry_run = True
+        self.demoted_from_live = not dry_run
+        self.promote = threading.Event()
+        # set once the UI has handled the promotion's event
+        self.promoted = threading.Event()
+        self._stop = threading.Event()
+        _ContendedFakeEngine.instances.append(self)
+
+    def run_loop(self) -> int:
+        while not self._stop.is_set():
+            if self.promote.wait(0.05):
+                self.promote.clear()
+                self.dry_run = self.demoted_from_live = False
+                self.on_event(ConfigWarningEvent(message="now LIVE"))
+                self.promoted.set()
+        return 0
+
+    def stop(self) -> None:
+        self._stop.set()
+
+
+@pytest.fixture
+def contended_fake_engine(monkeypatch):
+    _ContendedFakeEngine.instances = []
+    monkeypatch.setattr(
+        "claude_swap.tui.autoview.AutoSwitchEngine", _ContendedFakeEngine
+    )
+    return _ContendedFakeEngine
+
 
 class TestEventText:
     def test_switch_event_styling_and_content(self):
@@ -1942,8 +2540,10 @@ class TestBareInvocation:
 
         launched = {}
 
-        def fake_run(switcher):
+        def fake_run(switcher, start="dashboard", mouse=True):
             launched["switcher"] = switcher
+            launched["start"] = start
+            launched["mouse"] = mouse
             return 0
 
         monkeypatch.setattr(sys, "argv", ["cswap"])
@@ -1954,6 +2554,8 @@ class TestBareInvocation:
             cli.main()
         assert excinfo.value.code == 0
         assert "switcher" in launched
+        assert launched["start"] == "dashboard"
+        assert launched["mouse"] is True
 
     def test_bare_non_tty_keeps_usage_error(self, monkeypatch, temp_home):
         import claude_swap.cli as cli
@@ -1971,8 +2573,9 @@ class TestBareInvocation:
 
         launched = {}
 
-        def fake_run(switcher, start="dashboard"):
+        def fake_run(switcher, start="dashboard", mouse=True):
             launched["start"] = start
+            launched["mouse"] = mouse
             return 0
 
         monkeypatch.setattr(sys, "argv", ["cswap", "watch"])
@@ -1981,6 +2584,34 @@ class TestBareInvocation:
             cli.main()
         assert excinfo.value.code == 0
         assert launched["start"] == "watch"
+        assert launched["mouse"] is True
+
+
+class TestNoMouse:
+    @pytest.mark.parametrize("command", ["tui", "watch"])
+    def test_flag_starts_the_dashboard_without_mouse(
+        self, command, monkeypatch, temp_home
+    ):
+        import claude_swap.cli as cli
+        from claude_swap.tui.app import CswapApp
+
+        ran = []
+        monkeypatch.setattr(CswapApp, "run", lambda self, **kwargs: ran.append(kwargs))
+        for argv in (["cswap", command], ["cswap", command, "--no-mouse"]):
+            monkeypatch.setattr(sys, "argv", argv)
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+            assert excinfo.value.code == 0
+        assert ran == [{"mouse": True}, {"mouse": False}]
+
+    def test_flag_is_rejected_for_other_commands(self, monkeypatch, temp_home, capsys):
+        import claude_swap.cli as cli
+
+        monkeypatch.setattr(sys, "argv", ["cswap", "list", "--no-mouse"])
+        with pytest.raises(SystemExit) as excinfo:
+            cli.main()
+        assert excinfo.value.code == 2
+        assert "--no-mouse can only be used with 'tui' or 'watch'" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------
@@ -2077,3 +2708,45 @@ class TestWeeklyTick:
         assert with_weekly["Fable"] == with_weekly["7d"]
         without = ticks(threshold=85.0)
         assert without["5h"] == without["7d"] == without["Fable"] == with_weekly["5h"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("live", ["1", "3"])  # the card form, the mini form
+async def test_only_the_pinned_organization_is_marked(temp_home, monkeypatch, live):
+    from claude_swap.tui.widgets import AccountsPanel
+    from tests.test_pin import package
+
+    rows = {"1": ("same@example.com", "org-a"),
+            "2": ("same@example.com", "org-b"),
+            "3": ("other@example.com", "")}
+    accounts = {
+        num: {"email": email, "organizationUuid": org, "organizationName": org}
+        for num, (email, org) in rows.items()
+    }
+    package(monkeypatch, remembered_pin_identity=lambda certdir: {
+        "emailAddress": "same@example.com", "organizationUuid": "org-a",
+    })
+    switcher = ClaudeAccountSwitcher()
+    switcher._setup_directories()
+    (switcher.backup_dir / "pin-proxy").mkdir()
+    (switcher.backup_dir / "pin-proxy" / "pin-identity.json").write_text("{}")
+    switcher._write_json(switcher.sequence_file, {
+        "activeAccountNumber": int(live), "sequence": [1, 2, 3],
+        "accounts": accounts,
+    })
+    switcher._write_json(switcher._get_claude_config_path(), {"oauthAccount": {
+        "emailAddress": rows[live][0], "organizationUuid": rows[live][1],
+    }})
+    monkeypatch.setattr(
+        switcher, "_collect_usage_entries",
+        lambda info, **_: {str(row[0]): make_entry() for row in info},
+    )
+    monkeypatch.setattr(switcher, "_plans_for_pass", lambda *_: {})
+
+    app = make_app(switcher)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await settle(pilot)
+        panel = app.screen.query_one(AccountsPanel).render().plain
+
+    marked = [line for line in panel.splitlines() if "○ cloud" in line]
+    assert len(marked) == 1 and "[org-a]" in marked[0], panel

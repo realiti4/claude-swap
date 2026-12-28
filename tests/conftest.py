@@ -8,6 +8,7 @@ import ipaddress
 import json
 import os
 import shutil
+import signal
 import socket
 import sys
 import tempfile
@@ -501,6 +502,8 @@ def _isolate_real_home(request, tmp_path_factory, monkeypatch):
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     monkeypatch.delenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", raising=False)
     monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    # A pinned session exports it, and it decides an API call's certificate.
+    monkeypatch.delenv("CSWAP_PIN_PORT", raising=False)
     # The menu bar's wrapper .app lives in /Applications, outside $HOME, and
     # launch_agent.uninstall() deletes it: on a developer's Mac the real one
     # may be the very app drawing the menu bar while the suite runs.
@@ -820,6 +823,15 @@ def real_open_no_redirect(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _restore_signal_handlers():
+    """``cswap auto`` run in this process leaves its handlers behind."""
+    saved = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+    yield
+    for signum, handler in saved.items():
+        signal.signal(signum, handler)
+
+
+@pytest.fixture(autouse=True)
 def _no_fsync(monkeypatch):
     """Durability is not under test, and one real fsync per atomic write is
     most of the suite's I/O. Tests that inject at fsync patch over this."""
@@ -987,6 +999,22 @@ def pytest_collection_modifyitems(items):
     for item in items:
         if item.get_closest_marker("no_keychain_fake"):
             item.add_marker(pytest.mark.xdist_group("real-keychain"))
+
+
+@pytest.hookimpl(wrapper=True, optionalhook=True)
+def pytest_xdist_auto_num_workers(config):
+    """A run that names only files or tests gets 1 worker per `::` name and 8
+    per whole file, at most the auto count; a single `::` name runs in-process.
+    A directory filtered with -k or -m gets at most 8. Each worker starts Python
+    and collects again: a heavy file repays it, one test does not. `-n auto`
+    typed by hand follows the same rule; a number (`-n 8`) decides for itself."""
+    workers = yield
+    if not all(arg.split("::")[0].endswith(".py") for arg in config.args):
+        if config.option.keyword or config.option.markexpr:
+            return min(workers, 8)
+        return workers
+    wanted = sum(1 if "::" in arg else 8 for arg in config.args)
+    return min(workers, wanted if wanted > 1 else 0)
 
 
 def pytest_configure():

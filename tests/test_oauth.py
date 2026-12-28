@@ -623,6 +623,53 @@ class TestFetchUsage:
         assert result["seven_day"]["pct"] == 61.0
         assert "spend" not in result
 
+    def test_extra_usage_null_utilization_is_worked_out(self):
+        """A set limit with utilization null (nothing spent yet) still gives a spend entry."""
+        result = self._fetch_with_response({
+            "five_hour": None,
+            "seven_day": None,
+            "extra_usage": {
+                "is_enabled": True,
+                "used_credits": 0.0,
+                "monthly_limit": 7500,
+                "utilization": None,
+                "currency": "USD",
+            },
+        })
+        assert result is not None
+        assert result["spend"]["used"] == 0.0
+        assert result["spend"]["limit"] == 75.0
+        assert result["spend"]["pct"] == 0.0
+        assert result["spend"]["currency"] == "USD"
+
+    def test_extra_usage_null_utilization_uses_used_over_limit(self):
+        """The worked-out percentage is used credits over the monthly limit."""
+        result = self._fetch_with_response({
+            "extra_usage": {
+                "is_enabled": True,
+                "used_credits": 1500,
+                "monthly_limit": 7500,
+                "utilization": None,
+            },
+        })
+        assert result is not None
+        assert result["spend"]["pct"] == 20.0
+
+    def test_extra_usage_null_utilization_zero_limit_has_no_spend(self):
+        """A zero limit gives no percentage to work out, so the spend entry is left out."""
+        result = self._fetch_with_response({
+            "five_hour": {"utilization": 22.0, "resets_at": None},
+            "extra_usage": {
+                "is_enabled": True,
+                "used_credits": 0.0,
+                "monthly_limit": 0,
+                "utilization": None,
+            },
+        })
+        assert result is not None
+        assert result["five_hour"]["pct"] == 22.0
+        assert "spend" not in result
+
     def test_extra_usage_partial_keeps_other_rows(self):
         """A null in used_credits leaves the rest of the response untouched."""
         result = self._fetch_with_response({
@@ -1025,6 +1072,39 @@ class TestTryRefreshOAuthCredentials:
         outcome = oauth.try_refresh_oauth_credentials(creds)
         assert outcome.error == "no_refresh_token"
 
+    def test_condemned_true_refuses_before_any_network_call(self):
+        """A confirmed mismatch refuses before anything is sent."""
+        with patch("claude_swap.oauth.urllib.request.urlopen") as mock_urlopen:
+            outcome = oauth.try_refresh_oauth_credentials(
+                self._make_credentials(), condemned=lambda fp: True,
+            )
+        mock_urlopen.assert_not_called()
+        assert outcome.error == "foreign-lineage"
+        assert outcome.credentials is None
+
+    def test_CONTROL_condemned_false_or_absent_still_posts(self):
+        """Absent evidence never refuses a refresh."""
+        mock_response = MagicMock()
+        mock_response.read.return_value = json.dumps({
+            "access_token": "new-access",
+            "refresh_token": "new-refresh",
+            "expires_in": 3600,
+        }).encode()
+        mock_response.__enter__ = lambda s: s
+        mock_response.__exit__ = MagicMock(return_value=False)
+
+        with patch(
+            "claude_swap.oauth.urllib.request.urlopen", return_value=mock_response
+        ):
+            no_condemned = oauth.try_refresh_oauth_credentials(
+                self._make_credentials()
+            )
+            not_condemned = oauth.try_refresh_oauth_credentials(
+                self._make_credentials(), condemned=lambda fp: False,
+            )
+        assert no_condemned.error is None
+        assert not_condemned.error is None
+
     def test_invalid_json_is_transient(self):
         # Changed contract (stale-credential robustness): an unparseable blob
         # is more likely a torn read than a credential shape — it must not
@@ -1036,6 +1116,109 @@ class TestTryRefreshOAuthCredentials:
         err = self._http_error(400, b'{"error": "invalid_grant"}')
         with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=err):
             assert oauth.refresh_oauth_credentials(self._make_credentials()) is None
+
+    def _answered_200(self, body, credentials=None):
+        """The outcome of a refresh POST answered 200 with ``body``."""
+        mock_response = MagicMock()
+        mock_response.read.return_value = json.dumps(body).encode()
+        mock_response.__enter__ = lambda s: s
+        mock_response.__exit__ = MagicMock(return_value=False)
+        with patch(
+            "claude_swap.oauth.urllib.request.urlopen", return_value=mock_response
+        ):
+            return oauth.try_refresh_oauth_credentials(
+                credentials or self._make_credentials()
+            )
+
+    @pytest.mark.parametrize(
+        "fields,access_token",
+        [
+            # No access token: the old one must not get the new lifetime.
+            ({"expires_in": 3600}, "old-access"),
+            ({"access_token": "new-access", "expires_in": "soon"}, "new-access"),
+            # An int too large for a float must not raise past the save.
+            ({"access_token": "new-access", "expires_in": 10**400}, "new-access"),
+            # No real lifetime is this long: it must not stamp the login good.
+            ({"access_token": "new-access", "expires_in": 5e11}, "new-access"),
+        ],
+        ids=[
+            "no-access-token",
+            "non-numeric-expires-in",
+            "huge-int-expires-in",
+            "too-long-expires-in",
+        ],
+    )
+    def test_malformed_200_body_still_keeps_the_new_refresh_token(
+        self, fields, access_token
+    ):
+        """A 200 has consumed the grant whatever the body's shape, so reporting
+        ``transient`` would make the caller re-POST the spent refresh token."""
+        outcome = self._answered_200({"refresh_token": "new-refresh", **fields})
+
+        assert outcome.error is None
+        rotated = json.loads(outcome.credentials)["claudeAiOauth"]
+        assert rotated["refreshToken"] == "new-refresh"
+        assert rotated["accessToken"] == access_token
+        assert oauth.is_oauth_token_expired(rotated["expiresAt"])
+
+    @pytest.mark.parametrize(
+        "old_in_ms,fields,reads_expired",
+        [
+            (-60_000, {}, True),
+            (120_000, {}, True),
+            (3_600_000, {}, False),
+            (-60_000, {"access_token": "new-access", "expires_in": -3600}, True),
+            (None, {}, True),
+            ("soon", {}, True),
+        ],
+        ids=[
+            "passed",
+            "about-to-pass",
+            "hours-ahead",
+            "negative-lifetime",
+            "no-old-expiry",
+            "string-old-expiry",
+        ],
+    )
+    def test_a_kept_refresh_token_is_stored_newer(
+        self, old_in_ms, fields, reads_expired
+    ):
+        """The higher ``expiresAt`` marks the newer login, so the stored value
+        must sort after a number it replaces. It reads as expired where that
+        one had passed or was about to, or where there was no number."""
+        creds = json.loads(self._make_credentials())
+        stored = creds["claudeAiOauth"]
+        if old_in_ms is None:
+            del stored["expiresAt"]
+        elif isinstance(old_in_ms, str):
+            stored["expiresAt"] = old_in_ms
+        else:
+            now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+            stored["expiresAt"] = now_ms + old_in_ms
+
+        # A ``scope`` that is no string leaves the stored scopes.
+        outcome = self._answered_200(
+            {"refresh_token": "new-refresh", "scope": ["user:profile"], **fields},
+            json.dumps(creds),
+        )
+
+        assert outcome.error is None
+        rotated = json.loads(outcome.credentials)["claudeAiOauth"]
+        assert rotated["refreshToken"] == "new-refresh"
+        assert rotated["scopes"] == stored["scopes"]
+        if isinstance(old_in_ms, int):
+            assert rotated["expiresAt"] > stored["expiresAt"]
+        assert oauth.is_oauth_token_expired(rotated["expiresAt"]) is reads_expired
+
+    @pytest.mark.parametrize(
+        "body", [[], {"access_token": "", "refresh_token": "", "expires_in": 3600}]
+    )
+    def test_a_200_with_no_token_is_a_failure(self, body, caplog):
+        with caplog.at_level(logging.WARNING, logger="claude-swap"):
+            outcome = self._answered_200(body)
+
+        assert (outcome.error, outcome.credentials) == ("transient", None)
+        assert "got no usable reply (200 with no token)" in caplog.text
 
 
 class TestBuildTokenStatus:
@@ -2964,7 +3147,12 @@ class TestConsumeBusyIsDeterministic:
     each has its own note, and the usage endpoint is not asked again.
     """
 
-    @pytest.mark.parametrize("kind", ["consume-busy", "live-login"])
+    @pytest.mark.parametrize(
+        "kind", [
+            "consume-busy", "live-login", "foreign-lineage",
+            "stash-write-failed",
+        ]
+    )
     def test_a_gate_refusal_keeps_its_kind_and_asks_once(self, kind):
         with patch("claude_swap.oauth.request_usage_data",
                    side_effect=_usage_refused()) as usage:

@@ -25,7 +25,7 @@ import shlex
 import sys
 import threading
 import time
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime
 from pathlib import Path
 from typing import ClassVar
@@ -290,21 +290,22 @@ def health_label(
     engine_running: bool,
     usage_age: float | None,
     refresh_interval: int,
+    standby: bool = False,
 ) -> tuple[str, bool]:
     """The menu's first row: ``(label, attention)``.
 
     Four states hide behind "the icon is there": auto-switch off in settings,
-    enabled with the engine running, enabled with no engine (it failed to
-    start or its thread died), and usage that stopped being read. The row
-    names the first three and dates the fourth from the active account's last
-    reading (:func:`active_usage_age`); ``attention`` is True for the state
-    that needs a click, so the caller can wire a restart to the row and flag
-    the title.
+    enabled with the engine running (or on standby until it can take the live
+    lock: ``standby``), enabled with no engine (it failed to start or its
+    thread died), and usage that stopped being read. The row names the first
+    three and dates the fourth from the active account's last reading
+    (:func:`active_usage_age`); ``attention`` is True for the state that needs
+    a click, so the caller can wire a restart to the row and flag the title.
     """
     if not auto_enabled:
         status, attention = "Auto-switch off", False
     elif engine_running:
-        status, attention = "Auto-switch running", False
+        status, attention = f"Auto-switch {'standby' if standby else 'running'}", False
     else:
         status, attention = "⚠ Auto-switch stopped, click to restart", True
     stale_after = max(STALE_REFRESH_INTERVALS * refresh_interval, STALE_USAGE_FLOOR_S)
@@ -431,6 +432,16 @@ def format_account_label(
     return f"{row} · {note}" if note else row
 
 
+def auto_switch_item(enabled: bool, engine) -> tuple[str, int]:
+    """Title and rumps state for the auto-switch item; -1 is the mixed state.
+
+    An engine on standby switches nothing, so it is not shown as on.
+    """
+    if enabled and getattr(engine, "demoted_from_live", False):
+        return "Auto-switch accounts (standby)", -1
+    return "Auto-switch accounts", int(enabled)
+
+
 def _local_part(email: str, limit: int = 12) -> str:
     """Email text before '@', truncated with a trailing '*' marker."""
     local = email.split("@", 1)[0]
@@ -551,11 +562,15 @@ def should_surface_engine_error(event, surfaced: dict, now: float) -> bool:
     message, so two errors alternating tick by tick can't defeat the limit.
     """
     message = getattr(event, "message", None)
-    if not message:
+    # A non-transient error is run_loop's own "engine stopped"; the menu bar's
+    # EngineStoppedEvent follows it with the cause, so one stop is one notice.
+    if not message or not getattr(event, "transient", True):
         return False
-    # Digits stripped so a message carrying a changing id, count or time is
-    # still one error, and stale entries pruned so the table stays bounded.
-    key = re.sub(r"\d+", "#", message)
+    # Only the first line, because the lines after it can describe running
+    # sessions, whose status and age change from one tick to the next. Digits
+    # stripped so a message carrying a changing id, count or time is still one
+    # error, and stale entries pruned so the table stays bounded.
+    key = re.sub(r"\d+", "#", message.split("\n", 1)[0])
     for k in [k for k, t in surfaced.items() if now - t >= ENGINE_ERROR_REPEAT_S]:
         del surfaced[k]
     if key in surfaced:
@@ -612,6 +627,7 @@ def _account_display_usage(entry, account_num: str | int | None = None) -> dict 
 
 EMPTY_SNAPSHOT: dict = {
     "accounts": [],
+    "rows": {},
     "active_email": None,
     "active_usage": None,
     "active_alias": None,
@@ -623,7 +639,8 @@ def _adapt_snapshot(snap) -> dict:
 
     Shape: ``{"accounts": [(num, email, is_active, display_usage, last_good, alias, disabled, fetched_at, login_expires_at, quarantined), ...],
     "active_email": str | None, "active_usage": dict | str | None,
-    "active_alias": str | None}``. The snapshot itself is produced by
+    "active_alias": str | None, "rows": {num: AccountSnapshot.row}}``.
+    The snapshot itself is produced by
     ``SnapshotSource`` (the paced read path), so this is a pure transform — no
     fetching, no I/O. Per-account ``fetched_at`` is the underlying
     measurement's fetch time, used only for the pace marker (issue #125).
@@ -648,6 +665,7 @@ def _adapt_snapshot(snap) -> dict:
             active_email, active_usage, active_alias = acc.email, display, acc.alias
     return {
         "accounts": accounts,
+        "rows": {acc.number: acc.row for acc in snap.accounts},
         "active_email": active_email,
         "active_usage": active_usage,
         "active_alias": active_alias,
@@ -907,6 +925,7 @@ def run(switcher) -> int:
             return health_label(
                 auto_enabled=self.settings.auto_switch_enabled,
                 engine_running=self._engine is not None,
+                standby=getattr(self._engine, "demoted_from_live", False),
                 usage_age=active_usage_age(self.snapshot),
                 refresh_interval=self.settings.refresh_interval,
             )
@@ -931,7 +950,7 @@ def run(switcher) -> int:
         def _detect_active_change(self):
             # Reflect account switches from any source (menu, CLI, auto engine)
             # within ~1s. A switch rewrites the account ~/.claude.json names,
-            # and reading that is cheap -- no Keychain or usage API -- so we can
+            # and that is cheap (no usage API, Keychain only under a pin), so we can
             # do it on every tick. We gate the read on the file's mtime (a cheap
             # stat) so a large config isn't parsed each second, and only kick a
             # refresh when the named email actually changed (Claude Code rewrites
@@ -1023,14 +1042,21 @@ def run(switcher) -> int:
                     # engine emits it once per run; dropping it would leave a
                     # menu-bar user with a silently inert filter.
                     rumps.notification("claude-swap", "Configuration warning", ev.human())
+                    self._dirty = True  # a promotion changes the auto-switch item
                 elif ev.kind == "error":
-                    # A failed tick. The engine retries by itself, so dropping
+                    # A failed tick or account. The engine retries, so dropping
                     # this hid a switch that could never succeed; say it once
                     # per distinct message, then stay quiet for a while.
                     if should_surface_engine_error(
                         ev, self._engine_errors_surfaced, time.monotonic()
                     ):
-                        self.switcher._logger.warning("auto-switch %s", ev.human())
+                        # The first line: the lines after it can describe
+                        # running sessions, titles included, which the log
+                        # file keeps.
+                        headline = ev.message.split("\n", 1)[0]
+                        self.switcher._logger.warning(
+                            "auto-switch %s", replace(ev, message=headline).human()
+                        )
                         rumps.notification("claude-swap", "Auto-switch error", ev.human())
                 elif ev.kind == "engine-stopped":
                     # The thread behind the hosted engine ended without us
@@ -1150,7 +1176,8 @@ def run(switcher) -> int:
 
         def _remove_menu(self, rumps):
             menu = rumps.MenuItem("Remove account")
-            accounts = self.snapshot["accounts"]
+            snap = self.snapshot  # labels and rows from one read
+            accounts = snap["accounts"]
             if not accounts:
                 menu.add(rumps.MenuItem("No managed accounts", callback=None))
             for (
@@ -1158,7 +1185,8 @@ def run(switcher) -> int:
                 _login_expires_at, _quarantined,
             ) in accounts:
                 label = f"{num}  {alias}  ({email})" if alias else f"{num}  {email}"
-                menu.add(rumps.MenuItem(label, callback=self._make_remove(num)))
+                row = snap["rows"][num]
+                menu.add(rumps.MenuItem(label, callback=self._make_remove(num, row)))
             return menu
 
         def _disable_menu(self, rumps):
@@ -1225,8 +1253,9 @@ def run(switcher) -> int:
                 interval.add(choice)
             menu.add(interval)
 
-            auto_item = rumps.MenuItem("Auto-switch accounts", callback=self.on_toggle_autoswitch)
-            auto_item.state = 1 if self.settings.auto_switch_enabled else 0
+            auto_title, auto_state = auto_switch_item(self.settings.auto_switch_enabled, self._engine)
+            auto_item = rumps.MenuItem(auto_title, callback=self.on_toggle_autoswitch)
+            auto_item.state = auto_state
             menu.add(auto_item)
 
             threshold_menu = rumps.MenuItem("Auto-switch threshold")
@@ -1268,32 +1297,53 @@ def run(switcher) -> int:
                 "Switch takes effect within ~30s — restart Claude Code to apply immediately.",
             )
 
+        def _run_switch(self, switch, *args, **kwargs):
+            """Run a switch, which can also return without switching."""
+            result: dict = {}
+            if self._guard(lambda: result.update(
+                switch(*args, json_output=True, **kwargs)
+            )):
+                if result["switched"]:
+                    self._notify_switched()
+                else:
+                    message = result["message"]
+                    if result["reason"] == "unmanaged-account":
+                        message = (
+                            "Active account is not managed; use "
+                            "Add account > From current login"
+                        )
+                    rumps.alert(
+                        title="claude-swap",
+                        message="\n".join([message, *result["warnings"]]),
+                    )
+                self.refresh_async()
+
         def _make_switch_to(self, num):
             def cb(_sender):
-                if self._guard(lambda: self.switcher.switch_to(str(num))):
-                    self._notify_switched()
-                    self.refresh_async()
+                self._run_switch(self.switcher.switch_to, str(num))
             return cb
 
         def _switch(self, strategy):
             def cb(_sender):
-                if self._guard(lambda: self.switcher.switch(strategy=strategy)):
-                    self._notify_switched()
-                    self.refresh_async()
+                self._run_switch(self.switcher.switch, strategy=strategy)
             return cb
 
-        def _make_remove(self, num):
+        def _make_remove(self, num, row):
             def cb(_sender):
+                tag = row["organizationName"] or "personal"
                 desktop_note = self.switcher.desktop_removal_note(str(num))
                 if rumps.alert(
                     title="Remove account",
-                    message=f"Remove account {num}?"
+                    message=f"Remove account {num} ({row['email']} [{tag}])?"
                     + (f"\n\n{desktop_note}" if desktop_note else ""),
                     ok="Remove",
                     cancel="Cancel",
                 ) == 1:  # 1 == OK
-                    if self._guard(lambda: self.switcher.remove_account(str(num), assume_yes=True)):
-                        self.refresh_async()
+                    self._guard(lambda: self.switcher.remove_account(
+                        str(num), assume_yes=True, shown=row
+                    ))
+                    # After a refusal too: the menu shows a list that moved.
+                    self.refresh_async()
             return cb
 
         def _make_toggle_disabled(self, num, disabled):
