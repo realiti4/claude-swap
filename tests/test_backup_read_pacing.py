@@ -8,8 +8,8 @@ and these tests pin their contract:
 
 - ``_kc_read_backup`` honours ``_keychain_disabled_until``: no spawn inside the
   cooldown, pinned file mode exempt, the cache consulted first;
-- ``cached=True`` reads are served from a per-slot cache (TTL; dropped after
-  own writes/deletes and on any ``sequence.json`` change; failures never
+- ``cached=True`` reads are served from a per-slot cache (TTL, longer while no
+  keychain file has changed; dropped after own writes/deletes and on any ``sequence.json`` change; failures never
   cached; a fill that raced a drop is discarded) and only display/eligibility
   sites opt in — in particular the strike scan re-reads fresh before it can
   heal a quarantine.
@@ -364,6 +364,88 @@ class TestBackupReadCache:
         assert store._read_account_credentials("2", _email(2), cached=True) == (
             _cred("rotated")
         ), "the cache shadowed a write that landed after a racing fill"
+
+
+class TestBackupReadCacheKeychainStamp:
+    """Past the TTL an entry is served while no keychain file has changed."""
+
+    @pytest.fixture(autouse=True)
+    def expired(self, monkeypatch):
+        monkeypatch.setattr("claude_swap.credentials.BACKUP_READ_CACHE_TTL_S", 0.0)
+
+    @pytest.fixture
+    def keychain_file(self, temp_home: Path) -> Path:
+        path = temp_home / "Library" / "Keychains" / "login.keychain-db"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"made up")
+        return path
+
+    def _read(self, s: ClaudeAccountSwitcher) -> str:
+        return s._store._read_account_credentials("2", _email(2), cached=True)
+
+    def test_unchanged_files_serve_and_a_changed_one_is_read_again(
+        self, temp_home: Path, block_real_keychain, keychain: _Keychain,
+        keychain_file: Path,
+    ):
+        s = _switcher(temp_home, block_real_keychain, 2)
+        assert [self._read(s), self._read(s)] == [_cred("backup2")] * 2
+        assert keychain.backup_calls(2) == 1
+
+        # Another process writes the item: the keychain file moves.
+        block_real_keychain.data[_backup_key(2)] = _cred("B")
+        keychain_file.write_bytes(b"made up, rewritten")
+        assert self._read(s) == _cred("B")
+        assert keychain.backup_calls(2) == 2
+
+    def test_a_changed_file_does_not_cut_the_ttl_short(
+        self, temp_home: Path, block_real_keychain, keychain: _Keychain,
+        keychain_file: Path, monkeypatch
+    ):
+        monkeypatch.setattr("claude_swap.credentials.BACKUP_READ_CACHE_TTL_S", 60.0)
+        s = _switcher(temp_home, block_real_keychain, 2)
+        self._read(s)
+        keychain_file.write_bytes(b"made up, rewritten")
+        self._read(s)
+        assert keychain.backup_calls(2) == 1
+
+    def test_without_a_keychain_file_the_ttl_alone_applies(
+        self, temp_home: Path, block_real_keychain, keychain: _Keychain
+    ):
+        s = _switcher(temp_home, block_real_keychain, 2)
+        self._read(s)
+        self._read(s)
+        assert keychain.backup_calls(2) == 2
+
+    def test_a_failed_keychain_operation_stops_the_entry_outliving_the_ttl(
+        self, temp_home: Path, block_real_keychain, keychain: _Keychain,
+        keychain_file: Path,
+    ):
+        """A Keychain that locks leaves its files unchanged."""
+        s = _switcher(temp_home, block_real_keychain, 2)
+        self._read(s)
+        keychain.fail = lambda *_: True
+        s._store._read_active_credentials()
+        assert s._store._read_account_credentials_ex(
+            "2", _email(2), cached=True
+        ) == ("", True)
+
+    def test_a_write_during_the_read_is_not_served_past_the_ttl(
+        self, temp_home: Path, block_real_keychain, keychain: _Keychain,
+        keychain_file: Path, monkeypatch
+    ):
+        s = _switcher(temp_home, block_real_keychain, 2)
+        inner = macos_keychain.get_password
+
+        def overtaken(service, account):
+            value = inner(service, account)
+            block_real_keychain.data[_backup_key(2)] = _cred("B")
+            keychain_file.write_bytes(b"made up, rewritten")
+            return value
+
+        monkeypatch.setattr(macos_keychain, "get_password", overtaken)
+        assert self._read(s) == _cred("backup2")
+        monkeypatch.setattr(macos_keychain, "get_password", inner)
+        assert self._read(s) == _cred("B")
 
 
 class TestDisplaySitesUseTheCache:
