@@ -1499,11 +1499,13 @@ def test_a_login_the_config_gives_another_account_is_saved_in_its_own(
 
 @pytest.mark.parametrize("config", ["e", "a"], ids=["unmanaged-name", "managed"])
 def test_a_login_of_an_account_with_no_slot_is_asked_about_once(
-    temp_home, lookups, config
+    temp_home, lookups, monkeypatch, config
 ):
     live = login("d", 2)
     machine = signed_in(config, live=live)
     before = machine.stored()
+    lock = Mock()
+    monkeypatch.setattr("claude_swap.switcher.claude_credentials_lock", lock)
 
     for _ in range(3):
         usage_pass(machine)
@@ -1511,6 +1513,7 @@ def test_a_login_of_an_account_with_no_slot_is_asked_about_once(
 
     assert machine.stored() == before
     assert lookups.call_count == 1
+    lock.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -1726,6 +1729,13 @@ def test_a_login_not_named_by_organisation_on_both_sides_is_not_saved(
     usage_pass(machine)
 
     assert machine.stored() == before
+    if blank == "answer":  # that answer is not reused: the next one saves
+        assert config == "a" or not machine.s._login_owners
+        lookups.side_effect = profile_of
+        machine.name_in_config("d")
+        machine.later()
+        usage_pass(machine)
+        assert machine.holders(NEW) == "3"
 
 
 SETUP_TOKEN = json.dumps({"claudeAiOauth": {"accessToken": "at-c-setup"}})
@@ -1765,7 +1775,7 @@ def test_a_failing_lookup_is_not_repeated_on_every_pass(temp_home, lookups):
     assert machine.holders(NEW) == "3"
 
 
-@pytest.mark.parametrize("why", ["busy", "unreadable", "replaced"])
+@pytest.mark.parametrize("why", ["busy", "unreadable", "replaced", "unread"])
 def test_the_tick_takes_no_slot_for_a_login_it_could_not_save(
     temp_home, lookups, monkeypatch, caplog, why
 ):
@@ -1779,6 +1789,8 @@ def test_the_tick_takes_no_slot_for_a_login_it_could_not_save(
         monkeypatch.setattr(
             machine.s, "_backup_is_ahead",
             Mock(side_effect=CredentialReadError("locked")))
+    elif why == "unread":  # the read under the locks fails
+        monkeypatch.setattr(machine.s, "_read_credentials", lambda: None)
     else:
         at_the_lock_after_the_answer(
             monkeypatch, machine, lookups,

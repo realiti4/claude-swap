@@ -7405,12 +7405,13 @@ class ClaudeAccountSwitcher:
         """Save a live login no slot is active for in the slot of the account
         the server names; that slot, or None when nothing was saved.
 
-        The profile answer is kept, and a try that saved nothing is repeated
-        after ``_UNSAVED_LOGIN_RETRY_S``. Nothing is switched.
+        A profile answer that names an organisation is kept. A try that saved
+        nothing is repeated after ``_UNSAVED_LOGIN_RETRY_S``. Nothing is
+        switched.
         """
         if (
             os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR")
-            or self._get_current_account() is None
+            or (active is None and self._get_current_account() is None)
         ):
             return None
         active = active or self._read_active_credentials()
@@ -7429,11 +7430,12 @@ class ClaudeAccountSwitcher:
         if now < self._unsaved_logins.get(fingerprint, now):
             return None
         num = None
-        profile = self._login_owners.get(fingerprint) or oauth.fetch_oauth_profile(
-            oauth.extract_access_token(live)
-        )
+        profile = self._login_owners.get(fingerprint)
+        if not (profile or {}).get("organizationUuid"):
+            profile = oauth.fetch_oauth_profile(oauth.extract_access_token(live))
         if profile:
-            self._login_owners[fingerprint] = profile
+            if profile.get("organizationUuid"):
+                self._login_owners[fingerprint] = profile
             try:
                 num = self._resync_named_slot(live, profile)
             except (LockError, CredentialReadError):
@@ -7470,6 +7472,8 @@ class ClaudeAccountSwitcher:
             for num, account in data.get("accounts", {}).items():
                 if not account.get("uuid"):
                     self._resolved_matches_slot_identity(num, profile)
+            if not fitting():
+                return None
         with FileLock(self.lock_file), claude_credentials_lock():
             fits = fitting()
             if len(fits) != 1:
@@ -7492,7 +7496,7 @@ class ClaudeAccountSwitcher:
                     stored_fp=oauth.credential_fingerprint(session)
                 ):
                     return None
-            current = self._read_credentials()
+            current = self._read_credentials() or ""
             if not (
                 self._has_oauth_token_pair(current)
                 and oauth.credential_fingerprint(current) == fingerprint
