@@ -683,8 +683,8 @@ def _quota_would_lapse(
     """Whether staying on ``current`` could leave weekly quota unspent.
 
     ``resets`` holds each account's weekly reset, ``targets`` the sooner ones
-    that can be landed on now. Staying, what is due by a target's reset waits
-    for ``current``'s, so it is compared with ``LAPSE_MARGIN`` of the burn.
+    that can be landed on now. Staying spends ``current`` first: its quota plus
+    all due by a target's reset is compared with ``LAPSE_MARGIN`` of the burn.
     """
 
     def unspent(num: str) -> float:
