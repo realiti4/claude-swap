@@ -54,7 +54,13 @@ from typing import ClassVar
 
 from claude_swap import oauth, poll_policy
 from claude_swap.exceptions import ClaudeSwitchError, LockError, TargetSlotError
-from claude_swap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
+from claude_swap.json_output import (
+    SCHEMA_VERSION,
+    USAGE_API_KEY,
+    USAGE_KEYCHAIN_UNAVAILABLE,
+    USAGE_NO_CREDENTIALS,
+    USAGE_TOKEN_EXPIRED,
+)
 from claude_swap.lines import BindingWindow, binding_window, line_room, window_line
 from claude_swap.locking import FileLock
 from claude_swap.models import AccountPolicy
@@ -305,8 +311,8 @@ class PollEvent(AutoSwitchEvent):
     # the engine compares, never to the numbers it logs.
     weekly_threshold: float | None = None
     # account number → why it is out of rotation ("disabled", "quarantined",
-    # "login-ended", "no-stored-login"), never the active account. Additive
-    # field.
+    # "login-ended", "no-stored-login", "keychain-unavailable", "api-key"),
+    # never the active account. Additive field.
     excluded: dict[str, str] = field(default_factory=dict)
 
     def _fields(self) -> dict:
@@ -693,23 +699,6 @@ def _every_account_above_threshold(
 
 def _ref(number: str, email: str) -> dict:
     return {"number": int(number), "email": email}
-
-
-def _excluded_accounts(
-    numbers: list[str],
-    *,
-    disabled: set[str],
-    quarantined: set[str],
-    ended: set[str],
-    switchable: set[str],
-) -> dict[str, str]:
-    """Why each of ``numbers`` that is out of rotation is out of it."""
-    why = {num: "no-stored-login" for num in numbers if num not in switchable}
-    # A later reason wins.
-    why |= dict.fromkeys(ended, "login-ended")
-    why |= dict.fromkeys(quarantined, "quarantined")
-    why |= dict.fromkeys(disabled, "disabled")
-    return {num: why[num] for num in numbers if num in why}
 
 
 def _headroom_by_account(
@@ -1546,14 +1535,22 @@ class AutoSwitchEngine:
         # An ended login is no target. The live one is not judged by its copy.
         # Ended logins are still polled: a poll takes over one renewed in a session.
         ended = self.switcher.ended_login_numbers()
-        switchable = self.switcher.switchable_account_numbers()
-        excluded = _excluded_accounts(
-            [num for num in headroom if num != current],
-            disabled=set(self.switcher.disabled_account_numbers()),
-            quarantined=quarantined,
-            ended=ended,
-            switchable=set(switchable),
-        )
+        # One reason each, the first of: disabled, quarantined, login ended,
+        # then what this tick's reading says. Each merge overrides those above.
+        readings = {
+            USAGE_NO_CREDENTIALS: "no-stored-login",
+            USAGE_KEYCHAIN_UNAVAILABLE: "keychain-unavailable",
+        }
+        if not settings.include_api_key_accounts:
+            readings[USAGE_API_KEY] = "api-key"
+        why = {
+            num: readings[value]
+            for num, value in usage.items()
+            if isinstance(value, str) and value in readings
+        }
+        why |= dict.fromkeys(ended, "login-ended")
+        why |= dict.fromkeys(quarantined, "quarantined")
+        why |= dict.fromkeys(self.switcher.disabled_account_numbers(), "disabled")
         quarantined |= ended - {current}
         self._emit(
             PollEvent(
@@ -1569,7 +1566,11 @@ class AutoSwitchEngine:
                     for num, entry in entries.items()
                     if usage.get(num) is None and entry.last_error
                 },
-                excluded=excluded,
+                excluded={
+                    num: why[num]
+                    for num in headroom
+                    if num in why and num != current
+                },
                 windows={
                     num: pcts
                     for num, value in usage.items()
@@ -1741,6 +1742,7 @@ class AutoSwitchEngine:
             return TickOutcome.NO_ACTION
 
         # -- candidate selection ------------------------------------------
+        switchable = self.switcher.switchable_account_numbers()
         candidates = [
             num
             for num in switchable
