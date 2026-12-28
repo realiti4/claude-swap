@@ -10153,3 +10153,153 @@ class TestEndedLoginHeldOutOfSelection:
         (temp_home / ".claude.json").unlink()
         with pytest.raises(ConfigError, match="cswap login"):
             harness.switcher.switch()
+
+
+class TestDisabledWhileInUse:
+    """`cswap disable` on the account in use: auto-switch leaves it."""
+
+    LOW = {"1": _usage(50), "2": _usage(40), "3": _usage(10)}
+
+    def _reasons(self, h) -> list[str]:
+        return [e.reason for e in h.events if isinstance(e, NoSwitchEvent)]
+
+    def _mark_api_key(self, h, num: int) -> None:
+        data = h.switcher._get_sequence_data()
+        data["accounts"][str(num)]["kind"] = "api_key"
+        h.switcher._write_json(h.switcher.sequence_file, data)
+
+    @pytest.mark.parametrize(
+        "case", ["low-usage", "in-cooldown", "unreadable-usage", "api-key"]
+    )
+    def test_it_is_left_at_the_next_check(self, harness, case):
+        usage = dict(self.LOW)
+        if case == "in-cooldown":
+            harness.engine._mutate_state(
+                lambda s: s.update(lastSwitchAt=harness.clock() - 10))
+        if case in ("unreadable-usage", "api-key"):
+            usage["1"] = None
+        if case == "api-key":
+            self._mark_api_key(harness, 1)
+        harness.switcher.set_account_disabled("1", True)
+
+        assert harness.tick_with_usage(usage) is TickOutcome.SWITCHED
+
+        assert harness.active_number() == 3
+        assert [e.trigger for e in harness.events if e.kind == "switch"] == [
+            "disabled-active"]
+
+    @pytest.mark.parametrize(
+        "when", ["after-it-was-left", "while-still-on-it", "disabled-before"]
+    )
+    def test_a_switch_by_hand_to_it_holds(self, harness, when):
+        num = "2" if when == "disabled-before" else "1"
+        harness.switcher.set_account_disabled(num, True)
+        if when == "after-it-was-left":
+            harness.tick_with_usage(self.LOW)
+            assert harness.active_number() == 3
+        harness.switcher.switch_to(num, json_output=True)
+        harness.events.clear()
+
+        for _ in range(2):
+            assert harness.tick_with_usage(self.LOW) is TickOutcome.NO_ACTION
+            harness.clock.advance(1000)
+
+        assert harness.active_number() == int(num)
+        assert self._reasons(harness) == ["below-threshold"] * 2
+
+    @pytest.mark.parametrize(
+        "act, stays_on",
+        [("enable", 1), ("switch-to-it", 1), ("switch-elsewhere", 2),
+         ("switch-to-the-target-and-disable-it", 3)],
+    )
+    def test_a_change_made_during_the_check_is_obeyed(
+        self, harness, act, stays_on
+    ):
+        switcher = harness.switcher
+        switcher.set_account_disabled("1", True)
+
+        def change():
+            if act == "enable":
+                switcher.set_account_disabled("1", False)
+                return
+            switcher.switch_to(str(stays_on), json_output=True)
+            if stays_on == 3:
+                switcher.set_account_disabled("3", True)
+
+        entries = {
+            n: _entry_for(v, harness.clock.now) for n, v in self.LOW.items()}
+        pending = [change]
+
+        # While usage is read; for the target, once it has been chosen.
+        def read(fetch=None, **kwargs):
+            if fetch and stays_on != 3 and pending:
+                pending.pop()()
+            return entries
+
+        def freshen(number, email):
+            if pending:
+                pending.pop()()
+            return "ok"
+
+        with patch.object(
+            switcher, "usage_entries_by_account", side_effect=read
+        ), patch.object(harness.engine, "_freshen_target", side_effect=freshen):
+            outcome = harness.engine.tick()
+
+        assert outcome is TickOutcome.NO_ACTION
+        assert harness.active_number() == stays_on
+        assert self._reasons(harness) == ["active-kept"]
+        assert "lastSwitchAt" not in harness.state()
+        assert switcher.was_disabled_in_use("3") is (stays_on == 3)
+
+    def test_with_no_peer_to_go_to_it_stays_and_says_why(self, harness):
+        harness.switcher.set_account_disabled("1", True)
+
+        outcome = harness.tick_with_usage(
+            {"1": _usage(50), "2": _usage(100), "3": _usage(100)})
+
+        assert outcome is TickOutcome.BLOCKED
+        assert "all-exhausted" in harness.kinds()
+        assert harness.active_number() == 1
+
+    def test_candidates_are_read_before_the_choice(self, harness):
+        harness.switcher.set_account_disabled("1", True)
+        entries = {
+            n: _entry_for(v, harness.clock.now) for n, v in self.LOW.items()}
+
+        with patch.object(
+            harness.switcher, "usage_entries_by_account", return_value=entries
+        ) as read:
+            assert harness.engine.tick() is TickOutcome.SWITCHED
+
+        assert any("3" in (c.kwargs.get("fetch") or ()) for c in read.call_args_list)
+
+    def test_the_target_is_ranked_as_an_escape(self, temp_home):
+        h = EngineHarness(temp_home, strategy="consume-first")
+        for num in (1, 2, 3):
+            h.seed(num, f"{num}@example.com")
+        h.make_live("1@example.com", 1)
+        h.switcher.set_account_disabled("1", True)
+
+        h.tick_with_usage({
+            "1": _usage7(20, 20, _R_LATEST),
+            "2": _usage7(99, 10, _R_SOON),     # resets first, 1 point left
+            "3": _usage7(1, 10, _R_LATER),
+        })
+
+        assert h.active_number() == 3
+
+    def test_enabled_again_it_is_not_barred_as_the_account_just_left(
+        self, harness
+    ):
+        harness.switcher.set_account_disabled("1", True)
+        # Unreadable when left, so the departure has nothing to compare with.
+        harness.tick_with_usage({"1": None, "2": _usage(95), "3": _usage(10)})
+        assert harness.active_number() == 3
+        harness.switcher.set_account_disabled("1", False)
+        harness.clock.advance(10_000)
+
+        harness.tick_with_usage(
+            {"1": _usage(80), "2": _usage(99), "3": _usage(91)})
+
+        assert harness.active_number() == 1

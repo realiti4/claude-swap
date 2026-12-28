@@ -369,7 +369,7 @@ class PollEvent(AutoSwitchEvent):
 class SwitchEvent(AutoSwitchEvent):
     kind: ClassVar[str] = "switch"
     # "proactive" | "at-limit" | "failover" | "consume-first" | "priority"
-    # | "active-stale"
+    # | "active-stale" | "disabled-active"
     trigger: str
     from_ref: dict | None
     to_ref: dict | None
@@ -1502,11 +1502,14 @@ class AutoSwitchEngine:
         # Cadence follows the same snapshot, and does so BEFORE collection is
         # planned below — see `_refresh_poll_policy_inputs`.
         self._refresh_poll_policy_inputs(thresholds)
+        # Read once, so the collection and the decision agree on it.
+        disabled_in_use = self.switcher.was_disabled_in_use(current)
         entries, usage, headroom = self._collect_scheduled_usage(
             current,
             quarantined,
             threshold=thresholds[current],
             weekly_threshold=settings.weekly_threshold,
+            disabled_in_use=disabled_in_use,
         )
         # An ended login is no target. The live one is not judged by its copy.
         # Ended logins are still polled: a poll takes over one renewed in a session.
@@ -1538,9 +1541,12 @@ class AutoSwitchEngine:
         if not self._model_check_done:
             self._check_model_names(quarantined, usage)
 
+        # The setting is about API-key accounts as targets; a disabled one
+        # is still left.
         if (
             self.switcher.account_kind_for(current) == "api_key"
             and not settings.include_api_key_accounts
+            and not disabled_in_use
         ):
             self._emit(
                 NoSwitchEvent(
@@ -1566,7 +1572,13 @@ class AutoSwitchEngine:
                 else (100.0 - active_headroom) < thresholds[current]
             )
         active_entry = entries.get(current)
-        if (active_headroom is None or below) and _active_reading_blind(
+        if disabled_in_use:
+            # Ahead of the usage branches: it is left whatever its usage reads,
+            # readable or not, and as an escape, with no cooldown.
+            self._unhealthy_ticks = 0
+            self._idle_hold_since = None
+            trigger = "disabled-active"
+        elif (active_headroom is None or below) and _active_reading_blind(
             active_entry, self.clock()
         ):
             # A reading at or over its line never comes here: a crossing the
@@ -2436,6 +2448,9 @@ class AutoSwitchEngine:
         # two-null inference for it (unchanged behaviour for pre-upgrade
         # state).
         left_trigger = state.get("leftTrigger")
+        if left_trigger == "disabled-active":
+            # A candidate again means the user enabled it: nothing to bar.
+            return True
         if left_trigger == "active-stale" and entries is not None:
             # Left because a 429 kept it from being read. Until a refresh of
             # it succeeds, the number it shows is the one that was not
@@ -2791,7 +2806,7 @@ class AutoSwitchEngine:
         over_by_account = {
             num: (b.over if b is not None else None) for num, b in bindings.items()
         }
-        if trigger in ("at-limit", "failover"):
+        if trigger in ("at-limit", "failover", "disabled-active"):
             all_above = _every_candidate_above_threshold(
                 oauth_candidates, over_by_account
             )
@@ -2910,7 +2925,7 @@ class AutoSwitchEngine:
                 key = (tight, reset_ts if reset_ts is not None else float("inf"), -lh)
             else:
                 key = (-lh,)
-            if trigger in ("at-limit", "failover") and not all_above:
+            if trigger in ("at-limit", "failover", "disabled-active") and not all_above:
                 # Escapes skip the landing gate on purpose (any account with
                 # real headroom beats a dead one) but must still prefer a target
                 # that can keep working, and one below its lines first: ranking
@@ -2944,6 +2959,7 @@ class AutoSwitchEngine:
         *,
         threshold: float | None = None,
         weekly_threshold: float | None = None,
+        disabled_in_use: bool = False,
     ) -> tuple[dict, dict[str, dict | str | None], dict[str, float | None]]:
         """Two-phase usage collection with a due-only baseline.
 
@@ -2959,7 +2975,8 @@ class AutoSwitchEngine:
         of its own switch line, or active usage unknown (failover must not run
         on stale candidate data). Not while the active account is blind below its
         lines (``_active_reading_blind``): its reading cannot move, and the
-        tick reads the landings itself once it may leave.
+        tick reads the landings itself once it may leave. An active account to
+        be left for being disabled always escalates.
         At-limit, proactive, and ordinary unknown-usage failover selection
         never runs on the pre-escalation snapshot — those triggers imply the
         escalation condition (the deliberate exception: an owned-and-expired
@@ -3094,9 +3111,15 @@ class AutoSwitchEngine:
             pct >= window_line(label, threshold, weekly_threshold)
             for label, pct, _ in active_windows
         )
-        escalate = bool(candidates) and not waiting_blind and (
-            (active_headroom is None and active_value != USAGE_TOKEN_EXPIRED)
-            or (active_headroom is not None and near_a_line)
+        escalate = bool(candidates) and (
+            disabled_in_use
+            or (
+                not waiting_blind
+                and (
+                    (active_headroom is None and active_value != USAGE_TOKEN_EXPIRED)
+                    or (active_headroom is not None and near_a_line)
+                )
+            )
         )
         if escalate:
             escalation_fetch = {current, *candidates}
@@ -3159,6 +3182,22 @@ class AutoSwitchEngine:
                 and self._in_cooldown(state)
             ):
                 self._emit(NoSwitchEvent(reason="cooldown"))
+                return TickOutcome.NO_ACTION
+
+            # The tick read usage for seconds: the user may have enabled the
+            # account or switched by hand since. A target that is marked is in
+            # use already, and switching to it would drop the mark.
+            if self.switcher.was_disabled_in_use(number) or (
+                trigger == "disabled-active"
+                and not self.switcher.was_disabled_in_use(
+                    self.switcher.current_account_number()
+                )
+            ):
+                self._emit(
+                    NoSwitchEvent(
+                        reason="active-kept", detail="changed during this check"
+                    )
+                )
                 return TickOutcome.NO_ACTION
 
             # Recheck `cswap run` sessions under the state lock: one may have
