@@ -5148,7 +5148,8 @@ class ClaudeAccountSwitcher:
         self._refuse_session_shell()
         self._setup_directories()
         self._init_sequence_file()
-        self._migrate_org_fields()
+        with FileLock(self.lock_file):
+            self._migrate_org_fields()
 
         if alias is not None:
             try:
@@ -5164,73 +5165,16 @@ class ClaudeAccountSwitcher:
             identity, asked = self._ask_whose_login()
         current_email, current_org_uuid, current_account_uuid = identity
 
-        # When no slot specified and account already exists, refresh credentials in place
-        if slot is None and self._account_exists(current_email, current_org_uuid):
-            seq = self._get_sequence_data()
-            account_num = self._find_account_slot(seq, current_email, current_org_uuid)
-            matched_org_name = seq["accounts"][account_num].get("organizationName", "") if account_num else ""
-
-            if alias is not None:
-                conflict = self._alias_in_use(alias, exclude_num=account_num)
-                if conflict is not None:
-                    raise ValidationError(
-                        f"Alias '{alias}' is already used by account {conflict}"
-                    )
-
-            current_creds = self._read_capture_credentials()
-            if current_creds is None:
-                raise CredentialReadError("Failed to read credentials for current account")
-            if not current_creds:
-                raise CredentialReadError("No credentials found for current account")
-            self._reject_live_api_key_capture(current_creds)
-            current_creds = asked or self._reject_foreign_credential_capture(
-                current_creds, current_email, current_org_uuid,
-                current_account_uuid,
-            )
-            self._reject_credential_drift_since_verify(current_creds)
-
-            current_config = self._read_config_for_add(identity, asked)
-
-            # THE TRIPLE THAT WAS READ, never a rebuild from the unpacked
-            # names. A sibling change overwrites two of them with an un-spliced
-            # email and org while leaving the third literal, and the mix
-            # describes no real account -- so the guard would compare it against
-            # what the file says, never match, and refuse every time instead of
-            # only on a race.
-            self._reject_identity_drift_since_verify(identity, current_config)
-
-            self._write_account_credentials(account_num, current_email, current_creds)
-            self._write_account_config(account_num, current_email, current_config)
-            self._usage_store.clear_dead_token(
-                [account_num], {account_num: (current_email, current_org_uuid)}
-            )
-
-            if alias is not None:
-                seq["accounts"][account_num]["alias"] = alias
-
-            seq["activeAccountNumber"] = int(account_num)
-            seq["lastUpdated"] = get_timestamp()
-            self._write_json(self.sequence_file, seq)
-
-            tag = self._get_display_tag(current_email, matched_org_name, current_org_uuid)
-            self._logger.info(f"Updated credentials for account {account_num}: {current_email}")
-            print(
-                f"{accent('Updated credentials')} for Account {account_num} "
-                f"({current_email} {muted(f'[{tag}]')})."
-            )
-            print(dimmed("To add a different account, run: cswap login"))
-            return
-
-        # Determine slot number and collect confirmation decisions
-        # (no destructive operations until new account is verified readable)
-        displace_slot = None  # slot to clean up (occupied by different account)
+        # Ask before anything is written. The locked part reads the list again
+        # and refuses when a slot the question was about has changed.
+        listed = None  # the list the --slot question was made from
         migrate_from = None   # old slot to clean up (same account, different slot)
 
         if slot is not None:
             if slot < 1:
                 raise ConfigError("Slot number must be >= 1")
             account_num = str(slot)
-            data = self._get_sequence_data()
+            data = listed = self._get_sequence_data()
 
             # Find if current account already exists in a different slot
             if self._account_exists(current_email, current_org_uuid):
@@ -5257,11 +5201,6 @@ class ClaudeAccountSwitcher:
                     warning(f"Slot {slot} already occupied")
                     print(
                         f"{existing_email} {muted(f'[{existing_tag}]')}"
-                    )
-                    displace_slot = (
-                        account_num,
-                        existing_email,
-                        existing.get("organizationUuid", "") or "",
                     )
 
             # One prompt for everything this add removes. It names the account
@@ -5317,17 +5256,9 @@ class ClaudeAccountSwitcher:
                 if answer not in ("y", "yes"):
                     print(dimmed("Cancelled"))
                     return
-        else:
-            account_num = str(self._get_next_account_number())
 
-        if alias is not None:
-            conflict = self._alias_in_use(alias, exclude_num=account_num)
-            if conflict is not None:
-                raise ValidationError(
-                    f"Alias '{alias}' is already used by account {conflict}"
-                )
-
-        # Read new account credentials BEFORE any destructive operations
+        # Read the live login before the lock: the ownership check asks the
+        # network.
         current_creds = self._read_capture_credentials()
         if current_creds is None:
             raise CredentialReadError("Failed to read credentials for current account")
@@ -5337,10 +5268,42 @@ class ClaudeAccountSwitcher:
         current_creds = asked or self._reject_foreign_credential_capture(
             current_creds, current_email, current_org_uuid, current_account_uuid
         )
+
+        with FileLock(self.lock_file):
+            self._add_account_locked(
+                slot, alias, identity, current_creds, asked, listed
+            )
+
+    def _add_account_locked(
+        self,
+        slot: int | None,
+        alias: str | None,
+        identity: tuple[str, str, str],
+        current_creds: str,
+        asked: str | None,
+        listed: dict | None,
+    ) -> None:
+        """Rest of :meth:`add_account`; the caller holds ``self.lock_file``.
+
+        ``identity`` and ``current_creds`` are the live login as verified, and
+        ``asked`` is the credential the server was asked about, or None.
+        ``listed`` is the account list the ``--slot`` question was made from;
+        without ``--slot`` it is None and the slot is chosen here.
+        """
+        current_email, current_org_uuid, _ = identity
+
+        # AFTER the reads, because they license those bytes, and under the
+        # lock, because a switch can land before it is taken.
         self._reject_credential_drift_since_verify(current_creds)
 
         current_config = self._read_config_for_add(identity, asked)
 
+        # THE TRIPLE THAT WAS READ, never a rebuild from the unpacked
+        # names. A sibling change overwrites two of them with an un-spliced
+        # email and org while leaving the third literal, and the mix
+        # describes no real account -- so the guard would compare it against
+        # what the file says, never match, and refuse every time instead of
+        # only on a race.
         self._reject_identity_drift_since_verify(identity, current_config)
 
         oauth_data = json.loads(current_config)["oauthAccount"]
@@ -5348,13 +5311,78 @@ class ClaudeAccountSwitcher:
         organization_uuid = oauth_data.get("organizationUuid", "") or ""
         organization_name = oauth_data.get("organizationName", "") or ""
 
+        fresh = self._sequence_data_still_there()
+        held = self._find_account_slot(fresh, current_email, current_org_uuid)
+
+        # When no slot specified and account already exists, refresh credentials in place
+        if slot is None and held is not None:
+            account_num = held
+            matched_org_name = fresh["accounts"][account_num].get("organizationName", "")
+
+            if alias is not None:
+                conflict = self._alias_in_use(alias, exclude_num=account_num)
+                if conflict is not None:
+                    raise ValidationError(
+                        f"Alias '{alias}' is already used by account {conflict}"
+                    )
+
+            self._write_account_credentials(account_num, current_email, current_creds)
+            self._write_account_config(account_num, current_email, current_config)
+            self._usage_store.clear_dead_token(
+                [account_num], {account_num: (current_email, current_org_uuid)}
+            )
+
+            if alias is not None:
+                fresh["accounts"][account_num]["alias"] = alias
+
+            fresh["activeAccountNumber"] = int(account_num)
+            fresh["lastUpdated"] = get_timestamp()
+            self._write_json(self.sequence_file, fresh)
+
+            tag = self._get_display_tag(current_email, matched_org_name, current_org_uuid)
+            self._logger.info(f"Updated credentials for account {account_num}: {current_email}")
+            print(
+                f"{accent('Updated credentials')} for Account {account_num} "
+                f"({current_email} {muted(f'[{tag}]')})."
+            )
+            print(dimmed("To add a different account, run: cswap login"))
+            return
+
+        displace_slot = None  # slot to clean up (occupied by different account)
+        migrate_from = None   # old slot to clean up (same account, different slot)
+
+        if slot is None:
+            account_num = str(self._get_next_account_number())
+        else:
+            account_num = str(slot)
+            migrate_from = held if held != account_num else None
+            existing = fresh["accounts"].get(account_num)
+            if existing and not (
+                existing.get("email") == current_email
+                and existing.get("organizationUuid", "") == current_org_uuid
+            ):
+                displace_slot = (
+                    account_num,
+                    existing.get("email", "unknown"),
+                    existing.get("organizationUuid", "") or "",
+                )
+
+        if alias is not None:
+            conflict = self._alias_in_use(alias, exclude_num=account_num)
+            if conflict is not None:
+                raise ValidationError(
+                    f"Alias '{alias}' is already used by account {conflict}"
+                )
+
         # Another terminal can reassign a slot, or change its settings, while
         # the question is open.
         carried: dict = {}
         if slot is not None:
-            fresh = self._get_sequence_data()
-            for num in filter(None, (account_num, migrate_from)):
-                self._reject_changed_slot(num, data, fresh)
+            listed_in = self._find_account_slot(
+                listed, current_email, current_org_uuid
+            )
+            for num in filter(None, (listed_in, account_num, migrate_from)):
+                self._reject_changed_slot(num, listed, fresh)
 
             # Capture the settings the user put on the slot before the
             # destructive cleanup below deletes the old record (same account
@@ -7636,6 +7664,10 @@ class ClaudeAccountSwitcher:
                 # waiting on, and it stays decision-trusted, so there is no
                 # gap to idle-hold over. The fetch path refreshes the token
                 # once the hold lapses.
+                continue
+            if entries[num].last_error == poll_policy.NO_PLAN_ERROR:
+                # A day is too long to idle-hold: the row reads like any
+                # failing one, so the engine can leave the account.
                 continue
             active_oauth = oauth.extract_oauth_data(info[5])
             if active_oauth and oauth.is_oauth_token_expired(

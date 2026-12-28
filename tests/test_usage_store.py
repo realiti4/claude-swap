@@ -2027,3 +2027,26 @@ class TestAdopt:
         store.adopt({"2": (USAGE, 0.0)}, IDENT)
         row = json.loads(store.path.read_text(encoding="utf-8"))["accounts"]["2"]
         assert (row["email"], row["organizationUuid"]) == IDENT["2"]
+
+
+def test_a_no_plan_answer_backs_off_for_a_day(store, clock):
+    no_plan = {"1": FetchRecord(error="oauth_not_allowed_for_organization")}
+    store.record(no_plan, IDENT)
+    # The replan a switch does, to ask at once, does not beat the backoff.
+    store.set_poll_plan({"1": (clock.now, 15.0)}, IDENT)
+    clock.advance(86_400 - 1)
+    assert store.reserve(["1"], IDENT, respect_plans=True) == {}
+    assert store.reserve(["1"], IDENT, respect_plans=False) == {}
+    clock.advance(1)
+    assert set(store.reserve(["1"], IDENT, respect_plans=True)) == {"1"}
+    clock.advance(CLAIM_TTL_S + 1)
+    claims = store.reserve(["1"], IDENT, respect_plans=False)
+    assert set(claims) == {"1"}
+    # A 429 at the daily check waits like any other 429.
+    store.record({"1": FetchRecord(error="http-429")}, IDENT, claims)
+    entry = store.entries(IDENT)["1"]
+    assert entry.last_error == "http-429"
+    assert entry.backoff_until <= clock.now + BACKOFF_CAP_S
+    store.record(no_plan, IDENT)
+    store.clear_dead_token(["1"], IDENT)  # a new login
+    assert set(store.reserve(["1"], IDENT, respect_plans=True)) == {"1"}
