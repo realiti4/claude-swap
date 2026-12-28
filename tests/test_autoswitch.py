@@ -10274,18 +10274,28 @@ class TestDisabledWhileInUse:
 
         assert any("3" in (c.kwargs.get("fetch") or ()) for c in read.call_args_list)
 
-    def test_the_target_is_ranked_as_an_escape(self, temp_home):
-        h = EngineHarness(temp_home, strategy="consume-first")
+    @pytest.mark.parametrize(
+        "strategy, lines, two, three",
+        [
+            # Slot 2 resets first and has 1 point left.
+            ("consume-first", {}, _usage7(99, 10, _R_SOON),
+             _usage7(1, 10, _R_LATER)),
+            # Both over their lines: 3 has more room, 2 the higher line.
+            ("best", {"2": 95, "3": 80}, _usage(96), _usage(85)),
+        ],
+    )
+    def test_the_target_is_ranked_as_an_escape(
+        self, temp_home, strategy, lines, two, three
+    ):
+        h = EngineHarness(temp_home, strategy=strategy)
         for num in (1, 2, 3):
             h.seed(num, f"{num}@example.com")
         h.make_live("1@example.com", 1)
+        for num, line in lines.items():
+            h.switcher.set_account_threshold(num, line)
         h.switcher.set_account_disabled("1", True)
 
-        h.tick_with_usage({
-            "1": _usage7(20, 20, _R_LATEST),
-            "2": _usage7(99, 10, _R_SOON),     # resets first, 1 point left
-            "3": _usage7(1, 10, _R_LATER),
-        })
+        h.tick_with_usage({"1": _usage(20), "2": two, "3": three})
 
         assert h.active_number() == 3
 
