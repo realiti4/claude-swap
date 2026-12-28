@@ -3494,8 +3494,8 @@ class ClaudeAccountSwitcher:
                 if unmarked:
                     self._logger.error(
                         "Account %s's session profile could not be marked "
-                        "stale; it may stay reusable on a spent grant if the "
-                        "persist fails.", account_num, exc_info=fault,
+                        "stale; it may be reused on a spent grant.",
+                        account_num, exc_info=fault,
                     )
         if stashed_reason in _DEMOTING_STASH_REASONS:
             # The successor is parked, not persisted: the slot still holds the
