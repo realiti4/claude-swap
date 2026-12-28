@@ -42,6 +42,10 @@ class TargetSlotError(SwitchError):
     login: auto-switch passes over the slot and tries the next."""
 
 
+class ActiveAccountChangedError(SwitchError):
+    """The account in use is not the one the caller's decision was about."""
+
+
 class SessionError(ClaudeSwitchError):
     """Error setting up or launching a session-mode profile."""
 

@@ -53,7 +53,12 @@ from pathlib import Path
 from typing import ClassVar
 
 from claude_swap import oauth, poll_policy
-from claude_swap.exceptions import ClaudeSwitchError, LockError, TargetSlotError
+from claude_swap.exceptions import (
+    ActiveAccountChangedError,
+    ClaudeSwitchError,
+    LockError,
+    TargetSlotError,
+)
 from claude_swap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
 from claude_swap.lines import BindingWindow, binding_window, line_room, window_line
 from claude_swap.locking import FileLock
@@ -3174,22 +3179,21 @@ class AutoSwitchEngine:
                 )
                 return TickOutcome.NO_ACTION
 
-            # The decision is about `decided_for`. A switch or login made
-            # while the usage reads and the refresh ran stands.
-            if self.switcher.current_account_number() != decided_for:
-                self._emit(
-                    NoSwitchEvent(
-                        reason="active-changed",
-                        detail="the active account changed while this check ran",
-                    )
-                )
-                return TickOutcome.NO_ACTION
-
             # Last check, under the state lock, so another engine cannot
             # switch between it and ours.
             if self._stop.is_set():
                 raise _EngineStopped()
-            result = self.switcher.switch_to(number, json_output=True)
+            # The decision is about `decided_for`. A switch or login made
+            # while this check ran stands.
+            try:
+                result = self.switcher.switch_to(
+                    number, json_output=True, expected_active=decided_for
+                )
+            except ActiveAccountChangedError as exc:
+                self._emit(
+                    NoSwitchEvent(reason="active-changed", detail=str(exc))
+                )
+                return TickOutcome.NO_ACTION
             if not result or not result.get("switched"):
                 self._emit(
                     NoSwitchEvent(
