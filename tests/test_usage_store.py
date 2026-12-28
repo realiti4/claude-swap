@@ -963,10 +963,21 @@ class TestRelocate:
         entries = store.entries(swapped)
         assert entries["1"].claimed(clock.now) and entries["2"].claimed(clock.now)
 
-    def test_an_account_row_already_under_its_number_stays(self, store):
+    def test_of_an_accounts_two_rows_the_last_touched_stays(self, store, clock):
+        moved = {"3": IDENT["1"]}
+        # A claim just taken under the new number beats the older reading.
         store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
-        store.relocate("5", "1", {"1": IDENT["1"]})
-        assert store.entries(IDENT)["1"].last_good == USAGE
+        clock.advance(1)
+        store.reserve(["3"], moved, respect_plans=False)
+        store.relocate("1", "3", moved)
+        entry = store.entries(moved)["3"]
+        assert entry.claimed(clock.now) and entry.last_good is None
+        # A reading that reaches the old number later beats the new one's row.
+        # Adopted, it moves ``fetchedAt`` alone.
+        clock.advance(1)
+        store.adopt({"1": (USAGE, 0.0)}, IDENT)
+        store.relocate("1", "3", moved)
+        assert store.entries(moved)["3"].last_good == USAGE
 
 
 class TestClaims:

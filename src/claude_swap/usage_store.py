@@ -904,7 +904,7 @@ class UsageStore:
     a row whose stored identity differs is invisible to reads and replaced on
     write, so slot reuse never serves the previous account's usage. Rows for
     slots outside the map are left alone (callers like ``--status`` operate
-    on a single slot).
+    on a single slot). ``relocate`` also empties the number an account leaves.
     """
 
     def __init__(self, cache_dir: Path, clock: Callable[[], float] = time.time):
@@ -1065,23 +1065,25 @@ class UsageStore:
     def relocate(
         self, old: str, new: str, identities: dict[str, Identity]
     ) -> None:
-        """Bring renumbered accounts' rows (reading, poll plan, backoff and
-        attempts) to their numbers, ``old`` or ``new``. ``identities`` is the
-        map after the renumber. A number that holds no row of its account
-        takes the other number's row, if that one is the account's."""
+        """Take the rows of ``old`` and ``new`` out, then give each number of
+        ``identities`` (the map after the renumber) its account's row (reading,
+        poll plan, backoff, attempts): of two, the one last attempted or read."""
+
+        def touched(row: dict) -> float:
+            return max(
+                _num_or_none(row.get("fetchedAt")) or 0.0,
+                _num_or_none(row.get("lastAttemptAt")) or 0.0,
+            )
+
         with self._lock():
             rows = self._read_rows()
-            sources = {
-                num: source
-                for num, source in ((old, new), (new, old))
-                if num in identities
-                and not self._matches(rows.get(num), identities[num])
-                and self._matches(rows.get(source), identities[num])
-            }
-            if not sources:
+            taken = [rows.pop(num) for num in (old, new) if num in rows]
+            if not taken:
                 return
-            # Every source is taken out before any is put in: a swap crosses.
-            rows.update({num: rows.pop(source) for num, source in sources.items()})
+            for num, identity in identities.items():
+                own = [row for row in taken if self._matches(row, identity)]
+                if own:
+                    rows[num] = max(own, key=touched)
             self._write_rows(rows)
 
     def claim(
