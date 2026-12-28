@@ -4214,9 +4214,9 @@ class ClaudeAccountSwitcher:
                 "not be adopted into the backup: the profile's identity file "
                 "(.claude.json) could not be read, or a Claude instance started "
                 "against it just now. Going on would carry a "
-                "consumed generation and lose the fresh one. Exit any session "
-                f"in the profile, run 'cswap login {account_num}', then retry "
-                f"{action}."
+                "consumed generation and lose the fresh one. Re-login inside "
+                f"the profile ('cswap run {account_num}', then /login) so its "
+                f"identity is rewritten, then retry {action}."
             )
 
     def _delete_session_profile(self, account_num: str, email: str) -> None:
@@ -10610,9 +10610,9 @@ class ClaudeAccountSwitcher:
                         "be read, or a Claude instance started against it just "
                         "now. The backup is a consumed generation, and "
                         "activating it would fail with invalid_grant on its "
-                        "first refresh. Exit any session in the profile, run "
-                        f"'cswap login {target_account}', then switch again, or "
-                        "switch to another account."
+                        "first refresh. Re-login inside the profile "
+                        f"('cswap run {target_account}', then /login) so its "
+                        "identity is rewritten, or switch to another account."
                     )
 
         # Pre-lock identity resolution (may hit the network — must happen

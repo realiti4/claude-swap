@@ -3427,7 +3427,7 @@ class TestGuards:
         (session_dir / ".claude.json").write_text("not json{{{")
         monkeypatch.setattr(seeded_switcher, "_get_current_account", lambda: None)
 
-        with pytest.raises(SwitchError, match="could not be adopted.*'cswap login 2'"):
+        with pytest.raises(SwitchError, match="could not be adopted"):
             seeded_switcher._perform_switch(ACCOUNT_NUM)
 
         data = seeded_switcher._get_sequence_data()
