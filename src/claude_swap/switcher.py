@@ -14,7 +14,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 from claude_swap import macos_keychain
 
@@ -2622,6 +2622,12 @@ class ClaudeAccountSwitcher:
         record = data.get("accounts", {}).get(str(account_num))
         return bool(record and record.get("disabled"))
 
+    @staticmethod
+    def _disabled_in_use_from_data(data: dict, account_num: str | None) -> bool:
+        """:meth:`was_disabled_in_use` on already-loaded data."""
+        record = data.get("accounts", {}).get(str(account_num)) or {}
+        return bool(record.get("disabled") and record.get("disabledInUse"))
+
     #: The fields a user puts on a managed slot, as opposed to the identity
     #: and provenance fields (email, uuid, org, added, kind) that a re-login
     #: rewrites from the new credential. ``add_account`` and
@@ -2712,11 +2718,13 @@ class ClaudeAccountSwitcher:
         """Whether a slot was disabled while in use and not switched to since,
         so that auto-switch is to leave it."""
         data = self._get_sequence_data() or {}
-        record = data.get("accounts", {}).get(str(account_num)) or {}
-        return bool(record.get("disabled") and record.get("disabledInUse"))
+        return self._disabled_in_use_from_data(data, account_num)
 
     def _drop_disabled_in_use(self, account_num: str) -> None:
         """Keep the account in use: a switch to it by hand was asked for."""
+        # Looked at first without the lock: with no mark, a no-op takes none.
+        if not self.was_disabled_in_use(account_num):
+            return
         with FileLock(self.lock_file):
             data = self._get_sequence_data() or {}
             record = data.get("accounts", {}).get(account_num) or {}
@@ -2925,8 +2933,9 @@ class ClaudeAccountSwitcher:
                 "if another account can take over."
             ))
             print(dimmed(
-                f"  To stay on it: cswap switch {account_num}. Without "
-                "auto-switch it stays until you switch away."
+                f"  To go on using it: cswap switch {account_num}, then only the "
+                "usual rules move off it. Without auto-switch it stays until "
+                "you switch away."
             ))
         elif not disabled:
             print(dimmed("  It is back in the rotation."))
@@ -9534,13 +9543,22 @@ class ClaudeAccountSwitcher:
         )
 
     def switch_to(
-        self, identifier: str, json_output: bool = False, force: bool = False
+        self,
+        identifier: str,
+        json_output: bool = False,
+        force: bool = False,
+        proceed_if: Callable[[dict], bool] | None = None,
     ) -> dict | None:
         """Switch to specific account.
 
         ``force`` activates the target's stored credentials directly, skipping
         both the already-active no-op guard and the backup-current step —
         the recovery path for a live login gone stale (e.g. after --import).
+
+        ``proceed_if`` is for a switch nobody asked for by hand. It gets the
+        account list as read under the lock, and False cancels the switch:
+        nothing is switched and the result is None. Such a caller also leaves
+        ``disabledInUse`` alone when the target is already in use.
         """
         if not self.sequence_file.exists():
             raise ConfigError("No accounts are managed yet")
@@ -9635,7 +9653,8 @@ class ClaudeAccountSwitcher:
                         target_account, email
                     )
                 if cur_slot == target_account and action != "reconcile":
-                    self._drop_disabled_in_use(target_account)
+                    if proceed_if is None:
+                        self._drop_disabled_in_use(target_account)
                     ref = account_ref(int(target_account), email)
                     if not json_output:
                         print(
@@ -9660,7 +9679,10 @@ class ClaudeAccountSwitcher:
             emit_output=not json_output,
             force_activate=force,
             provenance=provenance,
+            proceed_if=proceed_if,
         )
+        if op is None:
+            return None
         result = self._switch_result_from_op(op, "direct") if json_output else None
         # A forced self-activation really rewrote the live credentials from the
         # stored backup — "already-active" would misdescribe that mutation.
@@ -10512,7 +10534,8 @@ class ClaudeAccountSwitcher:
         emit_output: bool = True,
         force_activate: bool = False,
         provenance: dict | None = None,
-    ) -> dict:
+        proceed_if: Callable[[dict], bool] | None = None,
+    ) -> dict | None:
         """Perform the actual account switch with transaction support.
 
         Returns ``{"from": ref|None, "to": ref, "warnings": [...]}``, capturing the
@@ -10529,6 +10552,9 @@ class ClaudeAccountSwitcher:
 
         The post-switch display runs after the lock releases so that persist
         callbacks inside list_accounts() can re-acquire it.
+
+        Returns None, having switched nothing, when ``proceed_if`` says no
+        (see :meth:`switch_to`).
         """
         from claude_swap.session import scan_live_sessions, session_details
 
@@ -10633,6 +10659,9 @@ class ClaudeAccountSwitcher:
         # here is local I/O — no network while locks are held.
         with FileLock(self.lock_file), claude_credentials_lock(), claude_config_lock():
             data = self._get_sequence_data()
+            # Asked under the lock every writer of a mark holds.
+            if proceed_if is not None and not proceed_if(data):
+                return None
             # A switch ends every mark. Saved only by the write that records
             # it, so a switch that fails keeps them.
             for record in data["accounts"].values():

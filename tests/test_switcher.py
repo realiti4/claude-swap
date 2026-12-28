@@ -14752,6 +14752,7 @@ class TestSwitchRemoveGatesAcceptAlias:
             switcher.switch_to("dev")
         perform.assert_called_once_with(
             "2", emit_output=True, force_activate=False, provenance=None,
+            proceed_if=None,
         )
 
     def test_switch_to_unknown_alias_raises_account_not_found_not_validation(
@@ -15117,6 +15118,15 @@ class TestDisableEnableAccount:
 
         assert self._marked(s) == []
         assert s.is_account_disabled("1")
+
+    def test_already_on_with_no_mark_takes_no_lock(self, temp_home):
+        s = self._on_1(temp_home)
+
+        # Another holder has the lock for the whole call.
+        with FileLock(s.lock_file):
+            result = s.switch_to("1", json_output=True)
+
+        assert result["reason"] == "already-active"
 
     def test_swap_move_and_adding_again_keep_the_mark(self, temp_home):
         s = self._on_1(temp_home)

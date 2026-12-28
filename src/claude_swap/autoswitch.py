@@ -2046,6 +2046,16 @@ class AutoSwitchEngine:
             earliest = self._earliest_recovery(usage)
             if earliest is not None:
                 self._sleep_until_ts = earliest.timestamp() + RESET_SLACK_S
+            if trigger == "disabled-active" and (active_headroom or 0.0) > 0:
+                # "All accounts exhausted" would be untrue of the one in use.
+                self._emit(NoSwitchEvent(
+                    reason="no-qualifying-candidate",
+                    detail=(
+                        f"account {current} is disabled, and every account to "
+                        "go to is at its limit"
+                    ),
+                ))
+                return TickOutcome.BLOCKED
             self._emit(
                 AllExhaustedEvent(
                     earliest_reset_at=(
@@ -2109,7 +2119,7 @@ class AutoSwitchEngine:
             if self.dry_run:
                 # Dry-run stops at the decision: no token refresh, no
                 # quarantine writes — freshening is a mutation.
-                return self._perform(num, email, trigger, left_snapshot)
+                return self._perform(num, email, trigger, left_snapshot, current)
             status = self._freshen_target(num, email)
             if self._stop.is_set():
                 # Before the status branches: the last candidate has no next
@@ -2155,7 +2165,7 @@ class AutoSwitchEngine:
             if status in ("skip-live-session", "skip-live-login"):
                 continue
             try:
-                return self._perform(num, email, trigger, left_snapshot)
+                return self._perform(num, email, trigger, left_snapshot, current)
             except TargetSlotError as exc:
                 self._emit(
                     ErrorEvent(
@@ -2277,6 +2287,10 @@ class AutoSwitchEngine:
         if landed_on is not None and current is not None:
             if str(landed_on) != str(current):
                 return None
+        if state.get("leftTrigger") == "disabled-active":
+            # Left for being disabled, not for its usage: a candidate again
+            # means the user enabled it.
+            return None
         # No membership check on `oauth_candidates`: the loop compares
         # `num == no_return` while iterating that same list, so naming an
         # account that is not in it bars nothing. The check was a no-op and
@@ -2448,9 +2462,6 @@ class AutoSwitchEngine:
         # two-null inference for it (unchanged behaviour for pre-upgrade
         # state).
         left_trigger = state.get("leftTrigger")
-        if left_trigger == "disabled-active":
-            # A candidate again means the user enabled it: nothing to bar.
-            return True
         if left_trigger == "active-stale" and entries is not None:
             # Left because a 429 kept it from being read. Until a refresh of
             # it succeeds, the number it shows is the one that was not
@@ -3149,6 +3160,7 @@ class AutoSwitchEngine:
         email: str,
         trigger: str,
         left: tuple[float | None, float],
+        leaving: str,
     ) -> TickOutcome:
         if self.dry_run:
             current = self.switcher.current_account_number()
@@ -3184,22 +3196,6 @@ class AutoSwitchEngine:
                 self._emit(NoSwitchEvent(reason="cooldown"))
                 return TickOutcome.NO_ACTION
 
-            # The tick read usage for seconds: the user may have enabled the
-            # account or switched by hand since. A target that is marked is in
-            # use already, and switching to it would drop the mark.
-            if self.switcher.was_disabled_in_use(number) or (
-                trigger == "disabled-active"
-                and not self.switcher.was_disabled_in_use(
-                    self.switcher.current_account_number()
-                )
-            ):
-                self._emit(
-                    NoSwitchEvent(
-                        reason="active-kept", detail="changed during this check"
-                    )
-                )
-                return TickOutcome.NO_ACTION
-
             # Recheck `cswap run` sessions under the state lock: one may have
             # registered, or a record become unreadable, since
             # `_freshen_target` looked outside the lock.
@@ -3216,7 +3212,25 @@ class AutoSwitchEngine:
             # switch between it and ours.
             if self._stop.is_set():
                 raise _EngineStopped()
-            result = self.switcher.switch_to(number, json_output=True)
+
+            # Until the switch holds its lock the user may enable the account
+            # or switch by hand. A marked target is in use and to be left.
+            def still_wanted(data: dict) -> bool:
+                marked = self.switcher._disabled_in_use_from_data
+                return not marked(data, number) and (
+                    trigger != "disabled-active" or marked(data, leaving)
+                )
+
+            result = self.switcher.switch_to(
+                number, json_output=True, proceed_if=still_wanted
+            )
+            if result is None:
+                self._emit(
+                    NoSwitchEvent(
+                        reason="active-kept", detail="changed during this check"
+                    )
+                )
+                return TickOutcome.NO_ACTION
             if not result or not result.get("switched"):
                 self._emit(
                     NoSwitchEvent(
