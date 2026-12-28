@@ -3357,6 +3357,50 @@ class TestQuarantineLifecycle:
             self._tick_beside_2(harness, active_pct=10)
             assert profile.call_args_list[2:] == [call("sk-newer")] * 2
 
+    def test_lookup_wait_holds_across_engines(self, harness):
+        # `cswap auto --once` from a timer builds a new engine every run.
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        self._store_login(harness, "new")
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=None
+        ) as profile:
+            self._tick_beside_2(harness, active_pct=10)
+            harness.engine.stop()  # a second live engine would be demoted
+            harness.engine = harness._make_engine()
+            harness.clock.advance(599)
+            # A renewed access token under the same refresh token also waits.
+            harness.switcher._write_account_credentials(
+                "2", "b@example.com",
+                json.dumps({"claudeAiOauth": {
+                    "accessToken": "sk-renewed", "refreshToken": "rt-new",
+                    "expiresAt": 99_999_999_999_000,
+                }}),
+            )
+            self._tick_beside_2(harness, active_pct=10)
+        profile.assert_called_once_with("sk-new")
+        assert "rt-new" not in json.dumps(harness.state())
+
+    def test_entry_changed_before_the_question_is_not_asked(self, harness):
+        # Another process writes the record between this one's read and its
+        # request.
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        self._store_login(harness, "new")
+        judge = harness.engine._holds_own_login
+
+        def judge_after_another_process_wrote(*args):
+            harness.engine._mutate_state(
+                lambda s: s["quarantine"]["2"].update(at="rewritten")
+            )
+            return judge(*args)
+
+        with patch.object(
+            harness.engine, "_holds_own_login",
+            side_effect=judge_after_another_process_wrote,
+        ), patch("claude_swap.oauth.fetch_oauth_profile") as profile:
+            self._tick_beside_2(harness, active_pct=10)
+        profile.assert_not_called()
+        assert "askedAt" not in harness.state()["quarantine"]["2"]
+
     def test_failed_uuid_backfill_keeps_the_slot_out(self, harness):
         # A slot with no recorded uuid records the one the lookup names.
         self._record_slot_2(harness, uuid="")
