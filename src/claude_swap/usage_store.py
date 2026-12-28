@@ -899,12 +899,14 @@ class UsageStore:
     """The ``cache/usage.json`` table. All writes go read-modify-write under
     ``cache/.usage.lock``; reads are lock-free (writes are atomic replaces).
 
-    Every method takes the caller's current ``identities`` map (slot number →
-    ``(email, organizationUuid)``) and only ever touches rows for those slots:
-    a row whose stored identity differs is invisible to reads and replaced on
-    write, so slot reuse never serves the previous account's usage. Rows for
-    slots outside the map are left alone (callers like ``--status`` operate
-    on a single slot).
+    Every method but :meth:`relocate` takes the caller's current
+    ``identities`` map (slot number → ``(email, organizationUuid)``) and only
+    ever touches rows for those slots: a row whose stored identity differs is
+    invisible to reads and replaced on write, so slot reuse never serves the
+    previous account's usage. Rows for slots outside the map are left alone
+    (callers like ``--status`` operate on a single slot). :meth:`relocate`
+    moves rows by slot number with no identity check; the guard applies when
+    a moved row is next read.
     """
 
     def __init__(self, cache_dir: Path, clock: Callable[[], float] = time.time):

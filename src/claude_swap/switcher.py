@@ -1568,21 +1568,21 @@ class ClaudeAccountSwitcher:
         sequence records (including aliases, which belong to the account),
         the per-slot credential and config backups, membership in
         ``sequence`` (kept sorted, so rotation and ``cswap list`` order
-        follow the new numbers), ``activeAccountNumber``, and each slot's
-        session profile directory (history preserved). Directory mappings key on
-        (email, org) and are unaffected. Usage-cache rows key on the slot
-        number but carry the account identity, so a swapped row fails the
-        identity check and self-heals on the next poll. Auto-switch
-        quarantine entries also key on the slot number and are not moved,
-        but self-heal on the next pass: the stale entry fails its
-        email/fingerprint check and is released, and a dead account under
-        its new number is re-caught by freshen-before-activate.
+        follow the new numbers), ``activeAccountNumber``, each slot's session
+        profile directory (history preserved), and each account's usage row
+        (last reading, poll plan and backoff). Directory mappings key on
+        (email, org) and are unaffected. Auto-switch quarantine entries also
+        key on the slot number and are not moved, but self-heal on the next
+        pass: the stale entry fails its email/fingerprint check and is
+        released, and a dead account under its new number is re-caught by
+        freshen-before-activate.
 
         The whole resolve-validate-mutate span runs under the account lock
         (like switch and the usage-refresh persist). The ``sequence.json``
         write is the commit point: a failure before it rolls both slots back
         (via durable staged copies when the backup keys overlap), and after
-        it only best-effort cleanup of stale keys remains.
+        it only best-effort work remains: cleanup of stale keys, then the
+        usage row move.
 
         Returns the two resolved slot numbers ``(first_num, second_num)``.
         """
@@ -1799,8 +1799,6 @@ class ClaudeAccountSwitcher:
             )
             raise
 
-        self._move_usage_row(num_a, num_b)
-
         # Post-commit cleanup, all best-effort: the records already reference
         # the new keys only. A failure here leaks a stale file, never a wrong
         # read — logged loudly because a stale key under a freed slot would
@@ -1824,6 +1822,9 @@ class ClaudeAccountSwitcher:
         if creds_b:
             self._store.delete_previous_backup(num_a, email_b)
         self._discard_staging(staging)
+        # After the cleanup: this can wait for the usage lock, and an interrupt
+        # during that wait must leave no old copy behind.
+        self._move_usage_row(num_a, num_b)
 
         self._logger.info(
             f"Swapped slots: {num_a} ({email_a}) <-> {num_b} ({email_b})"
@@ -2166,14 +2167,14 @@ class ClaudeAccountSwitcher:
 
         The caller holds ``self.lock_file``. The one-way counterpart of
         :meth:`_swap_accounts_locked`: everything keyed by the slot number
-        (credential and config backups, session profile, membership in
-        ``sequence`` — kept sorted — and ``activeAccountNumber``) follows the
-        account to its new number, and ``num_src`` is left empty. The caller
-        checks ``target`` is unoccupied; it is re-checked here as an
-        invariant. No rollback is needed: the ``sequence.json`` write is the
-        commit point — before it the old keys are untouched (strays under
+        (credential and config backups, session profile, usage row,
+        membership in ``sequence``, kept sorted, and ``activeAccountNumber``)
+        follows the account to its new number, and ``num_src`` is left empty.
+        The caller checks ``target`` is unoccupied; it is re-checked here as
+        an invariant. No rollback is needed: the ``sequence.json`` write is
+        the commit point. Before it the old keys are untouched (strays under
         the target key are cleaned on failure), after it only best-effort
-        cleanup of the old keys remains.
+        cleanup of the old keys and the usage row move remain.
         """
         data = self._get_sequence_data() or {}
         record = data.get("accounts", {}).get(num_src)
@@ -2262,8 +2263,6 @@ class ClaudeAccountSwitcher:
                 self._logger.error(f"Cleanup after failed move incomplete: {e}")
             raise
 
-        self._move_usage_row(num_src, target)
-
         # Post-commit: clear the old keys, best effort — the records now
         # reference the target slot only. _delete_account_files drops the
         # stale (num_src, email) backups and whatever session profile is
@@ -2283,6 +2282,8 @@ class ClaudeAccountSwitcher:
             # Any .prev retained while overwriting a stale target key holds
             # that stale material, not this account's history.
             self._store.delete_previous_backup(target, email)
+        # After the cleanup, as in the swap.
+        self._move_usage_row(num_src, target)
 
         self._logger.info(f"Moved slot: {num_src} ({email}) -> {target}")
 

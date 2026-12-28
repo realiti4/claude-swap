@@ -7882,6 +7882,22 @@ class TestUsageRowsFollowTheRoster:
         assert entry.last_good == usage
         assert not entry.token_dead()
 
+    @pytest.mark.parametrize("roster, command, args, leftover", [
+        (_TWO_ORGS, "swap_accounts", ("1", "2"), ".swap-staging-*"),
+        (_TWO, "move_account", ("1", "5"), ".creds-1-*"),
+    ])
+    def test_an_interrupted_row_move_leaves_no_old_copy(
+        self, temp_home, roster, command, args, leftover
+    ):
+        switcher = _managing(roster)
+
+        with patch.object(
+            switcher._usage_store, "relocate", side_effect=KeyboardInterrupt
+        ), pytest.raises(KeyboardInterrupt):
+            getattr(switcher, command)(*args)
+
+        assert not list(switcher.credentials_dir.glob(leftover))
+
     def test_a_failed_row_move_does_not_fail_the_move(self, temp_home, caplog):
         switcher = _managing(_TWO)
 
@@ -8699,7 +8715,7 @@ class TestAddAfterTheListIsWritten:
         self, temp_home, capsys, failing
     ):
         switcher = _move_onto(temp_home, "another-email")
-        # The mark is on the slot the account leaves; it goes where it goes.
+        # The mark sits on slot 1 and moves to slot 2 with the account.
         switcher._usage_store.record(
             {"1": FetchRecord(error="invalid_grant")}, {"1": ("a@x.com", "")}
         )
