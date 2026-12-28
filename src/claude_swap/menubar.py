@@ -672,6 +672,10 @@ def _adapt_snapshot(snap) -> dict:
     }
 
 
+# How long Quit waits for a running check or switch before the process ends.
+QUIT_WAIT_S = 30.0
+
+
 def _take_worker_snapshot(
     snapshot_source, *, full: bool, has_engine: bool
 ) -> tuple[dict, bool]:
@@ -822,10 +826,10 @@ def run(switcher) -> int:
             self.switcher = switcher
             self.settings = MenuBarSettings.load(settings_path)
             # The supported paced read path: per refresh it fetches only the
-            # active account plus (at most once per freshness window) one stale
-            # alternate, so an open menu costs O(1) requests per window instead
-            # of a full pass per tick — which kept every token at its per-account
-            # rate-limit edge. Reused across refreshes to hold its pacing state.
+            # accounts that are due (stale and past their poll plan), instead
+            # of a full pass per tick, which would keep every token at its
+            # per-account rate-limit edge. Reused across refreshes to hold its
+            # pacing state.
             self._snapshot_source = SnapshotSource(switcher)
             self.snapshot = dict(EMPTY_SNAPSHOT)
             self._dirty = False
@@ -838,6 +842,10 @@ def run(switcher) -> int:
             # Auto-switch engine (the same one `cswap auto` runs), hosted in a
             # background thread while enabled.
             self._engine = None
+            # What `on_quit` waits for: a replaced engine's thread stays here
+            # until its last tick ends.
+            self._engine_threads: list[threading.Thread] = []
+            self._worker_thread: threading.Thread | None = None
             # Why the engine is not running although auto-switch is enabled:
             # a failed start or a thread that died. Shown in the health row.
             self._engine_failure: str | None = None
@@ -863,7 +871,9 @@ def run(switcher) -> int:
                 return  # in-flight guard: one worker at a time (SnapshotSource
                         # pacing state is only touched by this single worker)
             self._refreshing = True
-            threading.Thread(target=self._worker, args=(full,), daemon=True).start()
+            thread = threading.Thread(target=self._worker, args=(full,), daemon=True)
+            thread.start()
+            self._worker_thread = thread
 
         def _worker(self, full):
             # Lock-free handoff: worker only rebinds plain attributes (atomic in
@@ -994,7 +1004,10 @@ def run(switcher) -> int:
                 return
             self._engine = engine
             self._engine_failure = None
-            threading.Thread(target=self._run_engine, args=(engine,), daemon=True).start()
+            thread = threading.Thread(target=self._run_engine, args=(engine,), daemon=True)
+            thread.start()
+            self._engine_threads = [t for t in self._engine_threads if t.is_alive()]
+            self._engine_threads.append(thread)
 
         def _run_engine(self, engine):
             # Engine thread. Whatever ends the loop, tell the main thread which
@@ -1437,6 +1450,18 @@ def run(switcher) -> int:
 
         def on_quit(self, _sender):
             self._stop_engine()
+            # The threads are daemons: ending the process kills them, maybe
+            # between a refresh grant's POST and the store of its successor.
+            # Neither needs the main thread to end.
+            threads = [t for t in (*self._engine_threads, self._worker_thread) if t]
+            deadline = time.monotonic() + QUIT_WAIT_S
+            for thread in threads:
+                thread.join(max(0.0, deadline - time.monotonic()))
+            if any(t.is_alive() for t in threads):
+                self.switcher._logger.warning(
+                    "quitting with a check or switch still running after %ss",
+                    QUIT_WAIT_S,
+                )
             rumps.quit_application()
 
         def on_toggle_name(self, _sender):

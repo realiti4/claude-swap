@@ -707,6 +707,8 @@ class ClaudeAccountSwitcher:
         self._probe_verdicts: dict[
             tuple[str, str, str, str, str, str], bool
         ] = {}
+        # Fingerprints already logged by `_log_ignored_degraded_login`.
+        self._ignored_logins: set[str | None] = set()
 
         # When each quarantined slot's session profile was last looked at for
         # a renewed login, and what was found, keyed by (slot, email). See
@@ -1151,6 +1153,36 @@ class ClaudeAccountSwitcher:
     ) -> str:
         return self._store._read_account_credentials(account_num, email, cached=cached)
 
+    def _log_ignored_degraded_login(
+        self, account_num: str, email: str, creds: str
+    ) -> None:
+        """Log that a live login which differs from this slot's backup, or
+        cannot be compared with it, is not saved because the read of it was
+        degraded. Once per login in this process: every pass sees the same one
+        until the Keychain answers.
+
+        The display cache is enough for a log line and spares a failing
+        Keychain another read.
+        """
+        fingerprint = oauth.credential_fingerprint(creds)
+        if fingerprint in self._ignored_logins:
+            return
+        # A failed Keychain read would time this pin out and serve the leftover item.
+        if self._store._residual_verdict is False:
+            backup, unreadable = "", True
+        else:
+            backup, unreadable = self._read_account_credentials_ex(
+                account_num, email, cached=True
+            )
+        if not unreadable and fingerprint == oauth.credential_fingerprint(backup):
+            return
+        self._ignored_logins.add(fingerprint)
+        self._logger.info(
+            "login: account %s, %s not saved: degraded read%s",
+            account_num, _fingerprint_head(fingerprint),
+            " (could not be compared with the backup)" if unreadable else "",
+        )
+
     def _write_account_credentials(
         self, account_num: str, email: str, credentials: str
     ) -> None:
@@ -1270,8 +1302,10 @@ class ClaudeAccountSwitcher:
     def _delete_account_files(self, account_num: str, email: str) -> None:
         """Delete all backup files for an account (credentials + config).
 
-        Single chokepoint for every path that removes or displaces a slot
-        (remove_account, add_account/add_token slot overwrite & migration):
+        The delete for every path that removes or displaces a slot
+        (remove_account, add_account/add_token slot overwrite & migration,
+        which call it once the account list no longer names what left; a key
+        the new login took over is cleared in :meth:`_store_slot` instead):
         refuses while a session-mode claude is live against the slot, and
         removes the slot's session profile alongside the backups so a stale
         profile can never outlive its account.
@@ -3317,6 +3351,7 @@ class ClaudeAccountSwitcher:
         )
         result = oauth.try_refresh_oauth_credentials(
             refresh_input, timeout_s=oauth.GATE_REFRESH_TIMEOUT_S,
+            slot=account_num,
             condemned=lambda fp: self._confirmed_foreign(account_num, email, fp),
         )
         if result.error is not None or not result.credentials:
@@ -4160,8 +4195,9 @@ class ClaudeAccountSwitcher:
         self, account_num: str, email: str, org_uuid: str, action: str
     ) -> None:
         """Advance a slot's backup to its session profile's generation before
-        swap or move relocates that backup. The caller holds ``self.lock_file``
-        and has passed ``_ensure_no_live_session`` for the slot.
+        swap, move or add relocates or replaces that backup. The caller holds
+        ``self.lock_file`` and has passed ``_ensure_no_live_session`` for the
+        slot.
 
         Swap and move carry the BACKUP to the new slot key. The profile's
         hashed Keychain item cannot follow (its service name hashes the old
@@ -4185,7 +4221,7 @@ class ClaudeAccountSwitcher:
                 "credential has rotated past the stored backup, and it could "
                 "not be adopted into the backup: the profile's identity file "
                 "(.claude.json) could not be read, or a Claude instance started "
-                "against it just now. Relocating the backup would carry a "
+                "against it just now. Going on would carry a "
                 "consumed generation and lose the fresh one. Re-login inside "
                 f"the profile ('cswap run {account_num}', then /login) so its "
                 "identity is rewritten, or, if that run stops at the profile, "
@@ -5519,9 +5555,9 @@ class ClaudeAccountSwitcher:
             for num in filter(None, (listed_in, account_num, migrate_from)):
                 self._reject_changed_slot(num, listed, fresh)
 
-            # Capture the settings the user put on the slot before the
-            # destructive cleanup below deletes the old record (same account
-            # moving slots, or refreshing in place). The alias, the disabled
+            # Capture the settings the user put on the slot before
+            # _store_slot replaces the old record (same account moving
+            # slots, or refreshing in place). The alias, the disabled
             # flag and the per-account threshold and priority belong to the
             # account, not to the login being refreshed, so losing them here
             # would silently return a parked account to automatic rotation or
@@ -5537,42 +5573,7 @@ class ClaudeAccountSwitcher:
             if migrate_from:
                 carried.update(self._carried_settings(fresh["accounts"][migrate_from]))
 
-        # Both slots are checked before the first delete: a refusal removes nothing.
-        if displace_slot:
-            self._ensure_no_live_session(*displace_slot[:2], "the add")
-        if migrate_from:
-            self._ensure_no_live_session(migrate_from, current_email, "the add")
-
-        # Now safe to perform destructive cleanup (new account data is in memory)
-        if displace_slot:
-            d_num, d_email, d_org = displace_slot
-            self._delete_account_files(d_num, d_email)
-            data = self._get_sequence_data()
-            if int(d_num) in data["sequence"]:
-                data["sequence"].remove(int(d_num))
-            del data["accounts"][d_num]
-            self._write_json(self.sequence_file, data)
-            self._prune_mappings(d_email, d_org)
-
-        if migrate_from:
-            data = self._get_sequence_data()
-            old_email = data["accounts"][migrate_from].get("email", "")
-            self._delete_account_files(migrate_from, old_email)
-            if int(migrate_from) in data["sequence"]:
-                data["sequence"].remove(int(migrate_from))
-            del data["accounts"][migrate_from]
-            self._write_json(self.sequence_file, data)
-
-        # Store backups
-        self._write_account_credentials(account_num, current_email, current_creds)
-        self._write_account_config(account_num, current_email, current_config)
-        self._usage_store.clear_dead_token(
-            [account_num], {account_num: (current_email, organization_uuid)}
-        )
-
-        # Update sequence.json
-        data = self._get_sequence_data()
-        data["accounts"][account_num] = {
+        record = {
             "email": current_email,
             "uuid": account_uuid,
             "organizationUuid": organization_uuid,
@@ -5581,14 +5582,12 @@ class ClaudeAccountSwitcher:
         }
         if alias is not None:
             carried["alias"] = alias  # an explicit --alias wins over the carried one
-        data["accounts"][account_num].update(carried)
-        if int(account_num) not in data["sequence"]:
-            data["sequence"].append(int(account_num))
-            data["sequence"].sort()
-        data["activeAccountNumber"] = int(account_num)
-        data["lastUpdated"] = get_timestamp()
-
-        self._write_json(self.sequence_file, data)
+        record.update(carried)
+        fresh["activeAccountNumber"] = int(account_num)
+        self._store_slot(
+            fresh, account_num, record, current_creds, current_config,
+            displace_slot, migrate_from,
+        )
         tag = self._get_display_tag(current_email, organization_name, organization_uuid)
         self._logger.info(f"Added account {account_num}: {current_email} (org: {organization_uuid or 'personal'})")
         if migrate_from:
@@ -5851,34 +5850,6 @@ class ClaudeAccountSwitcher:
             if migrate_from:
                 carried.update(self._carried_settings(data["accounts"][migrate_from]))
 
-        if displace_slot:
-            d_num, d_email, d_org = displace_slot
-            self._delete_account_files(d_num, d_email)
-            data = self._get_sequence_data()
-            if int(d_num) in data["sequence"]:
-                data["sequence"].remove(int(d_num))
-            del data["accounts"][d_num]
-            self._write_json(self.sequence_file, data)
-            self._prune_mappings(d_email, d_org)
-
-        if migrate_from:
-            data = self._get_sequence_data()
-            old_email = data["accounts"][migrate_from].get("email", "")
-            self._delete_account_files(migrate_from, old_email)
-            if int(migrate_from) in data["sequence"]:
-                data["sequence"].remove(int(migrate_from))
-            del data["accounts"][migrate_from]
-            self._write_json(self.sequence_file, data)
-
-        self._write_account_credentials(account_num, email, credentials)
-        self._write_account_config(account_num, email, config)
-        # Reusing/overwriting a slot with a fresh credential lifts any dead-token
-        # quarantine carried by that slot's prior lineage (mirrors ``add_account``).
-        self._usage_store.clear_dead_token(
-            [account_num], {account_num: (email, "")}
-        )
-
-        data = self._get_sequence_data()
         record = {
             "email": email,
             "uuid": "",
@@ -5889,13 +5860,10 @@ class ClaudeAccountSwitcher:
         if is_api_key:
             record["kind"] = "api_key"
         record.update(carried)
-        data["accounts"][account_num] = record
-        if int(account_num) not in data["sequence"]:
-            data["sequence"].append(int(account_num))
-            data["sequence"].sort()
-        data["lastUpdated"] = get_timestamp()
-
-        self._write_json(self.sequence_file, data)
+        self._store_slot(
+            data, account_num, record, credentials, config,
+            displace_slot, migrate_from,
+        )
         source_label = "API key" if is_api_key else "token"
         self._logger.info(f"Added account {account_num} from {source_label}: {email}")
         if migrate_from:
@@ -5904,6 +5872,201 @@ class ClaudeAccountSwitcher:
             f"{accent('Added')} Account {account_num}: {email} "
             f"{muted('[personal]')} {muted(f'(from {source_label})')}"
         )
+
+    def _store_slot(
+        self,
+        data: dict,
+        num: str,
+        record: dict,
+        credentials: str,
+        config: str,
+        displaced: tuple[str, str, str] | None,
+        migrate_from: str | None,
+    ) -> None:
+        """Put an account into slot ``num``, then drop what that replaces. The
+        caller holds ``self.lock_file``.
+
+        ``data`` is the account list read under that lock, ``displaced`` the
+        ``(num, email, organizationUuid)`` of another account that holds the
+        slot, ``migrate_from`` the account's old slot. Nothing of either is
+        removed until the roster names the new slot: a failure before that
+        puts back what stood under the new slot's key, unless the key was
+        already this account's. An occupant whose e-mail differs from the new
+        one only in letter case is refused.
+        """
+        email = record["email"]
+        # One file name where the file system ignores case, so removing the
+        # occupant's files would remove the new ones.
+        if displaced and displaced[1] != email \
+                and displaced[1].casefold() == email.casefold():
+            raise ConfigError(
+                f"Slot {num} holds {displaced[1]}, which differs from {email} only "
+                "in letter case, so the two can share their files. Nothing was "
+                f"changed. Remove that account first (`cswap remove {num}`), then "
+                "run this again."
+            )
+        leaving = []  # (slot, email) of each account that loses its slot
+        if displaced:
+            leaving.append(displaced[:2])
+        if migrate_from:
+            leaving.append((migrate_from, data["accounts"][migrate_from]["email"]))
+        for old_num, old_email in leaving:
+            self._ensure_no_live_session(old_num, old_email, "the add")
+        # Backups are keyed by (slot, email): an occupant with the same email
+        # in another organization has the new login's key.
+        shared_key = displaced is not None and displaced[1] == email
+        # The session profile's name is not unique per email, also where the
+        # file system ignores case, and the write drops the login in it.
+        if displaced and str(self._session_dir(num, displaced[1])).casefold() \
+                == str(self._session_dir(num, email)).casefold():
+            self._adopt_before_relocation(*displaced, "the add")
+
+        before = data["accounts"].get(num)
+        # The account's own slot is never put back, so nothing of it is read.
+        own_slot = before is not None and not displaced
+        previous, unreadable, previous_config = "", False, ""
+        if not own_slot:
+            previous, unreadable = self._read_account_credentials_ex(num, email)
+            try:
+                previous_config = self._read_account_config(num, email)
+            except (OSError, UnicodeDecodeError):
+                # Under any other key it is a leftover that no account names.
+                unreadable = unreadable or shared_key
+        if unreadable and shared_key:
+            raise ConfigError(
+                f"Account-{num}'s stored credential or config could not be read "
+                "(keychain unavailable?), so it could not be put back if this "
+                "add failed. Nothing was changed."
+            )
+
+        for old_num, _ in leaving:
+            data["accounts"].pop(old_num, None)
+        gone = {int(old_num) for old_num, _ in leaving}
+        data["sequence"] = sorted(set(data["sequence"]) - gone | {int(num)})
+        data["accounts"][num] = record
+        data["lastUpdated"] = get_timestamp()
+        publishing = False
+        try:
+            self._write_account_credentials(num, email, credentials)
+            self._write_account_config(num, email, config)
+            publishing = True
+            self._write_json(self.sequence_file, data)
+        except BaseException:
+            # Until the list write starts, the list cannot name the new login.
+            # An interrupt can land after it has, and then the new files must
+            # stay. So must they when the list cannot be read back.
+            row, keep_new = before, False
+            if publishing:
+                try:
+                    row = (self._get_sequence_data() or {}).get("accounts", {}).get(num)
+                    keep_new = row == record
+                except Exception as e:
+                    keep_new = True
+                    self._logger.error(
+                        f"Account list unreadable after a failed add, so slot "
+                        f"{num} keeps the new login's files: {e}"
+                    )
+                    warning(
+                        "The add failed and the account list could not be read "
+                        f"back, so check which account slot {num} names before "
+                        "you use it."
+                    )
+            # An account's own slot keeps the new login: the write has dropped
+            # or staled a session's rotated one, so the old backup may be spent.
+            if not keep_new and not own_slot:
+                self._restore_slot_key(
+                    num, email, previous, unreadable, previous_config,
+                    listed=(row or {}).get("email") == email,
+                )
+            raise
+
+        # The roster no longer names what left, so a file that stays behind is
+        # a stale one, never a wrong read.
+        for old_num, old_email in leaving:
+            try:
+                if (old_num, old_email) == (num, email):
+                    # The files are the new login's now.
+                    self._store.delete_previous_backup(num, email)
+                    # `run` reuses a profile without the lock.
+                    self._ensure_no_live_session(num, email, "the add")
+                    self._delete_session_profile(num, email)
+                else:
+                    self._delete_account_files(old_num, old_email)
+            except Exception as e:
+                # A refusal can go on past its first line about what is running.
+                why = str(e).partition("\n")[0]
+                self._logger.error(
+                    f"Stale backup left under old key {old_num} ({old_email}): {why}"
+                )
+        if displaced:
+            try:
+                self._prune_mappings(displaced[1], displaced[2])
+            except Exception as e:
+                self._logger.error(
+                    f"Directory mappings of {displaced[1]} not removed: {e}"
+                )
+        try:
+            self._usage_store.clear_dead_token(
+                [num], {num: (email, record["organizationUuid"])}
+            )
+        except Exception as e:
+            self._logger.error(f"Could not clear slot {num}'s re-login mark: {e}")
+            try:
+                marked = self._slot_token_dead(num, email)
+            except Exception:
+                marked = False
+            if marked:
+                warning(
+                    f"Account-{num} ({email}) still reads \"re-login needed\": "
+                    "the mark could not be cleared. Run this command again."
+                )
+
+    def _restore_slot_key(
+        self,
+        num: str,
+        email: str,
+        credentials: str,
+        unreadable: bool,
+        config: str,
+        *,
+        listed: bool,
+    ) -> None:
+        """Best-effort: put a slot key's backups back to what they were before
+        a failed add. ``unreadable`` means what the key's credential held is
+        unknown, so the failed add's login stays and the warning says so.
+        ``listed`` means the account list still has this email in the slot."""
+        try:
+            if credentials and not unreadable \
+                    and self._read_account_credentials(num, email) != credentials:
+                self._write_account_credentials(num, email, credentials)
+                # The write kept the failed add's login as the previous one.
+                self._store.delete_previous_backup(num, email)
+            if config:
+                if self._read_account_config(num, email) != config:
+                    self._write_account_config(num, email, config)
+            else:
+                self._delete_config_backup(num, email)
+            if unreadable:
+                # Not deleted: it may be the login the key held before.
+                raise CredentialReadError(
+                    "its credential was unreadable before the add, so the new "
+                    "login was left in place"
+                )
+            if not credentials:
+                # Strict: the plain delete only logs a failure.
+                self._delete_account_credentials_strict(num, email)
+        except Exception as e:
+            self._logger.error(f"Could not restore slot {num} ({email}): {e}")
+            if listed:
+                warning(
+                    f"Account-{num} ({email}) may hold the login of the failed "
+                    f"add; sign in to it again with `cswap login {num}`."
+                )
+            else:
+                warning(
+                    "The add failed, and a leftover backup of slot "
+                    f"{num} could not be removed."
+                )
 
     #: Printed whenever a sign-in came back as an account other than the one
     #: wanted.
@@ -6585,8 +6748,10 @@ class ClaudeAccountSwitcher:
         # server-401'd one (force_refresh set) must surface its 401 record —
         # the store then paces retries with backoff/strike accounting instead
         # of "token expired" mislabeling an unexpired token.
+        sent = False  # whether this pass has sent a request for the account
+
         def _defer(record: "FetchRecord | None") -> "FetchRecord":
-            return record or FetchRecord(sentinel=USAGE_TOKEN_EXPIRED)
+            return record or FetchRecord(sentinel=USAGE_TOKEN_EXPIRED, sent=sent)
 
         # The CONSUME LOCK, taken in the gate's own order (consume -> global).
         # This path can POST the slot's BACKUP refresh token — refresh_input
@@ -6626,7 +6791,8 @@ class ClaudeAccountSwitcher:
                         self._resync_rotated_backup(
                             account_num, email, org_uuid, creds
                         )
-
+                    else:
+                        self._log_ignored_degraded_login(account_num, email, creds)
                     if self._confirmed_foreign(
                         account_num, email,
                         oauth.credential_fingerprint(creds) or "",
@@ -6639,7 +6805,7 @@ class ClaudeAccountSwitcher:
                         # failover switch stashes the foreign credential
                         # and restores the slot's backup — the repair.
                         return FetchRecord(
-                            sentinel=USAGE_FOREIGN_CREDENTIAL
+                            sentinel=USAGE_FOREIGN_CREDENTIAL, sent=True
                         )
                 return FetchRecord(
                     usage=outcome.usage,
@@ -6658,6 +6824,7 @@ class ClaudeAccountSwitcher:
             force_refresh = FetchRecord(
                 error=outcome.error, retry_after_s=outcome.retry_after_s,
             )
+            sent = True
 
         # Expired (or server-rejected). Before any recovery that would
         # CONSUME a refresh token: a degraded read (the OAuth Keychain
@@ -6830,7 +6997,7 @@ class ClaudeAccountSwitcher:
                         # idle-holding — the switch is what repairs the
                         # drift.
                         return FetchRecord(
-                            sentinel=USAGE_FOREIGN_CREDENTIAL
+                            sentinel=USAGE_FOREIGN_CREDENTIAL, sent=sent
                         )
                     working = live
                     if live_verdict or (
@@ -6971,11 +7138,12 @@ class ClaudeAccountSwitcher:
                             ),
                         )
                         result = oauth.try_refresh_oauth_credentials(
-                            refresh_input, timeout_s=6.0,
+                            refresh_input, timeout_s=6.0, slot=account_num,
                             condemned=lambda fp: self._confirmed_foreign(
                                 account_num, email, fp
                             ),
                         )
+                        sent = True
                         if result.error is not None or not result.credentials:
                             self._logger.info(
                                 "Refresh for account %s ended without a "
@@ -7225,7 +7393,9 @@ class ClaudeAccountSwitcher:
                     if not live_ok:
                         # Live still holds the dead token — don't serve
                         # usage for a credential CC can't currently use.
-                        return FetchRecord(sentinel=USAGE_TOKEN_EXPIRED)
+                        return FetchRecord(
+                            sentinel=USAGE_TOKEN_EXPIRED, sent=sent
+                        )
         except LockError:
             # A live holder — Claude Code mid-refresh (ClaudeCodeLockTimeout)
             # or another cswap operation holding the account FileLock. Either
@@ -7607,7 +7777,9 @@ class ClaudeAccountSwitcher:
             **self._probe_options(last_usage),
         )
         if outcome.error == "http-401":
-            return FetchRecord(sentinel=USAGE_TOKEN_EXPIRED, rejected_fp=stamp)
+            return FetchRecord(
+                sentinel=USAGE_TOKEN_EXPIRED, rejected_fp=stamp, sent=True
+            )
         return FetchRecord(
             usage=outcome.usage,
             error=outcome.error,
@@ -7668,10 +7840,14 @@ class ClaudeAccountSwitcher:
                     )
                     return num, FetchRecord(error="login-unverified")
                 info = saved_info
-            return num, self._fetch_account_usage(
+            record = self._fetch_account_usage(
                 info,
                 entry.rejected_fingerprint if entry else None,
                 entry.last_good if entry else None,
+            )
+            # Saving a new active login asks the profile endpoint first.
+            return num, dataclasses.replace(
+                record, sent=record.sent or num in relogged
             )
 
         with ThreadPoolExecutor() as executor:
@@ -7809,6 +7985,8 @@ class ClaudeAccountSwitcher:
                 active_oauth.get("expiresAt")
             ):
                 sentinels[num] = USAGE_TOKEN_EXPIRED
+                if self._active_read_degraded:
+                    self._log_ignored_degraded_login(num, info[1], info[5])
 
         accepted: set[str] = set()
         if claims:
@@ -8270,6 +8448,7 @@ class ClaudeAccountSwitcher:
             if str(n) != str(current_num)
             and self._account_is_switchable(str(n))
             and not self._disabled_from_data(data, str(n))
+            and not self._login_ended(data, str(n))
         ]
         if not others:
             return None, "none"
@@ -8918,6 +9097,23 @@ class ClaudeAccountSwitcher:
         email = data.get("accounts", {}).get(num, {}).get("email", "")
         return self._slot_token_dead(num, email)
 
+    def _login_ended(self, data: dict, num: str) -> bool:
+        """Whether the slot's stored login is past the end it records."""
+        email = data.get("accounts", {}).get(num, {}).get("email", "")
+        end = oauth.login_expires_at_epoch(
+            self._read_account_credentials(num, email, cached=True)
+        )
+        return end is not None and end <= time.time()
+
+    def ended_login_numbers(self) -> set[str]:
+        """Slots whose stored login is past the end it records."""
+        data = self._get_sequence_data() or {}
+        return {
+            str(num)
+            for num in data.get("sequence", [])
+            if self._login_ended(data, str(num))
+        }
+
     def switch(
         self,
         strategy: str | None = None,
@@ -8990,11 +9186,16 @@ class ClaudeAccountSwitcher:
             target = str(preferred)
             target_disabled = self._disabled_from_data(data, target)
             usable = not target_disabled and self._account_is_switchable(target)
-            if not usable or self._struck_from_data(data, target):
+            struck = usable and self._struck_from_data(data, target)
+            if not usable or struck or self._login_ended(data, target):
                 if target_disabled:
                     reason = console_reason = "(disabled)"
-                elif usable:
+                elif struck:
                     reason = console_reason = "(credential rejected by the API)"
+                elif usable:
+                    reason = console_reason = (
+                        f"(login ended, sign in again with cswap login {target})"
+                    )
                 else:
                     reason = "(no stored credentials/config)"
                     console_reason = (
@@ -9010,13 +9211,15 @@ class ClaudeAccountSwitcher:
                      if str(num) != target
                      and not self._disabled_from_data(data, str(num))
                      and self._account_is_switchable(str(num))
-                     and not self._struck_from_data(data, str(num))),
+                     and not self._struck_from_data(data, str(num))
+                     and not self._login_ended(data, str(num))),
                     None,
                 )
                 if not fallback:
                     if any(
                         self._account_is_switchable(str(num))
                         and not self._struck_from_data(data, str(num))
+                        and not self._login_ended(data, str(num))
                         for num in sequence
                     ):
                         raise ConfigError(
@@ -9241,6 +9444,13 @@ class ClaudeAccountSwitcher:
                         f"{accent('Skipping')} Account-{candidate} "
                         "(credential rejected by the API)"
                     )
+                continue
+            if self._login_ended(data, candidate):
+                reason = f"(login ended, sign in again with cswap login {candidate})"
+                if json_output:
+                    warnings.append(f"Skipped Account-{candidate} {reason}")
+                else:
+                    print(f"{accent('Skipping')} Account-{candidate} {reason}")
                 continue
             if strategy == "next-available":
                 headroom = oauth.account_headroom(usage.get(candidate), models)

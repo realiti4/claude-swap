@@ -35,6 +35,8 @@ One threshold compared against the busiest window forces the same number on wind
 
 To hold an account out of rotation yourself — a work account you don't want touched, one you're resting — run `cswap disable <num|email>`; `cswap enable <num|email>` puts it back. Disabled accounts are skipped by auto-switch, bare `cswap switch`, and the `best` / `next-available` strategies, but stay fully managed and remain a valid explicit `cswap switch <num|email>` target. They show a `(disabled)` marker in `cswap list`, in the [TUI](../README.md#interactive-dashboard-tui), and in the [menu bar](../README.md#menu-bar-macos) — both of which also let you toggle the state in place (TUI: menu → *Disable / enable account…*; menu bar: *Disable / enable account*).
 
+Automatic selection also skips an account whose stored login has passed the end date recorded with it, until you sign in again with `cswap login <num>`; the account you are on is not dropped for this.
+
 ## Per-model limits
 
 By default only the account-wide 5h/7d windows drive switching. If you work on one model and hit its **weekly per-model limit** first (e.g. Fable), add `--model Fable` (or `cswap config set autoswitch.model Fable`) to fold that model's window into the decision, so it switches off an account whose model quota is spent even while its 5h/7d windows still have room.
@@ -49,7 +51,7 @@ When the usage API reports no `five_hour` window for an account (verified Ultra 
 
 ## Usage polling
 
-Usage polling is adaptive — a couple of accounts per check, busy alternates watched more closely, and exhausted ones checked about every ten minutes (or slower after 429s) — so API traffic stays flat no matter how many accounts you manage.
+Usage polling is adaptive: the active account and every account whose poll is due, busy alternates watched more closely, and exhausted ones checked about every ten minutes (or slower after 429s). One machine starts at most 28 usage checks of an account in an hour.
 An account whose organization has no plan to read is asked once a day, or sooner once `cswap login`, `cswap add` or `cswap import` stores a new login for it. If it is the active account and its token expires, auto-switch does not hold on it for long but moves on.
 
 ## When something fails

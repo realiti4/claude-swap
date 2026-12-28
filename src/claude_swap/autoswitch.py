@@ -73,7 +73,7 @@ from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.usage_store import (
     STALE_OK_S,
     UsageEntry,
-    due_candidate,
+    due_candidates,
     plan_oversleeps_interval,
 )
 
@@ -84,16 +84,18 @@ LIVE_LOCK_FILENAME = ".auto-live.lock"
 
 _logger = logging.getLogger("claude-swap")
 
-# Systemic freshen refusals, MOST ACTIONABLE FIRST. Deterministic conditions
-# that every candidate hits identically, so the tick reports one of them —
-# and the order decides which, because reporting the wrong one is how a cause
-# needing a human hides behind one that clears itself. store-unmirrored and
-# invalid_client stay until somebody unsets an env var or fixes a client
-# registration, and stash-unreadable until they unlock a keychain, fix a mode,
-# or purge the row; consume-busy is gone by the next pass. stash-unreadable is
-# per-SLOT rather than global, which costs nothing here: this
-# message is only ever emitted when NO candidate freshened, so naming the real
-# cause of the only slot that had one beats "(network?)".
+# Freshen refusals that are not network trouble, MOST ACTIONABLE FIRST. The
+# tick reports only one of them, and the order decides which, because reporting
+# the wrong one is how a cause needing a human hides behind one that clears
+# itself. store-unmirrored and invalid_client stay until somebody unsets an env
+# var or fixes a client registration, stash-unreadable until they unlock a
+# keychain, fix a mode, or purge the row, stash-write-failed until they fix the
+# storage failure, and foreign-lineage until a login to the slot's own account
+# replaces the stored one (or this process ends, the verdict being in memory);
+# consume-busy is gone by the next pass. stash-unreadable, stash-write-failed
+# and foreign-lineage are per-SLOT rather than global, which costs nothing
+# here: this message is only ever emitted when NO candidate freshened, so
+# naming the real cause of a slot that had one beats "(network?)".
 _SYSTEMIC_MESSAGES = {
     "store-unmirrored": "CLAUDE_SECURESTORAGE_CONFIG_DIR is set — unset it or "
                         "run cswap from a normal shell",
@@ -104,6 +106,9 @@ _SYSTEMIC_MESSAGES = {
                         "`cswap unclaimed` inspects it",
     "stash-write-failed": "a set-aside refreshed login could not be written "
                         "back; fix the storage failure, then retry",
+    "foreign-lineage": "a slot's stored login is confirmed another "
+                       "account's: log in to that slot's account, then run "
+                       "`cswap add --slot` with its number",
     "consume-busy": "another cswap surface holds the slot — retries next pass",
 }
 # Insertion order IS the precedence order, so the remedy and its rank cannot
@@ -207,8 +212,8 @@ class _EngineStopped(Exception):
     usage read that answered nothing and counted as unhealthy."""
 
 
-# Adaptive scheduling: the baseline request volume is O(1) per tick — the
-# active account plus ONE due candidate (stalest data first) — instead of
+# Adaptive scheduling: the baseline request volume is the active account plus
+# every DUE candidate (stalest data first), not
 # every account in parallel, and the per-account cadence itself (movement,
 # threshold distance, urgent mode, 429 recovery) lives in poll_policy, is
 # persisted in the usage store by whichever collector fetched, and is shared
@@ -1503,6 +1508,9 @@ class AutoSwitchEngine:
             threshold=thresholds[current],
             weekly_threshold=settings.weekly_threshold,
         )
+        # An ended login is no target. The live one is not judged by its copy.
+        # Ended logins are still polled: a poll takes over one renewed in a session.
+        quarantined |= self.switcher.ended_login_numbers() - {current}
         self._emit(
             PollEvent(
                 active=active_ref,
@@ -1904,7 +1912,7 @@ class AutoSwitchEngine:
             # Two-phase commit: the provisional pick may have ridden a
             # snapshot up to CANDIDATE_MAX_INTERVAL_S stale — consume-first
             # decides below the threshold, where the collector only escalates
-            # inside the ESCALATION_MARGIN_PCT band (flat-traffic invariant).
+            # inside the ESCALATION_MARGIN_PCT band.
             # A switch is imminent, so spend the fetches now and re-decide on
             # fresh data.
             # reserve() serves just-fetched accounts from the store, so this
@@ -2937,18 +2945,19 @@ class AutoSwitchEngine:
         threshold: float | None = None,
         weekly_threshold: float | None = None,
     ) -> tuple[dict, dict[str, dict | str | None], dict[str, float | None]]:
-        """Two-phase usage collection with an O(1) baseline.
+        """Two-phase usage collection with a due-only baseline.
 
         Phase A fetches the active account (when its persisted poll plan says
         it is due — poll_policy's urgent mode is what tightens that cadence
-        near the band) plus ONE due candidate (the one with the stalest data
-        — never-fetched first, then oldest fetch); everyone else is served
-        from the usage store. Phase B refetches the active account and ALL
-        candidates, less those parked at their limit, and recomputes
-        before any switch decision when a switch could be near: one of the
-        active account's windows within ``ESCALATION_MARGIN_PCT`` of its own
-        switch line, or active usage unknown (failover must not run on stale
-        candidate data). Not while the active account is blind below its
+        near the band) plus every due candidate (stalest data first:
+        never-fetched, then oldest fetch; a due row left queued would lose its
+        trust after one more poll interval and drop out of the ranking);
+        everyone else is served from the usage store. Phase B refetches the
+        active account and ALL candidates, less those parked at their limit,
+        and recomputes before any switch decision when a switch could be near:
+        one of the active account's windows within ``ESCALATION_MARGIN_PCT``
+        of its own switch line, or active usage unknown (failover must not run
+        on stale candidate data). Not while the active account is blind below its
         lines (``_active_reading_blind``): its reading cannot move, and the
         tick reads the landings itself once it may leave.
         At-limit, proactive, and ordinary unknown-usage failover selection
@@ -2976,8 +2985,8 @@ class AutoSwitchEngine:
         decision values and ``headroom`` the derived headroom per account.
         """
         now = self.clock()
-        # Quarantined accounts can never be switch targets, so spending the
-        # single alternate poll slot (or an escalation fetch) on one is wasted.
+        # Quarantined accounts can never be switch targets, so spending a
+        # baseline poll (or an escalation fetch) on one is wasted.
         candidates = [
             n
             for n in self.switcher.switchable_account_numbers()
@@ -3028,16 +3037,18 @@ class AutoSwitchEngine:
             self._idle_hold_since is None
             or now - self._idle_hold_since > IDLE_HOLD_MAX_S
         ):
-            pick = due_candidate(candidates, pre, now)
-            if pick is None:
+            due = due_candidates(candidates, pre, now)
+            if not due:
+                # Disabled accounts are never ranked; one is polled per tick,
+                # and only when no switchable candidate is due, for the
+                # store-only display surfaces (menu bar, TUI auto screen).
                 disabled = [
                     n
                     for n in self.switcher.disabled_account_numbers()
                     if n != current and n not in quarantined
                 ]
-                pick = due_candidate(disabled, pre, now)
-            if pick is not None:
-                plan.add(pick)
+                due = due_candidates(disabled, pre, now)[:1]
+            plan.update(due)
         # A stop during the reads above ends the tick before it goes to the
         # network.
         if self._stop.is_set():
@@ -3420,7 +3431,13 @@ class AutoSwitchEngine:
             if current is None:
                 return delay
             entry = self.switcher.usage_entries_by_account(fetch=set()).get(current)
-            if entry is None or entry.next_poll_at is None:
+            # At its hourly cap the row cannot be fetched, so its past plan
+            # would hold every sleep at the floor.
+            if (
+                entry is None
+                or entry.next_poll_at is None
+                or entry.attempts_in_window >= poll_policy.ATTEMPTS_PER_HOUR_MAX
+            ):
                 return delay
             due_in = entry.next_poll_at - self.clock()
             # Clamp the DEADLINE, not the result. max(min(delay, due_in), U)
