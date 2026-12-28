@@ -795,6 +795,9 @@ class TestEndedWindows:
             "2": self._reading(harness, (100, -60), (30, -60)),
             "3": self._reading(harness, (100, 3600), (20, 86400)),
         })
+        poll = next(e for e in harness.events if isinstance(e, PollEvent))
+        assert poll.windows["2"] == {"5h": 0.0, "7d": 0.0}
+        assert poll.headroom["2"] == 100.0
         assert outcome is TickOutcome.SWITCHED
         assert harness.active_number() == 2
 
