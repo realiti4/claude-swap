@@ -858,6 +858,7 @@ class AutoSwitchEngine:
         # Fingerprint of the login the last freshen judged, for the record of
         # a refusal.
         self._refused_fp: str | None = None
+        self._set_aside_fp: str | None = None
         # Both set per tick: a known-reset sleep target, and whether a BLOCKED
         # outcome is static enough (truly exhausted / no candidates) to wait
         # longer than the normal interval.
@@ -935,7 +936,8 @@ class AutoSwitchEngine:
     # -- quarantine -----------------------------------------------------------
 
     def _quarantine(
-        self, number: str, email: str, reason: str, fingerprint: str | None = None
+        self, number: str, email: str, reason: str,
+        fingerprint: str | None = None, set_aside: str | None = None,
     ) -> None:
         fingerprint = fingerprint or _refresh_fingerprint(
             self.switcher.read_account_credentials(number, email)
@@ -948,6 +950,8 @@ class AutoSwitchEngine:
                 "at": _now_iso(),
                 "refreshTokenFingerprint": fingerprint,
             }
+            if set_aside:
+                state["quarantine"][number]["setAsideFingerprint"] = set_aside
 
         self._mutate_state(add)
         self._emit(QuarantineEvent(number=number, email=email, reason=reason))
@@ -981,8 +985,9 @@ class AutoSwitchEngine:
             if unreadable:
                 continue
             fingerprint = _refresh_fingerprint(creds) if creds else None
-            if fingerprint == entry.get("refreshTokenFingerprint"):
-                continue
+            recorded = entry.get("refreshTokenFingerprint")
+            if fingerprint in (recorded, entry.get("setAsideFingerprint", recorded)):
+                continue  # still a refused login, or none either time
             if entry.get("reason") == "identity-conflict":
                 try:
                     own = self._holds_own_login(number, creds)
@@ -1097,13 +1102,14 @@ class AutoSwitchEngine:
 
         Returns ``"ok"``, ``"invalid_grant"`` (dead lineage — quarantine),
         ``"identity-conflict"`` (alive but authenticates as a different
-        account — quarantine, do not activate), ``"transient"`` (network
+        account: quarantine, do not activate, also when the gate could only
+        set the new token aside), ``"transient"`` (network
         trouble — try again next tick), ``"skip-live-session"`` (also when
         the session records could not be read) or ``"skip-live-login"`` (the
         live login already holds this slot's grant). Only ever touches the
         slot's *backup* store; the active credential belongs to Claude Code.
         """
-        self._refused_fp = None
+        self._refused_fp = self._set_aside_fp = None
         if self.switcher.account_kind_for(number) == "api_key":
             return "ok"  # API keys don't expire/refresh
         # Before the refresh below: a live session may already have rotated
@@ -1138,16 +1144,23 @@ class AutoSwitchEngine:
         self._refused_fp = (
             _refresh_fingerprint(outcome.credentials or "") or outcome.consumed_fp
         )
+        if outcome.error and outcome.token_account:
+            # Set aside: the slot keeps the spent login, and the pass that
+            # adopts the new one gets no account to judge. Both are recorded,
+            # from the outcome, as the store may be unreadable.
+            self._set_aside_fp, self._refused_fp = (
+                self._refused_fp, outcome.consumed_fp
+            )
+        if self._note_token_identity(number, outcome.token_account):
+            # The slot's login, stored or still to be adopted, authenticates
+            # as a *different* account: activating it would put the user on
+            # the wrong account with every gauge reading normal. Not a viable
+            # target; the caller quarantines it (released automatically once
+            # the slot holds its own account's login again).
+            return "identity-conflict"
         if outcome.error is None and outcome.credentials:
             # The gate already persisted the successor (or adopted a racing
             # writer's newer lineage) under its own lock.
-            if self._note_token_identity(number, outcome.token_account):
-                # The slot's stored credential authenticates as a *different*
-                # account — activating it would put the user on the wrong
-                # account with every gauge reading normal. Not a viable
-                # target; the caller quarantines it (released automatically
-                # once the slot holds its own account's login again).
-                return "identity-conflict"
             return "ok"
         if outcome.error in ("invalid_grant", "no_refresh_token"):
             return "invalid_grant"
@@ -2083,7 +2096,8 @@ class AutoSwitchEngine:
                     # Still recorded: only this refresh can tell, and the
                     # saved token would pass the next engine's check.
                     self._quarantine(
-                        num, email, "identity-conflict", self._refused_fp
+                        num, email, "identity-conflict",
+                        self._refused_fp, self._set_aside_fp,
                     )
                 raise _EngineStopped()
             if status == "identity-conflict":
@@ -2091,7 +2105,10 @@ class AutoSwitchEngine:
                 # account — switching onto it would silently run the wrong
                 # account. Quarantine (auto-released once the slot holds its
                 # own account's login again).
-                self._quarantine(num, email, "identity-conflict", self._refused_fp)
+                self._quarantine(
+                    num, email, "identity-conflict",
+                    self._refused_fp, self._set_aside_fp,
+                )
                 continue
             if status == "invalid_grant":
                 self._quarantine(num, email, "invalid_grant", self._refused_fp)
