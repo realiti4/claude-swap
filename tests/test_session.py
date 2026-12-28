@@ -1029,13 +1029,17 @@ class TestBootstrap:
         assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
 
     @pytest.mark.parametrize("probe", ["cannot-be-spawned", "exits-1"])
-    @pytest.mark.parametrize("record", ["running", "unreadable"])
+    @pytest.mark.parametrize(
+        ("record", "refreshed"),
+        [("running", False), ("running", True), ("unreadable", True)],
+    )
     def test_a_live_profile_the_probe_cannot_check_keeps_its_login(
-        self, manager, seeded_switcher, refresh_rotates, monkeypatch, record,
-        probe,
+        self, manager, seeded_switcher, token_endpoint, monkeypatch, record,
+        refreshed, probe,
     ):
         """A `claude` that is being updated, or a check that exits 1, says
-        nothing about the login a running session has refreshed."""
+        nothing about a running session's login. Its refresh token stays
+        unused, whether it is still the backup's or the session's own."""
         # A refusal would look up the session's host with `ps`.
         monkeypatch.setattr(
             session_mod, "session_hosts", lambda s: [SessionHost()] * len(s)
@@ -1045,7 +1049,10 @@ class TestBootstrap:
         )
         if record == "running":
             make_live(session_dir)
-            refusal = rf"\(PID {os.getpid()}\).*could not be confirmed"
+            refusal = (
+                rf"\(PID {os.getpid()}\).*could not be confirmed.*"
+                "Run this again, or exit it first"
+            )
         else:
             (session_dir / "sessions").mkdir(parents=True)
             (session_dir / "sessions" / "4242.json").write_text("{")
@@ -1058,7 +1065,11 @@ class TestBootstrap:
             keychain_service_name(session_dir),
             session_mod._keychain_account_name(),
         )
-        macos_keychain.set_password(*item, ROTATED_CREDS.replace("fresh", "session"))
+        login = CREDS
+        if refreshed:
+            login = token_endpoint.refresh(CREDS).credentials
+            token_endpoint.posted.clear()
+        macos_keychain.set_password(*item, login)
 
         def fake_run(cmd, env=None, **kwargs):
             # The check fails for as long as the session's own login is there.
@@ -1090,13 +1101,45 @@ class TestBootstrap:
         with pytest.raises(SessionError, match=refusal):
             manager.setup_session("2", share=False)
 
+        assert token_endpoint.posted == []
+        assert token_endpoint.accepts(login)
+        assert seeded_switcher.read_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        ) == CREDS
         assert profile() == before
 
         shutil.rmtree(session_dir / "sessions")  # the session exits
         manager.setup_session("2", share=False)
 
-        assert creds.read_text() == ROTATED_CREDS
+        assert token_endpoint.accepts(creds.read_text())
         assert macos_keychain.get_password(*item) is None
+
+    def test_a_session_that_starts_during_the_refresh_keeps_its_login(
+        self, manager, seeded_switcher, monkeypatch
+    ):
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        creds = session_dir / ".credentials.json"
+
+        def gate(self, account_num, email, snapshot):
+            make_live(session_dir)
+            creds.write_text(ROTATED_CREDS)
+            return oauth.RefreshOutcome(snapshot, None)
+
+        monkeypatch.setattr(ClaudeAccountSwitcher, "consume_backup_grant", gate)
+        monkeypatch.setattr(
+            session_mod, "session_hosts", lambda s: [SessionHost()] * len(s)
+        )
+        monkeypatch.setattr(
+            session_mod.subprocess, "run",
+            lambda *a, **kw: SimpleNamespace(returncode=1, stdout="", stderr=""),
+        )
+
+        with pytest.raises(SessionError, match="could not be confirmed"):
+            manager.setup_session("2", share=False)
+
+        assert creds.read_text() == ROTATED_CREDS
 
     @pytest.mark.parametrize(
         "held", ["emptied-tokens", "setup-token", "unreadable-keychain"]
