@@ -130,7 +130,21 @@ def open_no_redirect(req: urllib.request.Request, timeout: float):
     own, the refresh came back as ``invalid_grant`` or with the second
     server's token, as that server answered.
     """
-    return _no_redirect_opener().open(req, timeout=timeout)
+    context = None
+    # A pinned session's environment sends the call through the pin's proxy,
+    # which re-signs the API host, and only its package knows what to trust
+    # there. Any other environment goes past the proxy. The token refresh goes
+    # to another host.
+    if req.host == "api.anthropic.com" and "CSWAP_PIN_PORT" in os.environ:
+        # It imports this module.
+        from claude_swap import pin
+
+        context = pin.ask("client_ssl_context")
+    if context is None:
+        return _no_redirect_opener().open(req, timeout=timeout)
+    return urllib.request.build_opener(
+        _NoRedirect, urllib.request.HTTPSHandler(context=context)
+    ).open(req, timeout=timeout)
 
 
 def extract_access_token(credentials: str) -> str | None:
