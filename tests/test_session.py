@@ -3320,7 +3320,13 @@ class TestGuards:
                 with pytest.raises(SystemExit) as stopped:
                     cli.main()
                 assert stopped.value.code == 1
-                assert "Error: [Errno 13]" in capsys.readouterr().err
+                err = capsys.readouterr().err
+                assert (
+                    f"Account-{ACCOUNT_NUM} ({ACCOUNT_EMAIL}): the old login in "
+                    "its session profile could not be removed"
+                ) in err
+                assert "check the permissions on the folder" in err
+                assert session_mod.is_session_stale(session_dir)
         finally:
             session_dir.chmod(0o700)
 
@@ -3341,6 +3347,7 @@ class TestGuards:
             (None, "legacy"),
             ("parent", "sibling"),
             ("parent", None),
+            ("parent", "sibling_without_dir"),
         ],
         ids=[
             "denied_with_legacy_marker",
@@ -3348,20 +3355,18 @@ class TestGuards:
             "writable_with_marker",
             "denied_parent_with_sibling_marker",
             "denied_parent_no_marker",
+            "denied_parent_dir_already_gone",
         ],
     )
     def test_delete_session_profile_survives_a_denied_dir_with_legacy_marker(
         self, seeded_switcher, caplog, deny, marker
     ):
-        """`clear_session_stale` unlinks two marker locations: a legacy CHILD
-        of the profile dir, and the SIBLING (in the profile dir's PARENT)
-        that is where every marker is written today. The
-        `rmtree(ignore_errors=True)` right above it already tolerates EACCES
-        on the profile dir -- neither `unlink` does on its own, so only the
-        COMBINATION (a denied dir + a marker actually inside it) raises,
-        right after `remove_account` has already deleted the credentials but
-        before it writes the roster. Covers both marker locations and both
-        denied dirs (the profile dir itself, and its parent)."""
+        """A denied profile dir, or a denied parent, must not raise:
+        `remove_account` has already deleted the credentials and still has to
+        write the roster. What is left on disk is named at WARNING+. A folder
+        that stays is marked stale, or the warning says it could not be. A
+        folder already gone whose marker cannot be cleared is warned about as
+        that marker, not reported as removed."""
         session_dir = session_dir_for(
             seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
         )
@@ -3370,6 +3375,9 @@ class TestGuards:
         if marker == "legacy":
             (session_dir / session_mod.STALE_MARKER).touch()
         elif marker == "sibling":
+            stale_marker_for(session_dir).touch()
+        elif marker == "sibling_without_dir":
+            shutil.rmtree(session_dir)
             stale_marker_for(session_dir).touch()
         denied_dir = session_dir if deny == "child" else session_dir.parent
         if deny:
@@ -3407,6 +3415,9 @@ class TestGuards:
             assert session_mod.is_session_stale(session_dir) or (
                 "could not be marked stale" in warned[0].getMessage()
             )
+        if marker == "sibling_without_dir":
+            assert "Left: its stale marker" in warned[0].getMessage()
+            assert "Removed session profile" not in caplog.text
 
     @pytest.mark.skipif(
         sys.platform == "win32" or os.geteuid() == 0,

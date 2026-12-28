@@ -450,7 +450,7 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                 )
             )
         manager.exec_default(tail)
-    except (ClaudeSwitchError, OSError) as e:
+    except ClaudeSwitchError as e:
         error(f"Error: {e}")
         sys.exit(1)
     except KeyboardInterrupt:
