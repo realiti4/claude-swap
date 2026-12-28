@@ -10254,8 +10254,34 @@ class TestDisabledWhileInUse:
         assert "lastSwitchAt" not in harness.state()
         assert switcher.was_disabled_in_use("3") is (stays_on == 3)
 
+    @pytest.mark.parametrize("act, switched", [("leave", True), ("enable", False)])
+    def test_a_switch_by_hand_to_it_outlasts_a_check_under_way(
+        self, harness, act, switched
+    ):
+        switcher = harness.switcher
+        switcher.set_account_disabled("1", True)
+        drop = switcher._drop_disabled_in_use
+
+        # Once "already on" is decided, and before the lock to keep it.
+        def first(num):
+            if act == "enable":
+                switcher.set_account_disabled("1", False)
+            else:
+                assert harness.tick_with_usage(self.LOW) is TickOutcome.SWITCHED
+            return drop(num)
+
+        with patch.object(switcher, "_drop_disabled_in_use", side_effect=first):
+            result = switcher.switch_to("1", json_output=True)
+
+        assert result["switched"] is switched
+        assert harness.active_number() == 1
+        assert not switcher.was_disabled_in_use("1")
+
     @pytest.mark.parametrize(
-        "act", ["switch-to-it", "enable", "disable-the-target-elsewhere"])
+        "act",
+        ["switch-to-it", "enable", "disable-the-target-elsewhere",
+         "log-in-elsewhere"],
+    )
     def test_a_change_made_just_before_the_switch_is_obeyed(self, harness, act):
         switcher = harness.switcher
         switcher.set_account_disabled("1", True)
@@ -10266,6 +10292,8 @@ class TestDisabledWhileInUse:
                 switcher.set_account_disabled("1", False)
             elif act == "switch-to-it":
                 switcher.switch_to("1", json_output=True)
+            elif act == "log-in-elsewhere":
+                harness.make_live("b@example.com", 2)
             else:
                 # Logged in to 3 outside cswap, disabled it there, and back.
                 harness.make_live("3@example.com", 3)

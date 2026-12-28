@@ -3213,12 +3213,17 @@ class AutoSwitchEngine:
             if self._stop.is_set():
                 raise _EngineStopped()
 
-            # Until the switch holds its lock the user may enable the account
-            # or switch by hand. A marked target is in use and to be left.
+            # Until the switch holds its lock the user may enable the account,
+            # switch by hand or log in to another one. A marked target was
+            # disabled by the user since it was chosen.
             def still_wanted(data: dict) -> bool:
                 marked = self.switcher._disabled_in_use_from_data
-                return not marked(data, number) and (
-                    trigger != "disabled-active" or marked(data, leaving)
+                if marked(data, number):
+                    return False
+                # A login drops no mark, so the account in use is asked too.
+                return trigger != "disabled-active" or (
+                    marked(data, leaving)
+                    and self.switcher.current_account_number() == leaving
                 )
 
             result = self.switcher.switch_to(

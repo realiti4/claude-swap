@@ -2720,17 +2720,17 @@ class ClaudeAccountSwitcher:
         data = self._get_sequence_data() or {}
         return self._disabled_in_use_from_data(data, account_num)
 
-    def _drop_disabled_in_use(self, account_num: str) -> None:
-        """Keep the account in use: a switch to it by hand was asked for."""
-        # Looked at first without the lock: with no mark, a no-op takes none.
-        if not self.was_disabled_in_use(account_num):
-            return
+    def _drop_disabled_in_use(self, account_num: str) -> bool:
+        """Keep the account in use: a switch to it by hand was asked for.
+        False when the mark is already gone."""
         with FileLock(self.lock_file):
             data = self._get_sequence_data() or {}
             record = data.get("accounts", {}).get(account_num) or {}
-            if record.pop("disabledInUse", None):
-                data["lastUpdated"] = get_timestamp()
-                self._write_json(self.sequence_file, data)
+            if not record.pop("disabledInUse", None):
+                return False
+            data["lastUpdated"] = get_timestamp()
+            self._write_json(self.sequence_file, data)
+        return True
 
     def disabled_account_numbers(self) -> list[str]:
         """Managed slots the user has disabled, in sequence order."""
@@ -9653,8 +9653,15 @@ class ClaudeAccountSwitcher:
                         target_account, email
                     )
                 if cur_slot == target_account and action != "reconcile":
-                    if proceed_if is None:
-                        self._drop_disabled_in_use(target_account)
+                    # With no mark, a no-op takes no lock.
+                    if (
+                        proceed_if is None
+                        and self._disabled_in_use_from_data(data, target_account)
+                        and not self._drop_disabled_in_use(target_account)
+                    ):
+                        # A switch or an enable came first, so what was found
+                        # above may no longer hold: decide again.
+                        return self.switch_to(identifier, json_output)
                     ref = account_ref(int(target_account), email)
                     if not json_output:
                         print(
