@@ -25,15 +25,8 @@ from claude_swap import oauth, printer, usage_store
 from claude_swap.autoswitch import (
     STATE_FILENAME,
     AutoSwitchEngine,
-    ThresholdMap,
     _active_reading_blind,
-    _binding_at,
     _headroom_by_account,
-    no_return_bar,
-    rank_candidates_pass,
-    rank_priority_candidates,
-    rank_verified_landings,
-    read_state_file,
 )
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.models import AccountsSnapshot
@@ -199,10 +192,17 @@ def clock_stamp() -> str:
 # ---------------------------------------------------------------------------
 
 
+def _engine_rules(**attributes: object) -> AutoSwitchEngine:
+    """The engine's rules without an engine, which would take locks: only the
+    attributes the called methods read are set."""
+    rules = AutoSwitchEngine.__new__(AutoSwitchEngine)
+    vars(rules).update(attributes)
+    return rules
+
+
 def read_engine_state(backup_dir: Path) -> dict:
-    """The engine's state file, read without its lock; {} for a missing or
-    garbled one."""
-    return read_state_file(backup_dir / STATE_FILENAME)
+    """The engine's state file as the engine reads it."""
+    return _engine_rules(state_path=backup_dir / STATE_FILENAME)._read_state()
 
 
 STAYING = "active account below its line: staying"
@@ -215,51 +215,36 @@ def rank_switch_candidates(
     active_number: str | None,
     *,
     state: dict,
-    reasons_out: dict[str, str] | None = None,
 ) -> tuple[list[str], str]:
-    """``(ordered, note)``: whom a tick on this snapshot and this engine
-    state would switch to, best first, and the line that says why that is
-    nobody, ``""`` when an account ranked. ``STAYING``: the tick runs no pass
-    because the active account is below its line.
+    """``(ordered, note)``: whom a tick on these readings and this engine state
+    would switch to, best first, and the line that says why that is nobody,
+    ``""`` when an account ranked.
 
-    Built from the engine's own pieces and admitted as ``_tick_inner`` admits.
-    ``reasons_out`` gets the cause for a candidate left out.
-
-    Not mirrored: a real tick first releasing a quarantine whose login was
-    replaced, the waits before a move (cooldown, unreadable ticks, idle
-    token), and whatever needs a request (peers read again, where they can
-    be, before an ``active-stale`` move, the refetch before a consume-first
-    or priority switch, the checks as a target is entered).
+    Built from the engine's own rules and admitted as ``_tick_inner`` admits.
+    Not mirrored: a quarantine released for a replaced login, the waits before
+    a move (cooldown, unreadable ticks, idle token), the new reads before one,
+    and the checks as a target is entered (a ``cswap run`` session that is
+    live or unreadable, another account's login in the slot, a failed refresh
+    or switch).
     """
-    reasons = {} if reasons_out is None else reasons_out
     accounts = {acc.number: acc for acc in snap.accounts}
     current = active_number
-    active = accounts.get(current)
-    if active is None:
+    if current not in accounts:
         return [], "no managed active account: nothing judged"
-    if active.kind == "api_key" and not settings.include_api_key_accounts:
+    if accounts[current].kind == "api_key" and not settings.include_api_key_accounts:
         return [], "active account is an API key with no quota to watch: nothing judged"
-    models = parse_model_names(settings.model)
+    rules = _engine_rules(_models=parse_model_names(settings.model))
     entries = {num: acc.usage for num, acc in accounts.items()}
     usage = {num: entry.decision_value() for num, entry in entries.items()}
-    headroom = _headroom_by_account(usage, models)
+    headroom = _headroom_by_account(usage, rules._models)
     policies = {num: acc.policy for num, acc in accounts.items()}
-    thresholds = ThresholdMap(
-        {n: p.threshold for n, p in policies.items() if p.threshold is not None},
-        settings.threshold,
-    )
+    thresholds = rules._resolve_thresholds(settings, policies=policies)
     priority = settings.strategy == "priority-consume-first"
     consume_first = settings.strategy == "consume-first"
 
     active_headroom = headroom[current]
-    below = False
-    if active_headroom is not None:
-        binding = _binding_at(usage[current], settings, models, thresholds[current])
-        below = (
-            not binding.over
-            if binding is not None
-            else (100.0 - active_headroom) < thresholds[current]
-        )
+    binding = rules._binding(usage[current], settings, thresholds[current])
+    below = binding is not None and not binding.over
     if (active_headroom is None or below) and _active_reading_blind(
         entries[current], now
     ):
@@ -278,85 +263,60 @@ def rank_switch_candidates(
     switchable = [n for n, a in accounts.items() if a.switchable and not a.disabled]
     quarantine = state.get("quarantine")
     quarantined = set(quarantine) if isinstance(quarantine, dict) else set()
+    quarantined |= {
+        n for n, a in accounts.items()
+        if a.login_expires_at is not None and a.login_expires_at <= now
+    }
     candidates = [n for n in switchable if n != current and n not in quarantined]
     oauth_candidates = [n for n in candidates if accounts[n].kind != "api_key"]
-    api_key_candidates = (
-        [n for n in candidates if accounts[n].kind == "api_key"]
-        if settings.include_api_key_accounts
-        else []
-    )
-    reasons.update(dict.fromkeys(quarantined, "quarantined"))
-    reasons.update({n: "disabled" for n, a in accounts.items() if a.disabled})
 
     if trigger == "active-stale":
-        ordered = rank_verified_landings(
-            models=models, oauth_candidates=oauth_candidates, entries=entries,
-            usage=usage, headroom=headroom, settings=settings, now=now,
-            thresholds=thresholds, policies=policies, reasons=reasons,
+        ordered = rules._rank_verified_landings(
+            oauth_candidates=oauth_candidates, entries=entries, usage=usage,
+            headroom=headroom, settings=settings, now=now,
+            thresholds=thresholds, policies=policies,
         )
     elif priority:
-        ordered, _known, _reset = rank_priority_candidates(
+        ordered, _known, _reset = rules._rank_priority_candidates(
             oauth_candidates=oauth_candidates, usage=usage, headroom=headroom,
             current=current, active_enabled=current in switchable,
             settings=settings, now=now, thresholds=thresholds,
-            policies=policies, models=models,
+            policies=policies,
         )
-        for num in oauth_candidates:
-            if num in ordered:
-                continue
-            if headroom[num] is None:
-                reasons[num] = "usage unreadable"
-            elif headroom[num] <= 0:
-                reasons[num] = "at its limit"
-            elif not AutoSwitchEngine._priority_ready(
-                usage[num], headroom[num], settings, thresholds[num], models
-            ):
-                reasons[num] = "over the switch threshold"
-            else:
-                reasons[num] = "ranks after the active account"
     else:
-        no_return, recovered = no_return_bar(
-            models=models, trigger=trigger, state=state, usage=usage,
-            headroom=headroom, current=current,
-            active_headroom=active_headroom, settings=settings, now=now,
+        recovered = rules._left_account_recovered(
+            state, usage, headroom, active_headroom, settings, now, current,
             thresholds=thresholds, entries=entries,
         )
+        no_return = rules._no_return_account(
+            trigger, state, headroom, active_headroom, recovered, settings,
+            current, usage=usage, thresholds=thresholds,
+        )
 
-        def ranked(barred: str | None) -> tuple[list[str], dict[str, str]]:
-            why: dict[str, str] = {}
-            ordered, _known, _reset = rank_candidates_pass(
-                models=models, trigger=trigger, consume_first=consume_first,
+        def ranked(barred: str | None) -> list[str]:
+            return rules._rank_candidates(
+                trigger=trigger, consume_first=consume_first,
                 oauth_candidates=oauth_candidates, no_return=barred,
                 usage=usage, headroom=headroom, current=current,
                 active_headroom=active_headroom, settings=settings, now=now,
-                thresholds=thresholds, reasons=why,
-            )
-            return ordered, why
+                thresholds=thresholds,
+            )[0]
 
-        ordered, why = ranked(no_return)
+        ordered = ranked(no_return)
         if no_return is not None and not ordered and recovered:
-            unbarred = ranked(None)
-            if unbarred[0]:
-                ordered, why = unbarred
-        reasons.update(why)
-    # The last resort. A priority or consume-first move below the line never
-    # takes it (an API-key account has no weekly window to consume), and an
-    # active-stale move lands on a measured account only.
-    if not ordered and trigger not in ("active-stale", "consume-first", "priority"):
-        ordered = api_key_candidates
-    api_key_cause = (
-        "API key: last resort only" if settings.include_api_key_accounts
-        else "API key, not included"
-    )
-    reasons.update({
-        n: api_key_cause for n in candidates
-        if accounts[n].kind == "api_key" and n not in ordered
-    })
+            ordered = ranked(None)
+    # The last resort, for an account that has to be left now.
+    if (
+        not ordered
+        and settings.include_api_key_accounts
+        and trigger in ("proactive", "at-limit", "failover")
+    ):
+        ordered = [n for n in candidates if accounts[n].kind == "api_key"]
     if ordered:
         return ordered, ""
     if trigger == "active-stale":
-        return ordered, "no candidate qualifies on the last readings"
-    return ordered, "no candidate qualifies"
+        return [], "no candidate qualifies on the last readings"
+    return [], "no candidate qualifies"
 
 
 __all__ = [

@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import unicodedata
 from pathlib import Path
 
 from claude_swap.fsutil import atomic_write_text
@@ -30,10 +31,39 @@ def normalize_path(p: str | Path) -> str:
 
     Expands ``~``, makes the path absolute, resolves symlinks, and applies
     ``os.path.normcase`` (case-folding on Windows, a no-op on POSIX) so the
-    same directory always produces the same key regardless of how it was typed.
+    same directory produces the same key regardless of how it was typed. The
+    exception is macOS, where case and Unicode form stay as typed although the
+    file system ignores both; ``_find_key`` matches those.
     """
     resolved = Path(p).expanduser().resolve()
     return os.path.normcase(str(resolved))
+
+
+def _fold(path: str) -> str:
+    """``path`` without the case and Unicode form that macOS ignores."""
+    return unicodedata.normalize("NFC", path.casefold())
+
+
+def _find_key(mappings: dict[str, dict], path: str) -> str | None:
+    """The key stored for the normalized ``path``, in whatever spelling.
+
+    A key that differs only in case or Unicode form counts when both name the
+    same directory on disk, which they don't on a case-sensitive volume. No
+    other key is looked up on disk, so a mapped directory on an unreachable
+    volume cannot hold up the lookup of an unrelated one.
+    """
+    if path in mappings:
+        return path
+    folded = _fold(path)
+    for key in mappings:
+        if _fold(key) != folded:
+            continue
+        try:
+            if os.path.samefile(key, path):
+                return key
+        except OSError:
+            continue
+    return None
 
 
 class MappingStore:
@@ -61,12 +91,15 @@ class MappingStore:
 
     def get(self, path: str | Path) -> dict | None:
         """Exact-match lookup for a normalized path (no ancestor walk)."""
-        return self.load().get(normalize_path(path))
+        mappings = self.load()
+        key = _find_key(mappings, normalize_path(path))
+        return None if key is None else mappings[key]
 
     def set(self, path: str | Path, email: str, org_uuid: str) -> None:
         """Upsert a mapping for ``path`` and persist atomically."""
         mappings = self.load()
-        mappings[normalize_path(path)] = {
+        key = normalize_path(path)
+        mappings[_find_key(mappings, key) or key] = {
             "email": email,
             "organizationUuid": org_uuid or "",
             "added": get_timestamp(),
@@ -76,8 +109,10 @@ class MappingStore:
     def remove(self, path: str | Path) -> bool:
         """Delete the mapping for ``path``; return whether one was removed."""
         mappings = self.load()
-        if mappings.pop(normalize_path(path), None) is None:
+        key = _find_key(mappings, normalize_path(path))
+        if key is None:
             return False
+        del mappings[key]
         self._write(mappings)
         return True
 
@@ -101,20 +136,16 @@ class MappingStore:
         """Return (key, entry) of the longest mapped ancestor of ``cwd``.
 
         A mapping matches when its directory equals ``cwd`` or is an ancestor
-        of it. The most specific (longest path) match wins, so nested folders
-        inherit the closest mapping. All candidates lie on the single
-        root→cwd chain, so the longest key string is the deepest match.
+        of it. The search goes from ``cwd`` up to the root, so nested folders
+        inherit the closest mapping.
         """
+        mappings = self.load()
         target = Path(normalize_path(cwd))
-        best: tuple[str, dict] | None = None
-        best_len = -1
-        for key, entry in self.load().items():
-            candidate = Path(key)
-            if candidate == target or candidate in target.parents:
-                if len(key) > best_len:
-                    best = (key, entry)
-                    best_len = len(key)
-        return best
+        for directory in (target, *target.parents):
+            key = _find_key(mappings, str(directory))
+            if key is not None:
+                return key, mappings[key]
+        return None
 
     def _write(self, mappings: dict[str, dict]) -> None:
         """Atomically write the mappings file (temp beside it + rename)."""
