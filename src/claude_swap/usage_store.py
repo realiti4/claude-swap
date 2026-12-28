@@ -43,6 +43,8 @@ from claude_swap.poll_policy import (
     EDGE_BACKOFF_S,
     EXHAUSTED_INTERVAL_S,
     JITTER_FRAC,
+    NO_PLAN_BACKOFF_S,
+    NO_PLAN_ERROR,
     POST_429_MIN_INTERVAL_S,
     RECENT_429_WINDOW_S,
     RESET_SLACK_S,
@@ -486,12 +488,12 @@ def due_candidates(
         # it on every claim) or the last measurement, whichever is later. A
         # fetch-path sentinel -- a live session's expired or refused
         # credential -- records no measurement, plan or backoff, so keyed on
-        # ``fetchedAt`` alone that slot stayed the stalest due row and took
-        # this pick every tick while the other alternates went unpolled;
-        # keyed on the attempt, a no-op pick rotates to the back and only
-        # fills ticks nothing else is due on, where re-deriving it costs no
-        # request. An adopted reading (``adopt``) moves ``fetchedAt`` with no
-        # attempt, hence the later of the two. A never-touched row keys 0.
+        # ``fetchedAt`` alone that slot would stay the stalest due row and
+        # take every one-row pick (``due_candidate``, the disabled accounts)
+        # while the other rows went unpolled; keyed on the attempt, it
+        # rotates to the back. An adopted reading (``adopt``) moves
+        # ``fetchedAt`` with no attempt, hence the later of the two. A
+        # never-touched row keys 0.
         due.append(
             (max(entry.fetched_at or 0.0, entry.last_attempt_at or 0.0), num)
         )
@@ -1221,10 +1223,14 @@ class UsageStore:
                     # Kept across later successes: the poll planner floors the
                     # cadence while a 429 is recent (see UsageEntry.last_429_at).
                     row["last429At"] = now
-                row["backoffUntil"] = now + _failure_backoff_s(
-                    failures,
-                    rec.retry_after_s,
-                    rate_limited=rec.error == "http-429",
+                row["backoffUntil"] = now + (
+                    NO_PLAN_BACKOFF_S
+                    if rec.error == NO_PLAN_ERROR
+                    else _failure_backoff_s(
+                        failures,
+                        rec.retry_after_s,
+                        rate_limited=rec.error == "http-429",
+                    )
                 )
                 # Only a permanent-auth failure advances the dead-token count; a
                 # transient error (429/timeout) leaves it as-is — it is no
