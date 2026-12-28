@@ -842,10 +842,10 @@ class AutoSwitchEngine:
         self.dry_run = dry_run
         self.state_path = state_path or (switcher.backup_dir / STATE_FILENAME)
         self.clock = clock
-        # Only one LIVE engine per machine: at-limit and failover skip the
-        # cooldown, so a second one would undo the first's switch. It is put
-        # on standby (`dry_run` until the lock is free), not refused, so a
-        # second TUI still shows its dashboard. The OS drops the lock of a
+        # Only one LIVE engine per machine: at-limit, failover and weekly-capped
+        # skip the cooldown, so a second one would undo the first's switch. It
+        # is put on standby (`dry_run` until the lock is free), not refused, so
+        # a second TUI still shows its dashboard. The OS drops the lock of a
         # killed holder.
         self._live_lock: FileLock | None = None
         self.demoted_from_live = False
@@ -1771,11 +1771,22 @@ class AutoSwitchEngine:
                 )
             )
             return TickOutcome.NO_ACTION
+
+        def held(detail: str = "") -> str:
+            """``detail`` of a tick that stays, plus what a weekly cap holds now."""
+            return "; ".join(filter(None, (detail, *(
+                f"account {n} is at its weekly cap ({capped[n][0]} "
+                f"{pct_label(capped[n][1])}% >= "
+                f"{pct_label(policies[n].weekly_cap)}%)"
+                for n in (current, *oauth_candidates)
+                if n in capped
+            ))))
+
         if not oauth_candidates and not api_key_candidates:
             # Won't change until the user adds/recovers an account — no point
             # re-polling at full cadence.
             self._blocked_wait_long = True
-            self._emit(NoSwitchEvent(reason="no-candidates"))
+            self._emit(NoSwitchEvent(reason="no-candidates", detail=held()))
             return TickOutcome.BLOCKED
 
         consume_first = settings.strategy == "consume-first"
@@ -1991,9 +2002,13 @@ class AutoSwitchEngine:
             # nudge — those API-key accounts have no weekly window to consume.
             ordered = api_key_candidates
 
-        if not ordered and trigger == "weekly-capped":
+        # Measured headroom: a weekly cap is neither a limit nor exhaustion.
+        measured = _headroom_by_account(usage, self._models)
+        own = measured.get(current)
+        if not ordered and trigger == "weekly-capped" and (own is None or own > 0):
             # Nothing can serve. Move to the account at its limit that is back
             # soonest: work pauses there instead of going on past the cap.
+            # Work at its own limit is paused already and stays.
             ordered = sorted(
                 (
                     n for n in oauth_candidates
@@ -2005,13 +2020,6 @@ class AutoSwitchEngine:
             )
 
         if not ordered:
-            held = "".join(
-                f"; account {n} is at its weekly cap ({capped[n][0]} "
-                f"{pct_label(capped[n][1])}% >= "
-                f"{pct_label(policies[n].weekly_cap)}%)"
-                for n in (current, *oauth_candidates)
-                if n in capped
-            )
             if priority_active_ready:
                 self._emit(NoSwitchEvent(
                     reason="already-consuming-priority",
@@ -2021,7 +2029,7 @@ class AutoSwitchEngine:
             if priority_mode:
                 self._emit(NoSwitchEvent(
                     reason="no-qualifying-candidate",
-                    detail="no candidate is below every switch line with readable usage; waiting for recovery" + held,
+                    detail=held("no candidate is below every switch line with readable usage; waiting for recovery"),
                 ))
                 return TickOutcome.BLOCKED
             if not any_known:
@@ -2030,7 +2038,7 @@ class AutoSwitchEngine:
                 self._emit(
                     NoSwitchEvent(
                         reason="no-comparison",
-                        detail="no candidate has readable usage",
+                        detail=held("no candidate has readable usage"),
                     )
                 )
                 return TickOutcome.BLOCKED
@@ -2070,8 +2078,6 @@ class AutoSwitchEngine:
             # gate, or one whose usage is unreadable this tick, can become
             # viable at any moment — and the active account can hit 100% and
             # need the at-limit escape — so those keep the normal cadence.
-            # Judged on measured headroom: a weekly cap is not exhaustion.
-            measured = _headroom_by_account(usage, self._models)
             judged = oauth_candidates + [current] * (current in capped)
             truly_exhausted = all(
                 (h := measured.get(n)) is not None and h <= 0 for n in judged
@@ -2080,10 +2086,10 @@ class AutoSwitchEngine:
                 self._emit(
                     NoSwitchEvent(
                         reason="no-qualifying-candidate",
-                        detail=(
+                        detail=held(
                             "no candidate is below its switch lines and better "
                             "than the active account by the hysteresis "
-                            "margin, or usage is unreadable this tick" + held
+                            "margin, or usage is unreadable this tick"
                         ),
                     )
                 )
@@ -2223,7 +2229,7 @@ class AutoSwitchEngine:
                 )
             )
             return TickOutcome.ERROR
-        self._emit(NoSwitchEvent(reason="no-viable-target"))
+        self._emit(NoSwitchEvent(reason="no-viable-target", detail=held()))
         return TickOutcome.BLOCKED
 
     def _no_return_account(

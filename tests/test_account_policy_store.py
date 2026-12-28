@@ -473,7 +473,7 @@ class TestPolicySurvivesSlotReadd(PolicyStoreBase):
         s.set_account_weekly_cap(num, 90)
 
     def test_every_setter_written_key_is_carried(self, temp_home: Path):
-        """Whatever the four setters put on a record is exactly what a rebuild
+        """Whatever the five setters put on a record is exactly what a rebuild
         keeps, so a new per-account setting cannot be added to one side only."""
         s = self._fleet(temp_home, count=1)
         before = dict(self._record(s, "1"))

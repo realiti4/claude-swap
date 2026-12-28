@@ -8424,7 +8424,7 @@ class ClaudeAccountSwitcher:
         - ``(None, "capped")``: the same, with a weekly cap holding one of them
         - ``(None, "none")`` — no other switchable account exists
 
-        An account at its weekly cap counts as having no headroom.
+        An account at its weekly cap has no headroom and is never the target.
         Ties (including current-vs-other) resolve in favour of staying put.
         Never raises on network failure.
         """
@@ -8463,8 +8463,8 @@ class ClaudeAccountSwitcher:
 
         # max() keeps the first maximal element; `known` preserves rotation
         # order, so ties resolve to the earliest slot.
-        best_headroom, best_num = max(known, key=lambda t: t[0])
-        if best_headroom > current_headroom:
+        best_headroom, best_num = max(known, key=lambda t: (t[1] not in capped, t[0]))
+        if best_headroom > current_headroom and best_num not in capped:
             return best_num, ""
 
         # Current is at least as good as every account we can measure. Stay —
@@ -9225,6 +9225,7 @@ class ClaudeAccountSwitcher:
                     )
                 target = fallback
             op = self._perform_switch(target, emit_output=not json_output)
+            self._warn_weekly_cap(target, json_output, warnings)
             return (
                 self._switch_result_from_op(op, strategy_label, warnings)
                 if json_output else None

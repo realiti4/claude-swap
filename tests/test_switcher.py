@@ -9845,6 +9845,7 @@ class TestUsageAwareSwitch:
             ("best", "2", (50, None, 40), 3, ""),
             ("best", "1", (None, 50, 40), 3, ""),
             ("best", "1", (None, 100, 100), 1, "usage limits or weekly caps"),
+            ("best", "2", (103, None, 100), 3, ""),
             ("next-available", "2", (0, None, 40), 3, "Account-2 (at weekly cap)"),
             ("next-available", "23", (0, None, None), 1, "limit or weekly cap"),
         ],
@@ -9872,14 +9873,17 @@ class TestUsageAwareSwitch:
         assert said in "".join(capsys.readouterr())
 
     @pytest.mark.parametrize("json_output", [False, True])
-    @pytest.mark.parametrize("direct", [True, False])
+    @pytest.mark.parametrize("how", ["direct", "rotation", "no-live-login"])
     def test_a_switch_onto_a_capped_account_is_made_and_warned_about(
-        self, temp_home: Path, capsys, json_output, direct
+        self, temp_home: Path, capsys, json_output, how
     ):
         s = self._setup(temp_home)
         self._seed(s, 1, "a@example.com")
         self._seed(s, 2, "b@example.com")
-        self._make_live(temp_home, "a@example.com", 1)
+        if how == "no-live-login":
+            s.set_account_disabled("1", True)
+        else:
+            self._make_live(temp_home, "a@example.com", 1)
         s.set_account_weekly_cap("2", 90)
         stored = {"2": UsageEntry(
             last_good={"seven_day": {"pct": 92.0}}, fetched_at=0.0, age_s=0.0
@@ -9888,7 +9892,7 @@ class TestUsageAwareSwitch:
             s, "usage_entries_by_account", return_value=stored
         ) as read, patch.object(s, "list_accounts"):
             result = (
-                s.switch_to("2", json_output=json_output) if direct
+                s.switch_to("2", json_output=json_output) if how == "direct"
                 else s.switch(json_output=json_output)
             )
 

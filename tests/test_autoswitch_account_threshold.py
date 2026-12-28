@@ -1385,25 +1385,41 @@ class TestWeeklyCap:
         assert h.active_number() == 1, _reasons(h)
 
     @pytest.mark.parametrize(
-        ("cap", "usage", "trigger"),
+        ("cap", "usage", "peers_7d", "trigger"),
         [
-            (50, _usage7(80, 10), None),
+            (50, _usage7(80, 10), 10, None),
             (90, {**_usage7(10, 10), "scoped": [{"name": "Fable", "pct": 92}]},
-             "weekly-capped"),
+             10, "weekly-capped"),
+            (90, _usage7(100, 91), 100, None),
+            (90, _usage7(10, 91), 100, "weekly-capped"),
+            (90, {"scoped": [{"name": "Fable", "pct": 92}]}, 100, "weekly-capped"),
         ],
-        ids=["5h-never-counts", "per-model-without-model-setting"],
+        ids=["5h-never-counts", "per-model", "at-limit", "room-left", "unmeasured"],
     )
-    def test_which_readings_reach_a_cap(self, temp_home, cap, usage, trigger):
+    def test_what_moves_off_a_cap(self, temp_home, cap, usage, peers_7d, trigger):
         h = _fleet(temp_home, threshold=99.9)
         h.switcher.set_account_weekly_cap("1", cap)
-        h.tick_with_usage({"1": usage, "2": _usage7(10, 10), "3": _usage7(10, 10)})
+        peer = _usage7(10, peers_7d)
+        h.tick_with_usage({"1": usage, "2": peer, "3": peer})
         assert _trigger(h) == trigger
+
+    @pytest.mark.parametrize(
+        "reason", ["no-candidates", "no-comparison", "no-viable-target"]
+    )
+    def test_a_capped_account_that_stays_is_named(self, temp_home, reason):
+        h = _fleet(temp_home)
+        h.switcher.set_account_weekly_cap("1", 90)
+        for num in "23" if reason == "no-candidates" else "":
+            h.switcher.set_account_disabled(num, True)
+        peer = _usage7(10, 10) if reason == "no-viable-target" else None
+        with patch.object(h.engine, "_freshen_target", return_value="invalid_grant"):
+            outcome = h.tick_with_usage({"1": _usage7(10, 91), "2": peer, "3": peer})
+        assert outcome is TickOutcome.BLOCKED and _reasons(h) == [reason]
+        assert _details(h)[-1].endswith("account 1 is at its weekly cap (7d 91% >= 90%)")
 
     @pytest.mark.parametrize("strategy", _STRATEGIES)
     @pytest.mark.parametrize("peers_7d", [91, 100])
-    def test_every_account_capped_stays_and_says_why(
-        self, temp_home, strategy, peers_7d
-    ):
+    def test_every_account_capped_stays(self, temp_home, strategy, peers_7d):
         h = _fleet(temp_home, strategy=strategy)
         for num in ("1", "2", "3"):
             h.switcher.set_account_weekly_cap(num, 90)
@@ -1417,9 +1433,7 @@ class TestWeeklyCap:
         )
         assert "all-exhausted" not in h.kinds()
 
-    def test_a_capped_peer_under_its_lines_leaves_the_all_over_rule_on(
-        self, temp_home
-    ):
+    def test_a_capped_peer_keeps_the_all_over_rule_on(self, temp_home):
         h = _fleet(temp_home)
         h.switcher.set_account_weekly_cap("2", 50)
         h.tick_with_usage(
@@ -1442,9 +1456,7 @@ class TestWeeklyCap:
         assert (h.active_number(), _trigger(h)) == (3, "active-stale"), _reasons(h)
 
     @pytest.mark.parametrize("error", [None, "http-429"])
-    def test_a_capped_active_has_every_peer_read_before_the_move(
-        self, temp_home, error
-    ):
+    def test_a_capped_active_reads_every_peer(self, temp_home, error):
         """65% is far from every line, so only the cap asks for the peers."""
         h = _fleet(temp_home)
         h.switcher.set_account_weekly_cap("1", 60)
