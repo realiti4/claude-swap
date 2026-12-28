@@ -12,6 +12,7 @@ import datetime as _dt
 import json
 import plistlib
 import sys
+import threading
 from pathlib import Path
 from unittest.mock import MagicMock, call
 
@@ -690,6 +691,113 @@ def test_take_worker_snapshot_bypasses_store_only_on_explicit_refresh():
     )
     assert store_only is False
     assert calls[-1] == (False, False)
+
+
+# --- quit waits for the background threads -------------------------------------
+
+class _HeldEngine:
+    """An engine whose thread ends only when the test says so, stopped or not."""
+
+    built: list = []
+
+    def __init__(self, *_args, **_kwargs):
+        self.release = threading.Event()
+        self.ended = False
+        self.built.append(self)
+
+    def run_loop(self):
+        self.release.wait(10)
+        self.ended = True
+
+    def stop(self):
+        pass
+
+
+def _app_with_real_threads(tmp_path, monkeypatch):
+    """The app ``menubar.run`` builds over a stand-in rumps, its worker idle."""
+    apps = []
+
+    class App:
+        def __init__(self, *_args, **_kwargs):
+            self.menu = MagicMock()
+
+        def run(self):
+            apps.append(self)
+
+    monkeypatch.setitem(sys.modules, "rumps", MagicMock(App=App))
+    monkeypatch.setitem(sys.modules, "AppKit", MagicMock())
+    monkeypatch.setattr(app_bundle, "maybe_reexec", lambda _dir: None)
+    monkeypatch.setattr(app_bundle, "in_bundle", lambda: True)
+    monkeypatch.setattr(menubar, "launch_agent", MagicMock())
+    monkeypatch.setattr(menubar, "framework_build_warning", lambda: None)
+    monkeypatch.setattr("claude_swap.autoswitch.AutoSwitchEngine", _HeldEngine)
+    _HeldEngine.built = []
+    switcher = MagicMock()
+    switcher.backup_dir = tmp_path
+    with monkeypatch.context() as m:
+        m.setattr(menubar.threading, "Thread", MagicMock())  # no first refresh
+        menubar.run(switcher)
+    app = apps[0]
+    app._worker = lambda *_args: None
+    app._refreshing = False
+    app.refresh_async()
+    return app
+
+
+@pytest.mark.parametrize("restarts", [0, 1], ids=["running", "replaced"])
+def test_quit_waits_for_every_engine_thread(tmp_path, monkeypatch, restarts):
+    """A tick can hold a posted refresh grant, and the threads are daemons."""
+    app = _app_with_real_threads(tmp_path, monkeypatch)
+    app._start_engine()
+    for _ in range(restarts):
+        app._restart_engine()
+    engines = list(_HeldEngine.built)
+    at_quit = []
+    sys.modules["rumps"].quit_application.side_effect = (
+        lambda: at_quit.append([e.ended for e in engines])
+    )
+    # The replaced engine's tick is the last to end.
+    timers = [
+        threading.Timer(0.3 - 0.2 * i, e.release.set) for i, e in enumerate(engines)
+    ]
+    for timer in timers:
+        timer.start()
+
+    app.on_quit(None)
+
+    assert at_quit == [[True] * (restarts + 1)]
+    app.switcher._logger.warning.assert_not_called()
+
+
+def test_quit_waits_for_the_refresh_worker(tmp_path, monkeypatch):
+    app = _app_with_real_threads(tmp_path, monkeypatch)
+    release, ended = threading.Event(), []
+    app._worker = lambda *_args: (release.wait(10), ended.append(True))
+    app._refreshing = False
+    app.refresh_async()
+    at_quit = []
+    sys.modules["rumps"].quit_application.side_effect = (
+        lambda: at_quit.append(list(ended))
+    )
+    threading.Timer(0.2, release.set).start()
+
+    app.on_quit(None)
+
+    assert at_quit == [[True]]
+
+
+def test_quit_gives_up_on_a_thread_that_never_ends(tmp_path, monkeypatch):
+    monkeypatch.setattr(menubar, "QUIT_WAIT_S", 0.2, raising=False)
+    app = _app_with_real_threads(tmp_path, monkeypatch)
+    app._start_engine()
+    (engine,) = _HeldEngine.built
+    try:
+        app.on_quit(None)
+        assert not engine.ended
+        sys.modules["rumps"].quit_application.assert_called_once_with()
+        app.switcher._logger.warning.assert_called_once()
+    finally:
+        engine.release.set()
 
 
 # --- a window whose recorded reset has passed (issue #376) ---------------------
