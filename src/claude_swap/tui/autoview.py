@@ -349,6 +349,7 @@ class AutoScreen(Screen):
         models = parse_model_names(settings.model) if settings else ()
         threshold = settings.threshold if settings else 90.0
         weekly = settings.weekly_threshold if settings else None
+        now = time.time()
         candidates = [
             acc for acc in snap.accounts
             if acc.number != active_number and acc.switchable
@@ -360,7 +361,7 @@ class AutoScreen(Screen):
                 acc.policy.threshold if acc.policy.threshold is not None else threshold
             )
             binding = binding_window(
-                oauth.relevant_windows(acc.usage.ranking_value(time.time()), models),
+                oauth.relevant_windows(acc.usage.ranking_value(now), models),
                 line,
                 weekly,
                 scale=threshold,
@@ -385,10 +386,14 @@ class AutoScreen(Screen):
                 # The raw pct of the window that binds, and — only once the
                 # lines differ, globally or for this account — the line it is
                 # judged against.
-                entry.append(
-                    f"  {binding.label} {binding.pct:3.0f}% used",
-                    style=palette.severity(binding.pct),
-                )
+                if oauth.window_reset_passed({"resets_at": binding.resets_at}, now):
+                    # Ranked as unused, but not a reading: shown as unknown.
+                    entry.append(f"  {binding.label} ?", style=palette.muted)
+                else:
+                    entry.append(
+                        f"  {binding.label} {binding.pct:3.0f}% used",
+                        style=palette.severity(binding.pct),
+                    )
                 if weekly is not None or acc.policy.threshold is not None:
                     entry.append(
                         f" (line {pct_label(binding.line)}%)", style=palette.muted

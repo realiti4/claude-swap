@@ -405,7 +405,7 @@ class UsageEntry:
         return True
 
     def decision_value(self) -> dict | str | None:
-        """The ``dict | sentinel | None`` value switch decisions run on.
+        """The ``dict | sentinel | None`` value trusted enough to decide on.
 
         Sentinel wins; else last-good while it is recent enough to trust
         (≤ ``STALE_OK_S``, or ``trust_extended`` for deliberate staleness);

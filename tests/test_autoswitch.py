@@ -757,7 +757,9 @@ class TestDecisionTable:
         assert harness.engine._sleep_until_ts is not None
 
     @pytest.mark.parametrize("offset", [-60.0, 0.0])
-    def test_all_exhausted_ignores_non_future_reset(self, harness, offset):
+    def test_a_full_window_whose_reset_has_come_is_not_exhausted(
+        self, harness, offset
+    ):
         from datetime import datetime, timezone
 
         reset = (
@@ -773,6 +775,8 @@ class TestDecisionTable:
         assert outcome is TickOutcome.NO_ACTION
         assert not any(isinstance(e, AllExhaustedEvent) for e in harness.events)
         assert harness.engine._sleep_until_ts is None
+        # Handed such a reading unaltered, it still names no time to sleep to.
+        assert harness.engine._earliest_recovery({"2": _usage(100, reset)}) is None
 
 
 class TestEndedWindows:

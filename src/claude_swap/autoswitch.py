@@ -301,8 +301,8 @@ class PollEvent(AutoSwitchEvent):
     windows: dict[str, dict[str, float]] = field(default_factory=dict)
     # The switch line of the weekly windows (7d and per-model) when one is
     # configured; ``threshold`` stays the 5h window's. Additive field, emitted
-    # only when set. Every pct above stays RAW: the lines are applied where
-    # the engine compares, never to the numbers it logs.
+    # only when set. No pct above is scaled by a line: the lines are applied
+    # where the engine compares. A window past its reset reads 0.
     weekly_threshold: float | None = None
 
     def _fields(self) -> dict:
@@ -680,7 +680,7 @@ def _ref(number: str, email: str) -> dict:
 def _headroom_by_account(
     usage: dict[str, dict | str | None], models: tuple[str, ...]
 ) -> dict[str, float | None]:
-    """Per-account headroom derived from decision values."""
+    """Per-account headroom derived from ``UsageEntry.ranking_value`` readings."""
     return {
         num: oauth.account_headroom(
             value if isinstance(value, dict) else None, models
@@ -2984,7 +2984,8 @@ class AutoSwitchEngine:
         fetch (shared with every other surface), not by the engine.
 
         Returns ``(entries, usage, headroom)`` where ``usage`` carries
-        decision values and ``headroom`` the derived headroom per account.
+        ranking values (``UsageEntry.ranking_value``) and ``headroom`` the
+        derived headroom per account.
         """
         now = self.clock()
         # Quarantined accounts can never be switch targets, so spending a

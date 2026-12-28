@@ -8561,11 +8561,11 @@ class ClaudeAccountSwitcher:
         accounts_info: list[tuple[int, str, str, str, bool, str, str]],
         entries: dict[str, UsageEntry],
     ) -> dict[str, oauth.Availability]:
-        """Each slot's ``oauth.Availability``, judged as the usage-aware switch
-        strategies judge it: on the decision-grade value
+        """Each slot's ``oauth.Availability``, judged on the decision-grade value
         (``UsageEntry.decision_value``) and the windows ``autoswitch.model``
-        names. A sentinel such as "token expired", or a reading too old to act
-        on, leaves the account unknown."""
+        names, a window past its reset counting as unused as it does for the
+        usage-aware switch strategies. A sentinel such as "token expired", or a
+        reading too old to act on, leaves the account unknown."""
         models = self._poll_policy_inputs()[2]
         now = self._usage_store.clock()
         out: dict[str, oauth.Availability] = {}
