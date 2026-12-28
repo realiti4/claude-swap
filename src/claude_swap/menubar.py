@@ -290,13 +290,13 @@ def health_label(
     engine_running: bool,
     usage_age: float | None,
     refresh_interval: int,
-    dry_run: bool = False,
+    standby: bool = False,
 ) -> tuple[str, bool]:
     """The menu's first row: ``(label, attention)``.
 
     Four states hide behind "the icon is there": auto-switch off in settings,
-    enabled with the engine running (or only dry-running, when it lost the live
-    lock: ``dry_run``), enabled with no engine (it failed to start or its
+    enabled with the engine running (or on standby until it can take the live
+    lock: ``standby``), enabled with no engine (it failed to start or its
     thread died), and usage that stopped being read. The row names the first
     three and dates the fourth from the active account's last reading
     (:func:`active_usage_age`); ``attention`` is True for the state that needs
@@ -305,7 +305,7 @@ def health_label(
     if not auto_enabled:
         status, attention = "Auto-switch off", False
     elif engine_running:
-        status, attention = f"Auto-switch {'dry run' if dry_run else 'running'}", False
+        status, attention = f"Auto-switch {'standby' if standby else 'running'}", False
     else:
         status, attention = "⚠ Auto-switch stopped, click to restart", True
     stale_after = max(STALE_REFRESH_INTERVALS * refresh_interval, STALE_USAGE_FLOOR_S)
@@ -435,10 +435,10 @@ def format_account_label(
 def auto_switch_item(enabled: bool, engine) -> tuple[str, int]:
     """Title and rumps state for the auto-switch item; -1 is the mixed state.
 
-    An engine that lost the live lock only dry-runs, so it is not shown as on.
+    An engine on standby switches nothing, so it is not shown as on.
     """
     if enabled and getattr(engine, "demoted_from_live", False):
-        return "Auto-switch accounts (dry run)", -1
+        return "Auto-switch accounts (standby)", -1
     return "Auto-switch accounts", int(enabled)
 
 
@@ -925,7 +925,7 @@ def run(switcher) -> int:
             return health_label(
                 auto_enabled=self.settings.auto_switch_enabled,
                 engine_running=self._engine is not None,
-                dry_run=getattr(self._engine, "demoted_from_live", False),
+                standby=getattr(self._engine, "demoted_from_live", False),
                 usage_age=active_usage_age(self.snapshot),
                 refresh_interval=self.settings.refresh_interval,
             )

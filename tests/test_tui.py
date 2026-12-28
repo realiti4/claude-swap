@@ -2237,7 +2237,7 @@ class TestAutoScreen:
 
         monkeypatch.setattr(AutoSwitchEngine, "tick", tick)
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
-        holder =FileLock(fake.backup_dir / LIVE_LOCK_FILENAME, timeout=0)
+        holder = FileLock(fake.backup_dir / LIVE_LOCK_FILENAME, timeout=0)
         assert holder.acquire()
         app = make_app(fake)
         async with app.run_test(size=(100, 40)) as pilot:
@@ -2266,9 +2266,10 @@ class TestAutoScreen:
     async def test_the_key_withdraws_a_waiting_live_request(
         self, tmp_path, monkeypatch
     ):
-        """The real engine, demoted by a held lock: the key returns it to a
-        plain dry run, which does not take over when the lock comes free."""
-        from textual.widgets import Static
+        """The real engine, demoted by a held lock, shows standby: the key
+        returns it to a plain dry run, which does not take over when the lock
+        comes free."""
+        from textual.widgets import RichLog, Static
 
         from claude_swap.autoswitch import (
             LIVE_LOCK_FILENAME,
@@ -2292,6 +2293,10 @@ class TestAutoScreen:
             await pilot.press("y")
             await settle(pilot)
             assert app.screen._engine.demoted_from_live
+            badge = app.screen.query_one("#mode-badge", Static)
+            log = app.screen.query_one("#event-log", RichLog)
+            assert str(badge.render()) == " STANDBY "
+            assert "engine started: STANDBY" in "".join(l.text for l in log.lines)
 
             await pilot.press("l")
             await pilot.pause()
@@ -2301,7 +2306,7 @@ class TestAutoScreen:
             holder.release()
             engine._retry_live_promotion()
             assert engine.dry_run and not engine.demoted_from_live
-            assert app.screen.query_one("#mode-badge", Static).has_class("dry")
+            assert str(badge.render()) == " DRY-RUN "
 
     async def test_the_key_withdraws_a_request_being_promoted(
         self, tmp_path, monkeypatch, fake_engine

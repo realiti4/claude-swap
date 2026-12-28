@@ -1124,7 +1124,7 @@ def test_format_title_attention_prefix():
     assert not menubar.format_title("loc@papaya.asia", _USAGE, settings).startswith("⚠")
 
 
-def test_auto_switch_item_shows_a_demoted_engine_as_dry_run():
+def test_auto_switch_item_shows_a_demoted_engine_as_standby():
     class Engine:
         demoted_from_live = False
 
@@ -1134,7 +1134,7 @@ def test_auto_switch_item_shows_a_demoted_engine_as_dry_run():
     assert menubar.auto_switch_item(True, engine) == ("Auto-switch accounts", 1)
     # The flag clears on a later promotion, so the item follows it live.
     engine.demoted_from_live = True
-    assert menubar.auto_switch_item(True, engine) == ("Auto-switch accounts (dry run)", -1)
+    assert menubar.auto_switch_item(True, engine) == ("Auto-switch accounts (standby)", -1)
 
 
 def test_engine_stop_error_is_left_to_the_engine_stopped_notice():
@@ -1144,14 +1144,14 @@ def test_engine_stop_error_is_left_to_the_engine_stopped_notice():
     assert should_surface_engine_error(ev, {}, now=1000.0) is False
 
 
-def test_health_label_demoted_engine_is_dry_run_not_running():
+def test_health_label_demoted_engine_is_standby_not_running():
     # "Stopped" would offer a restart that returns early while an engine is
     # hosted, and "running" would claim switches it will not make.
     label, attention = menubar.health_label(
-        auto_enabled=True, engine_running=True, dry_run=True, usage_age=30,
+        auto_enabled=True, engine_running=True, standby=True, usage_age=30,
         refresh_interval=60,
     )
-    assert label == "Auto-switch dry run · usage read just now"
+    assert label == "Auto-switch standby · usage read just now"
     assert attention is False
 
 

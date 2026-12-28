@@ -199,7 +199,7 @@ Subfolders inherit the nearest mapped ancestor. In an unmapped directory, `cswap
 
 Run `cswap` on its own (or `cswap tui`) for the full-screen dashboard: live usage for every account, switching, and the auto-switcher, all keyboard-driven. `cswap watch` opens it straight to the live monitor. Works on macOS, Linux, and Windows.
 
-`cswap tui --auto` opens the auto-switch view **live**, so a TUI restarted unattended (after a reboot, or by a terminal multiplexer) resumes switching. Without the flag nothing switches on its own until you choose "Go live". Leaving the view stops the engine. Only one engine per machine is live: while another one is, the view stays in dry run, says so, and goes live when that one exits.
+`cswap tui --auto` opens the auto-switch view **live**, so a TUI restarted unattended (after a reboot, or by a terminal multiplexer) resumes switching. Without the flag nothing switches on its own until you choose "Go live". Leaving the view stops the engine. Only one engine per machine is live: while another one is, the view is on standby, says so, and goes live once that one stops.
 
 <img src="assets/tui-watch.png" width="760" alt="cswap watch — live 5h/7d usage bars for every account, with reset times and the active account marked">
 
@@ -308,7 +308,7 @@ cswap menubar
 
 Shows every account's 5h / 7d / spend usage and switches with a click (specific / rotate / best / next-available), plus the TUI's add / disable-enable / remove / refresh actions. `cswap menubar` hands it to launchd and returns: it keeps running after you close the terminal, comes back at login, and is restarted if it crashes. *Quit* in the menu stops it until the next login; *Settings → Start at login* turns the login start off.
 
-Auto-switching is off until you turn it on, with *Settings → Auto-switch accounts* or `cswap menubar --auto-switch`. It runs the same engine as [`cswap auto`](#automatic-switching) with the same `autoswitch.*` settings, so the menu bar and CLI stay in sync, and the menu's first row shows whether it is running, in dry run (usually because another engine is live), off, or stopped (click to restart) and when usage was last refreshed.
+Auto-switching is off until you turn it on, with *Settings → Auto-switch accounts* or `cswap menubar --auto-switch`. It runs the same engine as [`cswap auto`](#automatic-switching) with the same `autoswitch.*` settings, so the menu bar and CLI stay in sync, and the menu's first row shows whether it is running, on standby (usually because another engine is live), off, or stopped (click to restart) and when usage was last refreshed.
 
 ```bash
 cswap menubar --service-status      # running? pid? starts at login? auto-switch on?

@@ -238,8 +238,9 @@ class AutoScreen(Screen):
             dry_run=dry_run,
         )
         self._engine = engine
-        # A demoted engine refused a LIVE request: report what started.
-        dry_run = engine.dry_run
+        # A demoted engine refused a LIVE request: report what started. Read
+        # before the worker starts, which may promote it.
+        standby, dry_run = engine.demoted_from_live, engine.dry_run
         self.run_worker(
             engine.run_loop,
             thread=True,
@@ -250,6 +251,8 @@ class AutoScreen(Screen):
         self._update_badge()
         log = self.query_one("#event-log", RichLog)
         mode = "DRY-RUN (watching only)" if dry_run else "LIVE (will switch accounts)"
+        if standby:
+            mode = "STANDBY (goes live when it can)"
         log.write(
             Text(
                 f"— engine started: {mode} —",
@@ -305,11 +308,14 @@ class AutoScreen(Screen):
 
     def _update_badge(self) -> None:
         badge = self.query_one("#mode-badge", Static)
-        if self._engine is not None and not self._engine.dry_run:
+        engine = self._engine
+        # Demotion read first: a promotion clears `dry_run` before it.
+        standby = engine is not None and engine.demoted_from_live
+        if engine is not None and not engine.dry_run:
             badge.update(" LIVE ")
             badge.set_classes("live")
         else:
-            badge.update(" DRY-RUN ")
+            badge.update(" STANDBY " if standby else " DRY-RUN ")
             badge.set_classes("dry")
 
     # -- candidates -----------------------------------------------------------

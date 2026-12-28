@@ -86,7 +86,7 @@ For cron/systemd timers, `--once` reports the outcome in its exit code (`0` swit
 
 ## One live engine per machine
 
-Only one engine switches at a time, whether it is `cswap auto`, the TUI or the menu bar. A second one runs dry-run, says so, and takes over when the first exits. A `cswap auto --once` that would have switched while another engine is live changes nothing and exits `2`.
+Only one engine switches at a time, whether it is `cswap auto`, the TUI or the menu bar. A second one is on standby: it switches nothing, says so, and takes over once the first stops. An engine started while the previous one still finishes a check is also on standby until its next check. A `cswap auto --once` that would have switched while another engine is live changes nothing and exits `2`.
 
 ## Defaults
 
