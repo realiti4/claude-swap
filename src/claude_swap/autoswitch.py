@@ -2005,7 +2005,8 @@ class AutoSwitchEngine:
         # Measured headroom: a weekly cap is neither a limit nor exhaustion.
         measured = _headroom_by_account(usage, self._models)
         own = measured.get(current)
-        if not ordered and trigger == "weekly-capped" and (own is None or own > 0):
+        if (not ordered and trigger == "weekly-capped" and current in capped
+                and (own is None or own > 0)):
             # Nothing can serve. Move to the account at its limit that is back
             # soonest: work pauses there instead of going on past the cap.
             # Work at its own limit is paused already and stays.

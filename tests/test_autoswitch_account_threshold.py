@@ -1348,9 +1348,7 @@ class TestWeeklyCap:
             "2": _usage7(0, 55, _R_SOON),
             "3": _usage7(peer_5h, 40, _R_LATER),
         })
-        moves = (active_5h, active_7d) != (10, 10) or strategy in (
-            "consume-first", "priority-consume-first"
-        )
+        moves = (active_5h, active_7d) != (10, 10) or strategy.endswith("consume-first")
         assert h.active_number() == (3 if moves else 1), _reasons(h)
         assert (_trigger(h) == "weekly-capped") is (active_7d == 91)
 
@@ -1428,18 +1426,25 @@ class TestWeeklyCap:
         )
         assert outcome is TickOutcome.BLOCKED and h.active_number() == 1
         assert _reasons(h) == ["no-qualifying-candidate"]
-        assert f"account 2 is at its weekly cap (7d {peers_7d}% >= 90%)" in (
-            _details(h)[-1]
-        )
+        assert f"2 is at its weekly cap (7d {peers_7d}% >= 90%)" in _details(h)[-1]
         assert "all-exhausted" not in h.kinds()
 
     def test_a_capped_peer_keeps_the_all_over_rule_on(self, temp_home):
         h = _fleet(temp_home)
         h.switcher.set_account_weekly_cap("2", 50)
-        h.tick_with_usage(
-            {"1": _usage7(97, 10), "2": _usage7(10, 55), "3": _usage7(92, 10)}
-        )
+        h.tick_with_usage({"1": _usage7(97, 10), "2": _usage7(10, 55),
+                           "3": _usage7(92, 10)})
         assert h.active_number() == 3, _reasons(h)
+
+    def test_a_refetch_below_the_cap_does_not_pause_on_a_walled_peer(self, temp_home):
+        h = _fleet(temp_home, strategy="priority-consume-first")
+        h.switcher.set_account_weekly_cap("1", 90)
+        reads = [{n: _entry_for(_usage7(10, own if n == "1" else peer), h.clock.now)
+                  for n in "123"} for own, peer in ((91, 10), (10, 100))]
+        with patch.object(h.switcher, "usage_entries_by_account",
+                          side_effect=reads[:1] * 3 + reads[1:]):  # 4th: the refetch
+            h.engine.tick()
+        assert h.active_number() == 1, _reasons(h)
 
     def test_a_blind_active_does_not_move_onto_a_capped_peer(self, temp_home):
         h = _fleet(temp_home, unhealthy_ticks=1)
