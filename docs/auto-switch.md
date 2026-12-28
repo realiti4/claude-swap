@@ -50,14 +50,19 @@ When the usage API reports no `five_hour` window for an account (verified Ultra 
 ## Usage polling
 
 Usage polling is adaptive — a couple of accounts per check, busy alternates watched more closely, and exhausted ones checked about every ten minutes (or slower after 429s) — so API traffic stays flat no matter how many accounts you manage.
+An account whose organization has no plan to read is asked once a day, or sooner once `cswap login`, `cswap add` or `cswap import` stores a new login for it. If it is the active account and its token expires, auto-switch does not hold on it for long but moves on.
 
 ## When something fails
 
-It fails safe: if a usage check errors it keeps trusting the last-known numbers, for a bounded time, while retries back off, and an expired token on an idle machine makes it hold rather than fail over (Claude Code refreshes the token on your next message).
+It fails safe: if a usage check errors it keeps trusting the last-known numbers, for a bounded time, while retries back off, and an expired token on an idle machine makes it hold rather than fail over (Claude Code refreshes the token on your next message). A hold that lasts past half an hour counts toward a failover after all, and the other accounts are read again for it, unless the token could not be refreshed for lack of network: then it keeps holding.
 
 The active account is the exception while its usage checks are being rate-limited (a 429). It is the one being used, so its last-known numbers only show how far it had got: enough to act on once they reach a switch line, not enough to stay on. Once they are more than five minutes old the check reports `active-usage-stale`, and after `autoswitch.unhealthyTicks` such checks (about eight minutes after the last good reading by default) it moves, once the cooldown allows, to an account it has just read with at least the hysteresis margin of room under every one of its lines. While no account qualifies it stays and reports `no-verified-target`. An ordinary switch straight back to the account it just left waits until that account's usage has been read again. One refused check is enough to start this, so an account that was fine can be left early.
 
-An account whose refresh token has died is quarantined and reported until you either sign it in again with `cswap login N`, or replace its stored credentials from a known-good export — a plain `cswap import backup.cswap` replaces dead-token slots on its own (`--force` is still required to replace other existing accounts; note a stale export can carry an already-superseded token). When the new login is the active one, a later usage check saves it without `cswap add`, once the profile endpoint confirms it belongs to that account; until then the account stays reported and the check is retried with the usual backoff. API-key accounts are never rotated onto unless you pass `--include-api-key-accounts`.
+An account whose refresh token has died is quarantined and reported until you either sign it in again with `cswap login N`, or replace its stored credentials from a known-good export — a plain `cswap import backup.cswap` replaces dead-token slots on its own (`--force` is still required to replace other existing accounts; note a stale export can carry an already-superseded token). A refusal met by `cswap run` counts as well, even while the stored access token has time left. When the new login is the active one, a later usage check saves it without `cswap add`, once the profile endpoint confirms it belongs to that account; until then the account stays reported and the check is retried with the usual backoff. An account set aside because its stored login belongs to another account comes back only once it holds its own login again. A login that carries no account ids and whose access token has expired is recognised only after something renews it, such as `cswap list`. API-key accounts are never rotated onto unless you pass `--include-api-key-accounts`.
+
+Auto-switch passes over an account that a running `cswap run` session uses, or one whose session records cannot be read. In the second case the log names the folder.
+
+An account that cannot be switched to because its stored config is damaged, or its session profile is newer than its stored login, is reported as an error and passed over for the next one. It is not quarantined, and is tried again at the next switch.
 
 ## Running alongside Claude Code
 
@@ -73,7 +78,7 @@ This behaviour is recent and still changing; Claude Code's [changelog](https://g
 
 ## Cron and systemd timers
 
-For cron/systemd timers, `--once` reports the outcome in its exit code (`0` switched, `1` error, `2` nothing to do, `3` blocked — no viable target), and `--json` emits one JSON event per line:
+For cron/systemd timers, `--once` reports the outcome in its exit code (`0` switched, `1` error, `2` nothing to do, `3` blocked: no viable target, `130`/`143` check stopped by Ctrl-C/SIGTERM), and `--json` emits one JSON event per line:
 
 ```bash
 */5 * * * * cswap auto --once --json >> ~/.cswap-auto.log 2>&1
