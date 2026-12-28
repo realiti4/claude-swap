@@ -725,6 +725,43 @@ def test_a_rotated_login_its_stamp_proves_is_resynced_into_its_own_slot(machine)
     assert machine.holders(live) == "1"
 
 
+@pytest.mark.parametrize("who, posts", [("a", 0), ("b", 1)])
+def test_under_a_pin_the_live_accounts_stored_grant_is_not_refreshed(
+    machine, usage, who, posts
+):
+    """A refresh left a newer login, which only the sign-in's stamp ties to a
+    slot, while the config names the pinned account."""
+    machine.stamp_backups()
+    machine.s._write_credentials(login(who, 2, stamp=who))
+    usage.return_value = oauth.RefreshOutcome(login("a", 3, stamp="a"), None)
+
+    result = machine.s.consume_backup_grant(
+        "1", "a@example.com", login("a", stamp="a"))
+
+    assert usage.call_count == posts
+    assert result.error == (None if posts else "live-store-current")
+
+
+def test_a_relabelled_config_does_not_post_the_live_accounts_grant(
+    temp_home, usage, monkeypatch
+):
+    """The config names B over A's renewed login. The gate judges the login it
+    read, so a second read that fails changes nothing."""
+    machine = Machine()
+    machine.stamp_backups()
+    machine.s._write_credentials(login("a", 2, stamp="a"))
+    read = machine.s._read_active_credentials()
+    monkeypatch.setattr(
+        machine.s, "_read_active_credentials",
+        Mock(side_effect=[read, OSError("locked")]))
+
+    result = machine.s.consume_backup_grant(
+        "1", "a@example.com", login("a", stamp="a"))
+
+    usage.assert_not_called()
+    assert result.error == "live-store-current"
+
+
 @pytest.mark.parametrize("live", ["", emptied()], ids=["empty", "emptied"])
 def test_a_wiped_store_is_signed_in_again(machine, live):
     machine.leave_in_store(live)
