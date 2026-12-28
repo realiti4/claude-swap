@@ -1202,7 +1202,7 @@ class TestTryRefreshOAuthCredentials:
             message,
         ), message
 
-    def _answered_200(self, body, credentials=None):
+    def _answered_200(self, body, credentials=None, slot=None):
         """The outcome of a refresh POST answered 200 with ``body``."""
         mock_response = MagicMock()
         mock_response.read.return_value = json.dumps(body).encode()
@@ -1212,7 +1212,7 @@ class TestTryRefreshOAuthCredentials:
             "claude_swap.oauth.urllib.request.urlopen", return_value=mock_response
         ):
             return oauth.try_refresh_oauth_credentials(
-                credentials or self._make_credentials()
+                credentials or self._make_credentials(), slot=slot
             )
 
     @pytest.mark.parametrize(
@@ -1299,11 +1299,19 @@ class TestTryRefreshOAuthCredentials:
         "body", [[], {"access_token": "", "refresh_token": "", "expires_in": 3600}]
     )
     def test_a_200_with_no_token_is_a_failure(self, body, caplog):
-        with caplog.at_level(logging.WARNING, logger="claude-swap"):
-            outcome = self._answered_200(body)
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            outcome = self._answered_200(body, slot="3")
 
         assert (outcome.error, outcome.credentials) == ("transient", None)
         assert "got no usable reply (200 with no token)" in caplog.text
+        [message] = [
+            r.getMessage() for r in caplog.records if r.levelno == logging.INFO
+        ]
+        assert re.fullmatch(
+            r"Refresh POST for account 3: failed \(transient\): "
+            r"200 with no token in \d+\.\d s",
+            message,
+        ), message
 
 
 class TestBuildTokenStatus:

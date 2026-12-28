@@ -448,6 +448,11 @@ def try_refresh_oauth_credentials(
         if not (got_rt or got_at):
             # Nothing to save: a failure to retry, not a success.
             _warn_grant_fate_unknown(credentials, "200 with no token")
+            _logger.info(
+                "Refresh POST for account %s: failed (transient): "
+                "200 with no token in %.1f s",
+                slot, time.monotonic() - started,
+            )
             return RefreshOutcome(None, "transient")
         if got_rt:
             oauth["refreshToken"] = new_rt
