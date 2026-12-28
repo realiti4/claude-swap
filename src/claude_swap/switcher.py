@@ -50,14 +50,12 @@ from claude_swap.json_output import (
 )
 from claude_swap.credentials import (  # noqa: F401  (constants re-exported for migrations/tests)
     CLAUDE_CODE_KEYCHAIN_SERVICE,
-    LINEAGE_STAMP_JITTER_MS,
     SECURITY_SERVICE,
     ActiveCredentials,
     CredentialStore,
     looks_like_api_key,
     looks_like_session_key,
     merge_shared_credential_fields,
-    newer_login,
     shared_credential_fields,
 )
 from claude_swap.fsutil import (
@@ -4574,37 +4572,6 @@ class ClaudeAccountSwitcher:
                 return num
         return None
 
-    @staticmethod
-    def _slot_owning_resolved_identity(
-        data: dict, resolved: dict
-    ) -> "str | None":
-        """The slot an oracle-resolved identity belongs to, or None.
-
-        The whole-roster counterpart to ``_resolved_matches_slot_identity``.
-        Only the uuid names an owner: addresses are recycled across accounts,
-        uuids are not. A slot that records no uuid is never named.
-        """
-        seen_uuid = (resolved.get("uuid") or "").strip()
-        seen_org = (resolved.get("organizationUuid") or "").strip()
-        if not seen_uuid:
-            return None
-        hits, exact = [], []
-        for num, acc in (data.get("accounts") or {}).items():
-            org = (acc.get("organizationUuid") or "").strip()
-            # A blank org on either side corroborates nothing, so it cannot
-            # condemn, as in ``_resolved_matches_slot_identity``.
-            if (acc.get("uuid") or "").strip() == seen_uuid and (
-                not seen_org or not org or org == seen_org
-            ):
-                hits.append(num)
-                if seen_org and org == seen_org:
-                    exact.append(num)
-        # An exact org match beats a blank-org record of the same uuid. An
-        # account in two orgs is two records under one uuid, and with no org
-        # to separate them a first hit would write into the other org's slot.
-        hits = exact or hits
-        return hits[0] if len(hits) == 1 else None
-
     def _adopt_login_into_owner(
         self, account_num: str, creds: str, resolved: dict
     ) -> bool:
@@ -4612,10 +4579,10 @@ class ClaudeAccountSwitcher:
 
         ``account_num`` is the slot the server ruled out. Returns whether the
         question is settled for this lineage: True once the owner holds this
-        login or a newer one. False where nothing was decided (no single
-        owner, an unreadable or still healthy backup, a struck or renewed
-        login, a change during the lock wait), so the caller keeps the
-        resolved profile and a later pass retries with no second request.
+        login. False where nothing was decided (no single owner, an unreadable
+        or still healthy backup, a struck or renewed login, a change during the
+        lock wait), so the caller keeps the resolved profile and a later pass
+        retries with no second request.
         Lock contention raises ``LockError``, which is retried the same way.
         Never moves ``activeAccountNumber``: a sign-in is not a switch.
         """
@@ -4627,7 +4594,11 @@ class ClaudeAccountSwitcher:
             # Derived under the lock: a swap or a move may have renumbered the
             # slots while it was waited for.
             data = self._get_sequence_data() or {}
-            owner = self._slot_owning_resolved_identity(data, resolved)
+            owner = self._slot_for_login_ids(
+                data,
+                resolved.get("uuid") or "",
+                resolved.get("organizationUuid") or "",
+            )
             if owner == account_num:
                 return True  # nobody here to adopt into
             acc = (data.get("accounts") or {}).get(owner) or {}
@@ -4644,36 +4615,20 @@ class ClaudeAccountSwitcher:
                 == oauth.credential_fingerprint(creds)
             ):
                 return True  # already there; re-writing only shifts .prev
-            # ``refreshTokenExpiresAt`` orders sign-ins (a refresh does not
-            # move it, jitter aside), so a later one replaces even a healthy
-            # login. Equal or undated orders nothing, and the live and stored
-            # logins can differ for a moment during a switch, so a healthy
-            # slot then keeps its own, unless the live one is that sign-in
-            # renewed, which leaves the stored one spent. A dead slot refuses
-            # only an older sign-in.
-            stored_at = oauth._refresh_token_expires_at_ms(stored)
-            creds_at = oauth._refresh_token_expires_at_ms(creds)
-            if stored and not self._slot_token_dead(owner, owner_email):
-                if not newer_login(creds_at, stored_at) and not (
-                    self._live_is_own_newer_generation(
-                        owner, oauth.extract_oauth_data(creds), stored, data
-                    )
-                ):
-                    return False  # its own credential may yet be condemned
-            elif newer_login(stored_at, creds_at):
-                self._logger.info(
-                    "Account-%s (%s): the live credential resolves to this "
-                    "account but its refresh lifetime ends earlier than the "
-                    "stored one, so the stored credential was kept.",
-                    owner, owner_email,
-                )
-                return True
+            # A healthy slot gives way only to a later copy of its login. A
+            # dead one takes any login but the one the server refused.
+            if (
+                stored
+                and not self._slot_token_dead(owner, owner_email)
+                and not _is_later_copy(creds, stored)
+            ):
+                return False
             org = acc.get("organizationUuid") or ""
             if self._login_is_struck(owner, owner_email, org, creds):
                 return False
             with claude_credentials_lock():
-                # ``add`` and ``remove`` take no ``lock_file``, so the owner's
-                # row and backup may have moved during the wait.
+                # Read the roster and the owner's login again: a writer that
+                # takes no ``lock_file`` may have moved them during the wait.
                 if (self._get_sequence_data() or {}) != data or (
                     self._read_account_credentials_ex(owner, owner_email)
                     != (stored, False)
@@ -4684,11 +4639,12 @@ class ClaudeAccountSwitcher:
                 # leaves it possibly the only copy, so it is written.
                 live = self._read_credentials() or ""
                 renewed_at = oauth._refresh_token_expires_at_ms(live)
+                creds_at = oauth._refresh_token_expires_at_ms(creds)
                 if (
                     oauth.credential_fingerprint(live)
                     != oauth.credential_fingerprint(creds)
                     and None not in (renewed_at, creds_at)
-                    and abs(renewed_at - creds_at) <= LINEAGE_STAMP_JITTER_MS
+                    and abs(renewed_at - creds_at) <= _LINEAGE_STAMP_JITTER_MS
                 ):
                     return False
                 self._write_account_credentials(owner, owner_email, creds)
@@ -8256,8 +8212,6 @@ class ClaudeAccountSwitcher:
         # No strike: nothing to bind, so no credential is read.
         if entry is None or not entry.token_dead():
             return False
-        if entry.auth_dead_strikes == 0:
-            return False  # never dead unstruck, so skip the Keychain reads
         is_active = num == self.current_account_number()
         # The backup is a stored source on BOTH paths — directly when idle,
         # and as _entry_token_dead's second source when active — and each
@@ -10559,7 +10513,7 @@ class ClaudeAccountSwitcher:
         caller has already read them.
 
         A refresh does not move ``refreshTokenExpiresAt``, so a live value
-        within ``LINEAGE_STAMP_JITTER_MS`` of the slot's backup marks the
+        within ``_LINEAGE_STAMP_JITTER_MS`` of the slot's backup marks the
         same login, and a later access-token ``expiresAt`` the newer
         generation. No other slot's backup may sit within that jitter too.
         A login stamp that cannot be compared refuses, and so does a live
@@ -10580,7 +10534,7 @@ class ClaudeAccountSwitcher:
         if not live_at or not own_at:
             return False
         # Negated so that NaN, which fails every comparison, refuses.
-        if not abs(live_at - own_at) <= LINEAGE_STAMP_JITTER_MS:
+        if not abs(live_at - own_at) <= _LINEAGE_STAMP_JITTER_MS:
             return False
         if not (live_exp > own_exp):
             return False
@@ -10601,7 +10555,7 @@ class ClaudeAccountSwitcher:
                 other_at = float(other_oauth.get("refreshTokenExpiresAt") or 0)
             except (TypeError, ValueError, OverflowError):
                 return False
-            if other_at and not abs(live_at - other_at) > LINEAGE_STAMP_JITTER_MS:
+            if other_at and not abs(live_at - other_at) > _LINEAGE_STAMP_JITTER_MS:
                 return False
         return True
 

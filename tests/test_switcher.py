@@ -20651,17 +20651,6 @@ class TestALoginLandsInItsOwnSlot:
         assert self._owner_backup(s) == live
         assert s._usage_store.entries(self.IDS)["1"].auth_dead_strikes == 0
 
-    def test_a_dead_owner_keeps_a_newer_stored_login(self, s):
-        dead = self._blob("rt-dead")
-        s._write_account_credentials("1", "c@example.com", dead)
-        self._strike(s, dead)
-
-        older = self._blob("rt-older", -8_000)
-        assert s._adopt_login_into_owner("2", older, self.PROFILE) is True
-
-        assert self._owner_backup(s) == dead
-        assert s._slot_token_dead("1", "c@example.com")
-
     def test_a_login_the_owner_already_holds_is_not_written_again(self, s):
         live = self._blob("rt-live")
         assert s._adopt_login_into_owner("2", live, self.PROFILE) is True
@@ -20671,29 +20660,53 @@ class TestALoginLandsInItsOwnSlot:
 
         write.assert_not_called()
 
-    def test_a_slot_with_no_strike_costs_no_credential_read(self, s):
-        with patch.object(s, "_read_account_credentials_ex") as read:
-            assert s._slot_token_dead("1", "c@example.com") is False
-
-        read.assert_not_called()
-
     def test_a_condemned_login_is_not_taken_back(self, s):
         kept = self._blob("rt-kept")
         s._write_account_credentials("1", "c@example.com", kept)
-        condemned = self._blob("rt-condemned", 8_000)
+        condemned = self._blob("rt-condemned", 8_000, access_expires=3_000)
         self._strike(s, condemned)
 
         assert s._adopt_login_into_owner("2", condemned, self.PROFILE) is False
 
         assert self._owner_backup(s) == kept
 
-    def test_a_later_sign_in_replaces_a_healthy_login(self, s):
-        s._write_account_credentials("1", "c@example.com", self._blob("rt-old"))
-        live = self._blob("rt-new", 8_000, access_expires=1_000)
+    @pytest.mark.parametrize("access_expires, taken", [
+        (3_000, True), (1_000, False),
+    ], ids=["ends-later", "ends-sooner"])
+    def test_a_later_sign_in_replaces_a_healthy_login(
+        self, s, access_expires, taken
+    ):
+        old = self._blob("rt-old")
+        s._write_account_credentials("1", "c@example.com", old)
+        live = self._blob("rt-new", 8_000, access_expires)
 
         self._resync(s, live)
 
+        assert self._owner_backup(s) == (live if taken else old)
+
+    def test_a_usage_pass_saves_a_new_sign_in_and_reads_its_slot_as_active(
+        self, s
+    ):
+        labelled = self._blob("rt-labelled", -86_400_000)
+        s._write_account_credentials("1", "c@example.com", self._blob("rt-old"))
+        s._write_account_credentials("2", "b@example.com", labelled)
+        live = self._blob("rt-new", 86_400_000, access_expires=3_000)
+        s._write_credentials(live)
+        s._write_json(s._get_claude_config_path(), {"oauthAccount": {
+            "emailAddress": "b@example.com", "accountUuid": "u-2",
+            "organizationUuid": "o-2",
+        }})
+        assert s.current_account_number() == "2"
+
+        with patch("claude_swap.oauth.fetch_oauth_profile",
+                   return_value=self.PROFILE), \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome({"five_hour": {"pct": 1}})):
+            s.usage_entries_by_account()
+
         assert self._owner_backup(s) == live
+        assert s._read_account_credentials("2", "b@example.com") == labelled
+        assert s.current_account_number() == "1"
 
     def test_a_renewal_of_the_stored_login_reaches_the_owner(self, s):
         self._resync(s, self._blob("rt-live", access_expires=1_000))
@@ -20709,7 +20722,7 @@ class TestALoginLandsInItsOwnSlot:
     ):
         kept = self._blob("rt-old")
         s._write_account_credentials("1", "c@example.com", kept)
-        live = self._blob("rt-new", 8_000)
+        live = self._blob("rt-new", 8_000, access_expires=3_000)
 
         with monkeypatch.context() as m:
             m.setattr(s, "_read_account_credentials_ex",
@@ -20730,7 +20743,7 @@ class TestALoginLandsInItsOwnSlot:
     ):
         kept = self._blob("rt-kept")
         s._write_account_credentials("1", "c@example.com", kept)
-        asked_for = self._blob("rt-a", 10_000)
+        asked_for = self._blob("rt-a", 10_000, access_expires=3_000)
         s._write_credentials(self._blob("rt-b", signed_in))
 
         stored = s._adopt_login_into_owner("2", asked_for, self.PROFILE)
@@ -20761,7 +20774,9 @@ class TestALoginLandsInItsOwnSlot:
         @contextlib.contextmanager
         def lock():
             if how == "owner-removed":
-                s.remove_account("1", assume_yes=True)
+                data = s._get_sequence_data()
+                del data["accounts"]["1"]
+                s._write_json(s.sequence_file, data)
             else:
                 s._write_account_credentials("1", "c@example.com", added)
             yield
@@ -20772,16 +20787,6 @@ class TestALoginLandsInItsOwnSlot:
         assert self._owner_backup(s) == (
             "" if how == "owner-removed" else added
         )
-
-    def test_one_uuid_in_two_organisations(self, s):
-        data = {"accounts": {
-            "1": {"uuid": "u-1", "organizationUuid": "o-a"},
-            "2": {"uuid": "u-1", "organizationUuid": "o-b"},
-        }}
-
-        owner = s._slot_owning_resolved_identity
-        assert owner(data, {"uuid": "u-1", "organizationUuid": "o-b"}) == "2"
-        assert owner(data, {"uuid": "u-1"}) is None
 
     def test_an_account_no_slot_has_is_warned_about_once(self, s, caplog):
         live = self._blob("rt-live")
