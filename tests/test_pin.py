@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 import sys
 import time
 from importlib.machinery import ModuleSpec
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -1654,3 +1656,84 @@ def test_a_placed_login_costs_no_lookup(temp_home, lookups):
     usage_pass(machine)
 
     lookups.assert_not_called()
+
+
+def session_login(machine: Machine, *, running: bool) -> tuple[Path, str]:
+    """A newer login in the ``cswap run`` session of C's slot."""
+    own = login("c", 5, stamp="c")
+    folder = machine.s._session_dir("3", "c@example.com")
+    folder.mkdir(parents=True)
+    (folder / ".credentials.json").write_text(own)
+    (folder / ".claude.json").write_text(
+        json.dumps({"oauthAccount": identity("c")}))
+    if running:
+        (folder / "sessions").mkdir()
+        (folder / "sessions" / f"{os.getpid()}.json").write_text(
+            json.dumps({"pid": os.getpid()}))
+    return folder, own
+
+
+@pytest.mark.parametrize("running", [False, True], ids=["closed", "running"])
+def test_a_newer_login_in_a_marked_slots_session_is_not_dropped(
+    temp_home, lookups, running
+):
+    machine = signed_in("d")
+    strike(machine, "c")
+    folder, own = session_login(machine, running=running)
+
+    for _ in range(2):
+        usage_pass(machine)
+        machine.later()
+
+        assert machine.holders(NEW) == ""
+        assert (folder / ".credentials.json").read_text() == own
+        assert not session_mod.is_session_stale(folder)
+
+
+@pytest.mark.parametrize("marked", [False, True], ids=["not-marked", "condemned"])
+def test_a_session_login_that_no_mark_protects_gives_way(
+    temp_home, lookups, marked
+):
+    machine = signed_in("d")
+    session_login(machine, running=False)
+    if marked:
+        # A strike with no fingerprint condemns the slot and its session.
+        machine.s._usage_store.record(
+            {"3": FetchRecord(error="invalid_grant")},
+            {"3": ("c@example.com", "org-c")})
+
+    usage_pass(machine)
+
+    assert machine.holders(NEW) == "3"
+
+
+def test_an_empty_slot_takes_its_login(temp_home, lookups):
+    machine = signed_in("d")
+    machine.s._delete_account_credentials("3", "c@example.com")
+
+    usage_pass(machine)
+
+    assert machine.holders(NEW) == "3"
+
+
+SETUP_TOKEN = json.dumps({"claudeAiOauth": {"accessToken": "at-c-setup"}})
+
+
+@pytest.mark.parametrize(
+    "held", [API_KEY, SETUP_TOKEN], ids=["api-key", "setup-token"])
+def test_a_slot_that_holds_a_key_or_a_token_keeps_it(temp_home, lookups, held):
+    machine = signed_in("d")
+    data = machine.s._get_sequence_data()
+    del data["accounts"]["3"]["uuid"]
+    if held == API_KEY:
+        data["accounts"]["3"]["kind"] = "api_key"
+    machine.s._write_json(machine.s.sequence_file, data)
+    machine.store("c", held)
+
+    for check in (usage_pass, tick, usage_pass):
+        check(machine)
+        machine.later()
+
+        assert machine.s._read_account_credentials(
+            "3", "c@example.com") == held
+    assert lookups.call_count == 1

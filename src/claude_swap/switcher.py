@@ -4348,11 +4348,11 @@ class ClaudeAccountSwitcher:
 
         The under-lock TOCTOU identity re-check of the locked refresh, for a
         login that does not say whose it is (``_live_login_is_slots``): a
-        switch or /login landing between a
-        caller's pre-lock read and its lock acquisition changes this identity,
-        and a mismatch means the live store is no longer the caller's account
-        — nothing there is its to adopt, consume, or overwrite. Compares the
-        organization too: two managed slots may share an email across orgs.
+        switch or /login landing between a caller's pre-lock read and its lock
+        acquisition changes this identity, and a mismatch means the live store
+        is no longer the caller's account — nothing there is its to adopt,
+        consume, or overwrite. Compares the organization too: two managed slots
+        may share an email across orgs.
         """
         identity = self._get_current_account()
         return identity is not None and identity == (email, org_uuid or "")
@@ -7433,7 +7433,8 @@ class ClaudeAccountSwitcher:
 
     def _resync_named_slot(self, live: str, profile: dict) -> str | None:
         """Resync the slot of the account ``profile`` names to the login
-        ``live``, asking nothing; that slot, or None when no slot has it."""
+        ``live``, asking nothing; that slot, or None when no slot has it or the
+        slot keeps what it holds."""
         data = self._get_sequence_data() or {}
         owner = self._slot_for_login_ids(
             data, profile["uuid"], profile.get("organizationUuid") or ""
@@ -7453,13 +7454,23 @@ class ClaudeAccountSwitcher:
         if num is None:
             return None
         own = self.account_identity(num)
+        email, org = own["email"], own["organizationUuid"]
+        # A full login does not replace an API key or a setup token.
+        stored = self._read_account_credentials(num, email)
+        if stored and not self._has_oauth_token_pair(stored):
+            return None
+        # A refused stored login orders nothing, so a newer one in the slot's
+        # session would be dropped for a copy that may be spent.
+        if self._slot_token_dead(num, email):
+            session = self._session_profile_ahead(num, email, org)
+            entry = self._usage_store.entries({num: (email, org)})[num]
+            if session and not entry.token_dead(
+                stored_fp=oauth.credential_fingerprint(session)
+            ):
+                return None
         fingerprint = oauth.credential_fingerprint(live)
-        self._probe_verdicts[
-            self._lineage_key(num, own["email"], fingerprint)
-        ] = True
-        self._resync_rotated_backup(
-            num, own["email"], own["organizationUuid"], live
-        )
+        self._probe_verdicts[self._lineage_key(num, email, fingerprint)] = True
+        self._resync_rotated_backup(num, email, org, live)
         return num
 
     def _resync_rotated_backup(
