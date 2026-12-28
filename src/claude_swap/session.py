@@ -1470,6 +1470,8 @@ class SessionManager:
             if is_session_stale(session_dir) and profile_is_quiescent(session_dir):
                 try:
                     self.switcher._invalidate_session_credentials(account_num, email)
+                except CredentialReadError:
+                    pass  # unreadable, so no copy can be made: the run seeds over it
                 except (ClaudeSwitchError, OSError) as e:
                     raise SessionError(
                         f"Account-{account_num} ({email}): the login in its "

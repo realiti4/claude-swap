@@ -3987,8 +3987,11 @@ class ClaudeAccountSwitcher:
         cannot be read, is kept whatever its dates. A login some slot stores
         needs no copy.
 
-        Raises when the profile's login or the stored one cannot be read, or
-        the copy cannot be made, and the caller must then delete nothing.
+        Raises, and the caller must then delete nothing.
+        ``CredentialReadError``: the profile's own login cannot be read.
+        ``CredentialWriteError``: the stored login cannot be read, so no copy
+        can be decided on, or the copy cannot be listed. Any other failure to
+        make the copy passes through.
         """
         from claude_swap.session import (
             read_config_dir_credentials,
@@ -4004,7 +4007,7 @@ class ClaudeAccountSwitcher:
         if identity and not session_identity_drifted(session_dir, email, org_uuid):
             stored, unreadable = self._read_account_credentials_ex(account_num, email)
             if unreadable:
-                raise CredentialReadError(
+                raise CredentialWriteError(
                     f"Account-{account_num}'s stored login cannot be read, so "
                     "the session profile's login cannot be compared with it."
                 )
@@ -4031,17 +4034,20 @@ class ClaudeAccountSwitcher:
             if oauth.credential_fingerprint(stored) == fingerprint:
                 return
         named_email, named_org = identity or (email, org_uuid)
-        entry_id = self._store._write_unclaimed_credential(
-            login,
-            {
-                "reason": "replaced-session-login",
-                "configSlot": account_num,
-                "fingerprint": fingerprint,
-                "email": named_email,
-                "organizationUuid": named_org,
-            },
-            reuse=True,  # a drop that did not finish is tried again
-        )
+        try:
+            entry_id = self._store._write_unclaimed_credential(
+                login,
+                {
+                    "reason": "replaced-session-login",
+                    "configSlot": account_num,
+                    "fingerprint": fingerprint,
+                    "email": named_email,
+                    "organizationUuid": named_org,
+                },
+                reuse=True,  # a drop that did not finish is tried again
+            )
+        except CredentialReadError as e:  # the stash's list, not this login
+            raise CredentialWriteError(str(e)) from e
         self._logger.info(
             "Account-%s's session profile login is being dropped: a copy is "
             "stashed as %s.", account_num, entry_id,

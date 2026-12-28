@@ -3601,42 +3601,33 @@ class TestAProfileLoginIsSetAsideBeforeItIsDropped:
         assert _set_aside(switcher) == []
         assert _profile_item(session_dir) is None
 
-    @pytest.mark.parametrize(
-        "fault", ["no-copy", "stored-unreadable", "item-unreadable"]
-    )
+    @pytest.mark.parametrize("fault", ["no-copy", "stored-unreadable"])
     def test_a_login_with_no_copy_stays_and_the_run_stops(
         self, switcher, monkeypatch, no_refresh, fault
     ):
         session_dir = _signed_in_profile(switcher, _SESSION_LOGIN)
-        item = keychain_service_name(session_dir)
-        read_item = macos_keychain.get_password
-        read_slot = switcher._read_account_credentials_ex
+        set_aside = switcher._set_aside_session_login
 
         def disk_full(*a, **k):
             raise OSError("disk full")
 
-        def locked(service: str, account: str) -> str | None:
-            if service == item:
-                raise macos_keychain.KeychainError("keychain is locked")
-            return read_item(service, account)
-
-        reads = []
-
-        def unreadable_after_the_writes_own_look(*a):
-            reads.append(a)
-            return read_slot(*a) if len(reads) == 1 else ("", True)
+        def stored_unreadable_to_the_drop(*a):
+            # Readable to every other caller, the seed included.
+            with monkeypatch.context() as m:
+                m.setattr(
+                    switcher, "_read_account_credentials_ex",
+                    lambda *a: ("", True),
+                )
+                set_aside(*a)
 
         if fault == "no-copy":
             monkeypatch.setattr(
                 switcher._store, "_write_unclaimed_credential", disk_full
             )
-        elif fault == "item-unreadable":
-            monkeypatch.setattr(session_mod, "_STRICT_KEYCHAIN_RETRY_DELAY", 0)
-            monkeypatch.setattr(macos_keychain, "get_password", locked)
         else:
             monkeypatch.setattr(
-                switcher, "_read_account_credentials_ex",
-                unreadable_after_the_writes_own_look,
+                switcher, "_set_aside_session_login",
+                stored_unreadable_to_the_drop,
             )
 
         self._write(switcher)
@@ -3649,11 +3640,59 @@ class TestAProfileLoginIsSetAsideBeforeItIsDropped:
         with pytest.raises(SessionError, match="session profile"):
             SessionManager(switcher).setup_session("2", share=False)
 
-        assert read_item(item, session_mod._keychain_account_name()) == (
-            _SESSION_LOGIN
-        )
+        assert _profile_item(session_dir) == _SESSION_LOGIN
         assert session_mod.is_session_stale(session_dir)
         assert not (session_dir / ".credentials.json").exists()
+
+    def test_a_copy_that_cannot_be_listed_stops_the_run(
+        self, switcher, monkeypatch, no_refresh
+    ):
+        """The stash raises a read error for its own list, which says nothing
+        of the profile's login."""
+        session_dir = _signed_in_profile(switcher, _SESSION_LOGIN)
+        make_live(session_dir)
+        self._write(switcher)
+        (session_dir / "sessions" / f"{os.getpid()}.json").unlink()
+        monkeypatch.setattr(
+            switcher._store, "_read_stash_manifest_ex",
+            lambda: ({}, "unreadable"),
+        )
+
+        with pytest.raises(SessionError, match="session profile"):
+            SessionManager(switcher).setup_session("2", share=False)
+
+        assert _profile_item(session_dir) == _SESSION_LOGIN
+
+    def test_an_unreadable_profile_login_does_not_stop_the_run(
+        self, switcher, monkeypatch, no_refresh
+    ):
+        session_dir = _signed_in_profile(switcher, _SESSION_LOGIN)
+        item = keychain_service_name(session_dir)
+        read_item = macos_keychain.get_password
+        delete_item = macos_keychain.delete_password
+        deleted = []
+
+        def locked(service: str, account: str) -> str | None:
+            if service == item:
+                raise macos_keychain.KeychainError("keychain is locked")
+            return read_item(service, account)
+
+        def delete(service: str, account: str):
+            deleted.append(service)
+            return delete_item(service, account)
+
+        monkeypatch.setattr(session_mod, "_STRICT_KEYCHAIN_RETRY_DELAY", 0)
+        monkeypatch.setattr(macos_keychain, "get_password", locked)
+        monkeypatch.setattr(macos_keychain, "delete_password", delete)
+
+        self._write(switcher)
+
+        assert item not in deleted
+        assert session_mod.is_session_stale(session_dir)
+
+        SessionManager(switcher).setup_session("2", share=False)
+
+        assert (session_dir / ".credentials.json").read_text() == _RENEWED_LOGIN
 
     def test_a_login_dropped_again_is_kept_once(self, switcher, monkeypatch):
         """An item that cannot be deleted is dropped again at a later write."""
