@@ -4580,10 +4580,11 @@ class ClaudeAccountSwitcher:
 
         ``account_num`` is the slot the server ruled out. Returns whether the
         question is settled for this lineage: True once the owner holds this
-        login. False where nothing was decided (no single owner, an unreadable
-        or working backup, a renewed login, a change during the lock wait), so
-        the caller keeps the resolved profile and a later pass retries with no
-        second request.
+        login, or when the slot asked about now is the owner. False where
+        nothing was decided (no single owner, an unreadable or working backup,
+        a newer login in the owner's session profile, a renewed login, a change
+        during the lock wait), so the caller keeps the resolved profile and a
+        later pass retries with no second request.
         Lock contention raises ``LockError``, which is retried the same way.
         Never moves ``activeAccountNumber``: a sign-in is not a switch.
         """
@@ -4621,6 +4622,15 @@ class ClaudeAccountSwitcher:
             # so a working login would be traded for one that gets spent.
             if stored and not self._slot_token_dead(owner, owner_email):
                 return False
+            org = acc.get("organizationUuid") or ""
+            session = self._session_profile_ahead(owner, owner_email, org)
+            if session:
+                ident = {owner: (owner_email, org)}
+                entry = self._usage_store.entries(ident)[owner]
+                if not entry.token_dead(
+                    stored_fp=oauth.credential_fingerprint(session)
+                ):
+                    return False  # the write would drop that login
             with claude_credentials_lock():
                 # Read the roster and the owner's login again. ``purge``, the
                 # org-field backfill (``_migrate_org_fields``) and the macOS
@@ -4646,7 +4656,6 @@ class ClaudeAccountSwitcher:
                 self._write_account_credentials(owner, owner_email, creds)
             # The strike condemned the generation this write just replaced, and
             # one left standing keeps the slot out of every collect pass.
-            org = acc.get("organizationUuid") or ""
             try:
                 self._usage_store.clear_dead_token(
                     [owner], {owner: (owner_email, org)}

@@ -20655,6 +20655,63 @@ class TestALoginLandsInItsOwnSlot:
         assert self._owner_backup(s) == live
         assert s._usage_store.entries(self.IDS)["1"].auth_dead_strikes == 0
 
+    def _sign_in_to_session(self, s, creds, running=False):
+        """A newer login in slot 1's ``cswap run`` session profile."""
+        session_dir = s._session_dir("1", "c@example.com")
+        session_dir.mkdir(parents=True)
+        (session_dir / ".credentials.json").write_text(creds)
+        (session_dir / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "emailAddress": "c@example.com", "organizationUuid": "o-1",
+        }}))
+        if running:
+            (session_dir / "sessions").mkdir()
+            (session_dir / "sessions" / f"{os.getpid()}.json").write_text(
+                json.dumps({"pid": os.getpid()})
+            )
+        return session_dir
+
+    @pytest.mark.parametrize("running", [False, True], ids=["closed", "open"])
+    @pytest.mark.parametrize("held", ["dead", "empty"])
+    def test_a_newer_login_in_the_owners_session_is_not_dropped(
+        self, s, held, running
+    ):
+        from claude_swap.session import is_session_stale
+
+        backup = self._blob("rt-dead") if held == "dead" else ""
+        if backup:
+            s._write_account_credentials("1", "c@example.com", backup)
+            self._strike(s, backup)
+        own = self._blob("rt-session", access_expires=5_000)
+        session_dir = self._sign_in_to_session(s, own, running)
+        found = self._blob("rt-found")
+
+        assert s._adopt_login_into_owner("2", found, self.PROFILE) is False
+
+        assert self._owner_backup(s) == backup
+        assert (session_dir / ".credentials.json").read_text() == own
+        assert not is_session_stale(session_dir)
+
+    def test_a_session_login_the_strike_names_gives_way(self, s):
+        own = self._blob("rt-session", access_expires=5_000)
+        self._sign_in_to_session(s, own)
+        self._strike(s, own)
+        found = self._blob("rt-found")
+
+        assert s._adopt_login_into_owner("2", found, self.PROFILE) is True
+
+        assert self._owner_backup(s) == found
+
+    def test_a_strike_on_another_login_leaves_the_owners_own(self, s):
+        kept = self._blob("rt-current")
+        s._write_account_credentials("1", "c@example.com", kept)
+        self._strike(s, self._blob("rt-spent"))
+
+        assert s._adopt_login_into_owner(
+            "2", self._blob("rt-found"), self.PROFILE
+        ) is False
+
+        assert self._owner_backup(s) == kept
+
     def test_a_login_the_owner_already_holds_is_not_written_again(self, s):
         live = self._blob("rt-live")
         assert s._adopt_login_into_owner("2", live, self.PROFILE) is True
