@@ -3807,6 +3807,35 @@ class TestRunLoop:
         )
 
 
+class TestSwitchMadeDuringATick:
+    """The usage reads and the refresh take seconds, and the decision is about
+    the account that was active before them."""
+
+    @pytest.mark.parametrize("active_pct", [95, 100], ids=["proactive", "at-limit"])
+    def test_it_is_not_undone(self, harness, active_pct):
+        real_freshen = harness.engine._freshen_target
+
+        def switch_by_hand_then_return(number, email):
+            status = real_freshen(number, email)
+            harness.switcher.switch_to("3", json_output=True)
+            return status
+
+        with patch.object(
+            harness.engine, "_freshen_target",
+            side_effect=switch_by_hand_then_return,
+        ):
+            outcome = harness.tick_with_usage(
+                {"1": _usage(active_pct), "2": _usage(5), "3": _usage(50)}
+            )
+
+        assert outcome is TickOutcome.NO_ACTION
+        assert harness.active_number() == 3
+        assert [
+            e.reason for e in harness.events if isinstance(e, NoSwitchEvent)
+        ] == ["active-changed"]
+        assert "lastSwitchAt" not in harness.state()
+
+
 class TestStoppedEngineDoesNotAct:
     """``stop()`` leaves a tick in progress running, and the caller may have
     started the next engine already."""
