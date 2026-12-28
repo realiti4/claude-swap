@@ -881,6 +881,33 @@ class TestBootstrap:
         assert token_endpoint.posted in ([], [live])
         assert token_endpoint.accepts((session_dir / ".credentials.json").read_text())
 
+    def test_a_refresh_interrupted_while_saving_starts_on_the_set_aside_login(
+        self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint,
+        monkeypatch,
+    ):
+        """Ctrl-C lands while the new login is written to the slot, and the
+        idle profile still holds the used refresh token. The next run takes
+        the set-aside login without posting that token again."""
+        session_dir, _, _ = manager.setup_session("2", share=False)
+        stored = seeded_switcher.read_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        with monkeypatch.context() as m:
+            m.setattr(
+                ClaudeAccountSwitcher, "_write_account_credentials",
+                MagicMock(side_effect=KeyboardInterrupt),
+            )
+            with pytest.raises(KeyboardInterrupt):
+                seeded_switcher.consume_backup_grant(
+                    ACCOUNT_NUM, ACCOUNT_EMAIL, stored
+                )
+        posted = list(token_endpoint.posted)
+
+        manager.setup_session("2", share=False)
+
+        assert token_endpoint.posted == posted
+        assert token_endpoint.accepts((session_dir / ".credentials.json").read_text())
+
     def test_a_dead_stored_login_refuses_instead_of_seeding_the_profile(
         self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint
     ):
