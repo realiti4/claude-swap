@@ -23,6 +23,7 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
+from textual.timer import Timer
 from textual.widgets import Footer, RichLog, Static
 
 from claude_swap import oauth
@@ -59,6 +60,8 @@ _EVENT_ROLES = {
     "all-exhausted": "sev_crit",
 }
 _QUIET_KINDS = {"poll", "no-switch", "sleep", "account-unquarantined"}
+# The wait after the last `s`: a strategy only passed through must not switch accounts.
+STRATEGY_SETTLE_S = 1.0
 
 
 def event_text(event: AutoSwitchEvent, *, palette: Palette = Palette.DARK) -> Text:
@@ -102,6 +105,7 @@ class AutoScreen(Screen):
         self._configured_threshold: float | None = None
         self._configured_strategy: str | None = None
         self._entry_threshold: float | None = None
+        self._strategy_timer: Timer | None = None
 
     def compose(self) -> ComposeResult:
         yield AccountsPanel(show_minis=False, id="auto-active-panel")
@@ -226,10 +230,18 @@ class AutoScreen(Screen):
         current = AUTOSWITCH_STRATEGIES.index(self._settings.strategy)
         strategy = AUTOSWITCH_STRATEGIES[(current + 1) % len(AUTOSWITCH_STRATEGIES)]
         self._settings = replace(self._settings, strategy=strategy)
-        if self._engine is not None:
-            self._engine.apply_strategy(strategy)
-            self._engine.wake()
         self._update_summary()
+        if self._strategy_timer is not None:
+            self._strategy_timer.stop()
+        self._strategy_timer = self.set_timer(STRATEGY_SETTLE_S, self._apply_strategy)
+
+    def _apply_strategy(self) -> None:
+        engine = self._engine
+        strategy = self._settings.strategy
+        if engine is None or engine.settings.strategy == strategy:
+            return  # no net change, or an engine restarted with it already
+        engine.apply_strategy(strategy)
+        engine.wake()  # show a decision under the new strategy now
         self.query_one("#event-log", RichLog).write(
             Text(
                 f"— strategy set to {strategy} for this session —",
