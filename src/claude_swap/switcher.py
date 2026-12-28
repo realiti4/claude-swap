@@ -7516,8 +7516,10 @@ class ClaudeAccountSwitcher:
                     return
                 # A refresh can save its successor to the backup and not
                 # reach the live store.
-                if self._backup_is_ahead(account_num, email, live):
+                ahead, stored = self._backup_is_ahead(account_num, email, live)
+                if ahead:
                     return
+                self._set_aside_replaced_login(account_num, email, stored, live)
                 self._write_account_credentials(account_num, email, live)
                 self._logger.info(
                     "Resynced account %s's backup to the rotated live "
@@ -10435,7 +10437,9 @@ class ClaudeAccountSwitcher:
                 return False
         return True
 
-    def _backup_is_ahead(self, account_num: str, email: str, live: str) -> bool:
+    def _backup_is_ahead(
+        self, account_num: str, email: str, live: str
+    ) -> tuple[bool, str]:
         """Whether the slot's stored login is a later copy than ``live``
         (:func:`_is_later_copy`), so ``live`` must not be stored over it.
 
@@ -10444,11 +10448,14 @@ class ClaudeAccountSwitcher:
         accounts' logins, nor for one the server refused: a new sign-in may
         end sooner and must still be saved.
 
+        Also returns the stored login it read, "" for a ``live`` without one
+        to order, for :meth:`_set_aside_replaced_login`.
+
         Raises :class:`CredentialReadError` when the stored login cannot be
         read, since it may be the later copy.
         """
         if not oauth.extract_oauth_data(live):
-            return False  # an API key has no date to order
+            return False, ""  # an API key has no date to order
         backup, unreadable = self._read_account_credentials_ex(account_num, email)
         if unreadable:
             raise CredentialReadError(
@@ -10459,21 +10466,65 @@ class ClaudeAccountSwitcher:
                 "keeps the live login only as a safety copy (`cswap unclaimed`)."
             )
         if not self._has_oauth_token_pair(backup):
-            return False
+            return False, backup
         if not _is_later_copy(backup, live):
-            return False
+            return False, backup
         account = self.account_identity(account_num)
         ids = pin.login_ids(self, backup)
         if ids and self._login_ids_fit_slot(account, *ids) is False:
-            return False
+            return False, backup
         fingerprint = oauth.credential_fingerprint(backup)
         if self._confirmed_foreign(account_num, email, fingerprint):
-            return False
-        identity = (email, account["organizationUuid"])
+            return False, backup
+        return not self._stored_login_refused(account_num, email, backup), backup
+
+    def _stored_login_refused(
+        self, account_num: str, email: str, stored: str
+    ) -> bool:
+        """Whether the server refused the slot's ``stored`` login."""
+        identity = (email, self.account_identity(account_num)["organizationUuid"])
         row = self._usage_store.entries({account_num: identity})[account_num]
-        if row.token_dead(stored_fp=fingerprint):
-            return False
-        return True
+        return row.token_dead(stored_fp=oauth.credential_fingerprint(stored))
+
+    def _set_aside_replaced_login(
+        self, account_num: str, email: str, stored: str, live: str
+    ) -> None:
+        """Keep a safety copy (`cswap unclaimed`) of the slot's ``stored``
+        login where it ends or is dated later than ``live``, which is about to
+        replace it. A refresh can lower the sign-in date, and a later sign-in
+        can end sooner, so ``stored`` may be the login still good. One the
+        server refused gets no copy.
+
+        Raises when the copy cannot be made, and the caller must not write.
+        """
+        if not self._has_oauth_token_pair(stored):
+            return
+        old, new = (oauth.extract_oauth_data(c) or {} for c in (stored, live))
+        later = any(
+            # By type: a bool is no time, and NaN compares false.
+            type(old.get(key)) in (int, float)
+            and type(new.get(key)) in (int, float)
+            and 0 < new[key]
+            and old[key] > new[key] + margin
+            for key, margin in (
+                ("expiresAt", 0),
+                ("refreshTokenExpiresAt", _LINEAGE_STAMP_JITTER_MS),
+            )
+        )
+        if not later or self._stored_login_refused(account_num, email, stored):
+            return
+        entry_id = self._store._write_unclaimed_credential(
+            stored,
+            {
+                "reason": "replaced-stored-login",
+                "configSlot": account_num,
+                "fingerprint": oauth.credential_fingerprint(stored),
+            },
+        )
+        self._logger.info(
+            "Account-%s's stored login is being replaced by the live one: a "
+            "copy is stashed as %s.", account_num, entry_id,
+        )
 
     def _perform_switch(
         self,
@@ -10916,9 +10967,12 @@ class ClaudeAccountSwitcher:
                     )
                 else:  # own-family / own-rotated
                     note = ""
-                    if kind == "own-rotated" and self._backup_is_ahead(
-                        current_account, current_email, original_creds
-                    ):
+                    ahead, stored = False, ""
+                    if kind == "own-rotated":
+                        ahead, stored = self._backup_is_ahead(
+                            current_account, current_email, original_creds
+                        )
+                    if ahead:
                         # The older login is set aside instead of stored,
                         # and a failure to do that aborts the switch.
                         self._stash_live_credential(
@@ -10927,6 +10981,10 @@ class ClaudeAccountSwitcher:
                         )
                         note = " (config only; the stored login is newer)"
                     else:
+                        self._set_aside_replaced_login(
+                            current_account, current_email, stored,
+                            original_creds,
+                        )
                         self._write_account_credentials(
                             current_account, current_email, original_creds
                         )

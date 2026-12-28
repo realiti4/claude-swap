@@ -1008,24 +1008,27 @@ class TestActiveSlotFromLogin:
 
     _TEXT_END = {"stamp": _SIGN_IN + 300, "expires_at": "9999999999000"}
 
-    @pytest.mark.parametrize("live, stored, foreign_by_lookup, usage_pass", [
-        ({"stamp": _SIGN_IN + 86_400_000}, {"stamp": _SIGN_IN}, False, False),
-        ({"expires_at": 9_999_999_999_500}, {}, False, False),
-        ({"expires_at": 9_999_999_999_500}, {"stamp": _SIGN_IN}, False, False),
+    @pytest.mark.parametrize("live, stored, foreign_by_lookup, usage_pass, kept", [
+        ({"stamp": _SIGN_IN + 86_400_000}, {"stamp": _SIGN_IN},
+         False, False, True),
+        ({"expires_at": 9_999_999_999_500}, {}, False, False, False),
+        ({"expires_at": 9_999_999_999_500}, {"stamp": _SIGN_IN},
+         False, False, False),
         ({"stamp": _SIGN_IN},
-         {"stamp": _SIGN_IN + 300, "account_uuid": "uuid-2"}, False, False),
-        ({"stamp": _SIGN_IN}, {"stamp": _SIGN_IN + 300}, True, False),
-        ({"stamp": _SIGN_IN}, _TEXT_END, False, False),
-        ({"stamp": _SIGN_IN}, _TEXT_END, False, True),
-        ({"stamp": _SIGN_IN}, {"stamp": "9000000000300"}, False, False),
-        ({"expires_at": None}, {}, False, False),
+         {"stamp": _SIGN_IN + 300, "account_uuid": "uuid-2"},
+         False, False, True),
+        ({"stamp": _SIGN_IN}, {"stamp": _SIGN_IN + 300}, True, False, True),
+        ({"stamp": _SIGN_IN}, _TEXT_END, False, False, False),
+        ({"stamp": _SIGN_IN}, _TEXT_END, False, True, False),
+        ({"stamp": _SIGN_IN}, {"stamp": "9000000000300"}, False, False, True),
+        ({"expires_at": None}, {}, False, False, False),
         ({"stamp": _SIGN_IN},
          {"stamp": _SIGN_IN + 86_400_000, "expires_at": 7_000_000_000_000},
-         False, False),
+         False, False, True),
         ({"stamp": _SIGN_IN - 60_000, "expires_at": 9_999_999_999_500},
-         {"stamp": _SIGN_IN}, False, False),
+         {"stamp": _SIGN_IN}, False, False, True),
         ({"stamp": _SIGN_IN - 60_000, "expires_at": 9_999_999_999_500},
-         {"stamp": _SIGN_IN}, False, True),
+         {"stamp": _SIGN_IN}, False, True, True),
     ], ids=[
         "a-later-sign-in-that-ends-sooner", "the-live-login-ends-later",
         "one-sign-in-date-and-the-live-login-ends-later",
@@ -1037,9 +1040,11 @@ class TestActiveSlotFromLogin:
     ])
     def test_the_live_login_is_still_stored(
         self, temp_home, sample_sequence_data, live, stored, foreign_by_lookup,
-        usage_pass,
+        usage_pass, kept,
     ):
-        """The live login ends sooner than the stored one unless it says."""
+        """The live login ends sooner than the stored one unless it says.
+        A safety copy of the stored one is ``kept`` where it ends or is dated
+        later."""
         live = self._login("rt-live", **{"expires_at": 8_000_000_000_000} | live)
         stored = self._login("rt-stored", **stored)
         s = self._switcher(sample_sequence_data, live, backups={"1": stored})
@@ -1055,6 +1060,127 @@ class TestActiveSlotFromLogin:
                 s.usage_entries_by_account()
             else:
                 s.switch_to("2", json_output=True)
+
+        assert self._backup(s, "1") == live
+        assert self._stash_rows(s) == (
+            [("replaced-stored-login", "1", stored)] if kept else []
+        )
+
+    #: A stored login that ends later than the live one, which is dated later,
+    #: and one that is dated later and ends sooner.
+    _REPLACED = {
+        "stored-ends-later": (
+            {"stamp": _SIGN_IN + 86_400_000, "expires_at": 8_000_000_000_000},
+            {"stamp": _SIGN_IN},
+        ),
+        "stored-is-dated-later": (
+            {"stamp": _SIGN_IN - 60_000, "expires_at": 9_999_999_999_500},
+            {"stamp": _SIGN_IN},
+        ),
+    }
+
+    def _replacing(self, sample_sequence_data, shape):
+        live, stored = self._REPLACED[shape]
+        live = self._login("rt-live", **live)
+        stored = self._login("rt-stored", **stored)
+        s = self._switcher(sample_sequence_data, live, backups={"1": stored})
+        return s, live, stored
+
+    def _store_the_live_login(self, s, usage_pass):
+        with self._lookup(True), patch(
+            "claude_swap.oauth.try_fetch_usage_for_account",
+            return_value=oauth.UsageOutcome({"five_hour": {"pct": 1}}),
+        ):
+            if usage_pass:
+                s.usage_entries_by_account()
+            else:
+                s.switch_to("2", json_output=True)
+
+    @pytest.mark.parametrize("usage_pass", [False, True], ids=[
+        "switch", "usage-pass",
+    ])
+    @pytest.mark.parametrize("shape", list(_REPLACED))
+    def test_a_replaced_stored_login_is_kept(
+        self, temp_home, sample_sequence_data, shape, usage_pass
+    ):
+        s, live, stored = self._replacing(sample_sequence_data, shape)
+
+        self._store_the_live_login(s, usage_pass)
+
+        assert self._backup(s, "1") == live
+        assert self._stash_rows(s) == [("replaced-stored-login", "1", stored)]
+        [row] = s._store._list_unclaimed_credentials().values()
+        assert row["fingerprint"] == oauth.credential_fingerprint(stored)
+
+    @pytest.mark.parametrize("usage_pass", [False, True], ids=[
+        "switch", "usage-pass",
+    ])
+    @pytest.mark.parametrize("shape", list(_REPLACED))
+    def test_a_stored_login_that_cannot_be_copied_is_not_replaced(
+        self, temp_home, sample_sequence_data, shape, usage_pass, caplog
+    ):
+        s, live, stored = self._replacing(sample_sequence_data, shape)
+        failed = contextlib.nullcontext() if usage_pass else pytest.raises(
+            OSError, match="disk full"
+        )
+
+        with patch.object(
+            s._store, "_write_unclaimed_credential",
+            side_effect=OSError("disk full"),
+        ), failed:
+            self._store_the_live_login(s, usage_pass)
+
+        assert (s._read_credentials(), self._backup(s, "1")) == (live, stored)
+        assert s._get_sequence_data()["activeAccountNumber"] == 1
+        if usage_pass:
+            assert "Backup resync for account 1 failed" in caplog.text
+
+    @pytest.mark.parametrize("usage_pass", [False, True], ids=[
+        "switch", "usage-pass",
+    ])
+    @pytest.mark.parametrize("shape", list(_REPLACED))
+    def test_a_refused_stored_login_is_replaced_without_a_copy(
+        self, temp_home, sample_sequence_data, shape, usage_pass
+    ):
+        s, live, stored = self._replacing(sample_sequence_data, shape)
+        s._record_refused_login(
+            "1", self._EMAILS["1"], "", oauth.credential_fingerprint(stored)
+        )
+        # A usage pass takes up the new login once the row's backoff is over.
+        after_backoff = s._usage_store.clock() + 600
+        s._usage_store.clock = lambda: after_backoff
+
+        self._store_the_live_login(s, usage_pass)
+
+        assert self._backup(s, "1") == live
+        assert self._stash_rows(s) == []
+
+    @pytest.mark.parametrize("usage_pass", [False, True], ids=[
+        "switch", "usage-pass",
+    ])
+    @pytest.mark.parametrize("live_stamp, stored_stamp", [
+        (_SIGN_IN + 300, _SIGN_IN),
+        (_SIGN_IN - 300, _SIGN_IN),
+        (None, _SIGN_IN),
+        (True, _SIGN_IN),
+        (_SIGN_IN, float("nan")),
+    ], ids=[
+        "dates-within-the-jitter", "stored-dated-later-within-the-jitter",
+        "a-live-login-without-a-date", "a-bool-date", "a-nan-date",
+    ])
+    def test_an_ordinary_rotation_keeps_no_copy(
+        self, temp_home, sample_sequence_data, live_stamp, stored_stamp,
+        usage_pass,
+    ):
+        """The live login ends later, as after a renewal by Claude Code."""
+        live = self._login(
+            "rt-live", expires_at=9_999_999_999_500, stamp=live_stamp
+        )
+        s = self._switcher(sample_sequence_data, live, backups={
+            "1": self._login("rt-stored", stamp=stored_stamp),
+        })
+
+        self._store_the_live_login(s, usage_pass)
 
         assert self._backup(s, "1") == live
         assert self._stash_rows(s) == []
