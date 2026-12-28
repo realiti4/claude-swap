@@ -1134,6 +1134,40 @@ class TestActiveSlotFromLogin:
         assert s.current_account_number() == "2"
         assert all(call.kwargs["cached"] for call in read.call_args_list)
 
+    def test_one_stamp_question_reads_each_stored_login_once(
+        self, temp_home, sample_sequence_data, monkeypatch
+    ):
+        live = self._login("rt-3-renewed", stamp=self._LINE_2 + 300)
+        s = self._switcher(sample_sequence_data, live, backups={
+            "1": self._login("rt-1", stamp=self._LINE_1),
+            "3": self._login("rt-3", expires_at=500, stamp=self._LINE_2),
+        }, slots=("1", "2", "3"))
+        read = MagicMock(side_effect=s._store._read_account_credentials)
+        monkeypatch.setattr(s._store, "_read_account_credentials", read)
+
+        named = s._login_stamp_slot(
+            live, s._get_sequence_data(), cached=False, skip="1", strict=True,
+        )
+
+        assert named == "3"
+        assert sorted(c.args[0] for c in read.call_args_list) == ["1", "2", "3"]
+
+    def test_the_stamps_name_no_slot_beside_an_unreadable_one(
+        self, temp_home, sample_sequence_data
+    ):
+        live = self._login("rt-3-renewed", stamp=self._LINE_2 + 300)
+        s = self._switcher(sample_sequence_data, live, backups={
+            "3": self._login("rt-3", expires_at=500, stamp=self._LINE_2),
+        }, slots=("1", "2", "3"))
+
+        with self._unreadable(s, "2"):
+            named = s._login_stamp_slot(
+                live, s._get_sequence_data(), cached=False, skip="1",
+                strict=True,
+            )
+
+        assert named is None
+
     @pytest.mark.parametrize("live", [
         _login("rt-renewed"),
         json.dumps({"claudeAiOauth": {"accessToken": "at-setup"}}),

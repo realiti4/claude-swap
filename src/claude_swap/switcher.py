@@ -10040,13 +10040,18 @@ class ClaudeAccountSwitcher:
         # Never the older one: a login behind its own backup is proven too.
         live = held if strict else {**held, "expiresAt": math.inf}
         fingerprint = oauth.credential_fingerprint(login) or ""
+        reads = {
+            num: self._read_account_credentials_ex(
+                num, acct.get("email", ""), cached=cached
+            )
+            for num, acct in data.get("accounts", {}).items()
+        }
         for num, acct in data.get("accounts", {}).items():
             if num == skip:
                 continue
             email = acct.get("email", "")
-            backup = self._read_account_credentials(num, email, cached=cached)
             if self._live_is_own_newer_generation(
-                num, live, backup, data, cached=cached
+                num, live, reads[num][0], data, reads=reads
             ) and not (
                 strict and self._confirmed_foreign(num, email, fingerprint)
             ):
@@ -10060,11 +10065,12 @@ class ClaudeAccountSwitcher:
         backup: str,
         data: dict,
         *,
-        cached: bool = False,
+        reads: dict[str, tuple[str, bool]] | None = None,
     ) -> bool:
         """Whether the stamps show the live login to be this slot's newer
         generation. It reads bytes only, for when no identity lookup answered
-        or none was made.
+        or none was made, and takes the other slots' from ``reads`` when the
+        caller has already read them.
 
         A refresh does not move ``refreshTokenExpiresAt``, so a live value
         within ``_LINEAGE_STAMP_JITTER_MS`` of the slot's backup marks the
@@ -10095,8 +10101,9 @@ class ClaudeAccountSwitcher:
         for num, acct in data.get("accounts", {}).items():
             if num == current_account:
                 continue
-            other_backup, unreadable = self._read_account_credentials_ex(
-                num, acct.get("email", ""), cached=cached
+            other_backup, unreadable = (
+                reads[num] if reads is not None
+                else self._read_account_credentials_ex(num, acct.get("email", ""))
             )
             if unreadable:
                 # Cannot verify counts as a collision, not as an empty slot.
