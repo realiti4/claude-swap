@@ -21,7 +21,7 @@ import pytest
 
 from claude_swap import macos_keychain
 from claude_swap import oauth
-from claude_swap.claude_locks import claude_config_lock
+from claude_swap.claude_locks import claude_config_lock, claude_credentials_lock
 from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
 from claude_swap.exceptions import (
     AccountNotFoundError,
@@ -55,6 +55,7 @@ from claude_swap.switcher import (
     SECURITY_SERVICE,
     SETUP_TOKEN_SCOPES,
     _format_usage_lines,
+    _is_copy_of,
     _usage_entry_lines,
 )
 
@@ -21025,8 +21026,10 @@ class TestLoginOnlyInTheCredentialsFile:
     _MINE = _FUTURE - 2 * _DAY
     _path = property(lambda self: self.home / ".claude" / ".credentials.json")
 
-    def _dated(self, rt, ends=_FUTURE, signed_in=_MINE, uuid="uuid-1"):
-        return self._login(rt, f"sk-{rt}", ends, signed_in=signed_in, uuid=uuid)
+    def _dated(self, rt, ends=_FUTURE, signed_in=_MINE, uuid="uuid-1", **siblings):
+        return self._login(
+            rt, f"sk-{rt}", ends, signed_in=signed_in, uuid=uuid, **siblings
+        )
 
     def _served_without_keychain(self):
         """The refresh token a shell that cannot open the Keychain is served."""
@@ -21049,12 +21052,55 @@ class TestLoginOnlyInTheCredentialsFile:
         s.add_account()
         assert self._served_without_keychain() == "rt-b"
 
-    def test_add_replaces_the_login_of_before_a_new_sign_in(self):
-        former = self._dated("rt-old", ends=self._PAST)
-        new = self._dated("rt-new", signed_in=self._FUTURE - self._DAY)
-        s = self._world(item=new, file=former, backup=former)
+    @pytest.mark.parametrize("held", [_SPENT, _EMPTIED], ids=["former", "blanked"])
+    def test_add_replaces_the_login_of_before_a_new_sign_in(self, held):
+        new = self._dated("rt-new", signed_in=self._FUTURE - self._DAY,
+                          mcpOAuth={"server": "item"})
+        file = self._login(*held, signed_in=self._MINE, mcpOAuth={"server": "file"})
+        s = self._world(item=new, file=file,
+                        backup=self._dated("rt-old", ends=self._PAST))
         s.add_account()
         assert self._served_without_keychain() == "rt-new"
+        assert json.loads(self._path.read_text())["mcpOAuth"] == {"server": "file"}
+
+    @pytest.mark.parametrize("platform", [Platform.LINUX, Platform.MACOS])
+    def test_add_keeps_a_renewal_that_lands_after_the_capture(self, platform):
+        login = self._dated("rt-new")
+        later = self._login("rt-new", "sk-later", self._FUTURE + self._HOUR,
+                            signed_in=self._MINE)
+        s = self._world(item=login, file=login, backup=login)
+        s.platform = platform
+        add = s._add_account_locked
+
+        def renewed(*args):
+            add(*args)
+            self._path.write_text(later)
+
+        with patch.object(s, "_add_account_locked", renewed), patch(
+            "claude_swap.switcher.claude_credentials_lock",
+            wraps=claude_credentials_lock,
+        ) as lock:
+            s.add_account()
+        assert self._path.read_text() == later
+        assert lock.called == (platform is Platform.MACOS)
+
+    def test_add_keeps_a_sign_in_made_while_the_file_is_judged(self):
+        s = self._world(item=self._new, file=self._old, backup=self._old)
+        signed_in = self._dated("rt-x", signed_in=self._FUTURE - self._DAY)
+
+        def lands(held, stored):
+            self._path.write_text(signed_in)
+            return _is_copy_of(held, stored)
+
+        with patch("claude_swap.switcher._is_copy_of", side_effect=lands):
+            s.add_account()
+        assert self._path.read_text() == signed_in
+
+    @pytest.mark.parametrize("file", ["{", '{"mcpOAuth": {}}'])
+    def test_add_keeps_a_file_that_shows_no_login(self, file):
+        s = self._world(item=self._new, file=file, backup=self._old)
+        s.add_account()
+        assert self._path.read_text() == file
 
     @pytest.mark.parametrize("path", ["resync", "adopt"])
     def test_a_usage_pass_gives_the_file_the_renewed_login(self, path):
@@ -21092,7 +21138,9 @@ class TestLoginOnlyInTheCredentialsFile:
     def test_add_creates_no_credentials_file(self, caplog):
         s = self._world(item=self._new, file=self._old, backup=self._old)
         self._path.unlink()
-        s.add_account()
+        with patch("claude_swap.switcher.claude_credentials_lock") as lock:
+            s.add_account()
+        lock.assert_not_called()
         assert not self._path.exists()
         assert ".credentials.json" not in caplog.text
 

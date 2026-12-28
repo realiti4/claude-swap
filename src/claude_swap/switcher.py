@@ -622,18 +622,20 @@ def _is_later_copy(stored: str, live: str) -> bool:
 
 def _is_copy_of(held: str, stored: str) -> bool:
     """Whether ``held`` is the login ``stored`` or an earlier one of its
-    sign-in: the same refresh token, or the same sign-in date and an access
-    token that ends no later.
+    sign-in: an access token that ends no later, and the same refresh token or
+    the same sign-in date. Where an end is unknown, only the refresh token says.
     """
     if not stored:
+        return False
+    ends = [oauth.access_token_expiry_ms(c) for c in (held, stored)]
+    if None not in ends and ends[0] > ends[1]:
         return False
     if oauth.credential_fingerprint(held) == oauth.credential_fingerprint(stored):
         return True
     dates = [oauth.refresh_token_expiry_ms(c) for c in (held, stored)]
-    ends = [oauth.access_token_expiry_ms(c) for c in (held, stored)]
     if None in dates + ends:
         return False
-    return abs(dates[0] - dates[1]) <= _LINEAGE_STAMP_JITTER_MS and ends[0] <= ends[1]
+    return abs(dates[0] - dates[1]) <= _LINEAGE_STAMP_JITTER_MS
 
 
 class ClaudeAccountSwitcher:
@@ -7533,8 +7535,9 @@ class ClaudeAccountSwitcher:
 
         A copy is of ``login`` or of a login a slot holds, now or before
         (:func:`_is_copy_of`). Any other may be the only one of a sign-in, and
-        stays. Never raises. The caller holds Claude Code's credential locks,
-        or ``lock`` takes them.
+        stays, unless both its tokens are empty. The file keeps its own shared
+        keys. Never raises. The caller holds Claude Code's credential locks, or
+        ``lock`` takes them.
         """
 
         def copies():
@@ -7548,18 +7551,29 @@ class ClaudeAccountSwitcher:
                     yield read(num, account.get("email", ""))
 
         try:
+            path = get_credentials_path()
+            # Elsewhere the file is the live store itself.
+            if self.platform != Platform.MACOS or not path.exists():
+                return
             with lock():
-                path = get_credentials_path()
-                if not path.exists():
-                    return
                 held = path.read_text(encoding="utf-8")
-                if oauth.extract_oauth_data(held) == oauth.extract_oauth_data(login):
+                data = oauth.extract_oauth_data(held)
+                if data == oauth.extract_oauth_data(login):
                     return
-                if any(_is_copy_of(held, stored) for stored in copies()):
-                    self._store._refresh_stale_credentials_file(login)
-                else:
+                # Claude Code empties both tokens after a refused refresh.
+                emptied = data is not None and not (
+                    data.get("accessToken") or data.get("refreshToken")
+                )
+                if not (emptied or any(_is_copy_of(held, c) for c in copies())):
                     self._logger.debug(
                         ".credentials.json holds a login no slot has; kept."
+                    )
+                # Claude Code's /login does not take these locks.
+                elif path.read_text(encoding="utf-8") != held:
+                    self._logger.debug(".credentials.json has changed; kept.")
+                else:
+                    self._store._refresh_stale_credentials_file(
+                        self._prepare_credentials_for_activation(login, held)
                     )
         except Exception:
             self._logger.warning(
