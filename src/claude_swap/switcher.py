@@ -3306,7 +3306,8 @@ class ClaudeAccountSwitcher:
                         )
                     try:
                         same_account = self._live_login_is_slots(
-                            live, account_num, email, org_uuid, gate=True
+                            live, account_num, email, org_uuid,
+                            stored=refresh_input,
                         )
                     except ConfigError:
                         self._logger.info(
@@ -4414,12 +4415,12 @@ class ClaudeAccountSwitcher:
 
     def _live_login_is_slots(
         self, live: str, account_num: str, email: str, org_uuid: str, *,
-        gate: bool = False,
+        stored: str | None = None,
     ) -> bool:
         """Whether the live store, as just read under the lock, is slot
         ``account_num``'s: the locked refresh's check that no switch or
-        sign-in replaced the login since its pre-lock read, and with ``gate``
-        the consume gate's check that a stored grant is not the live account's.
+        sign-in replaced the login since its pre-lock read, and the consume
+        gate's, which passes the slot's ``stored`` login.
 
         The account ids the login carries (``oauth.login_account_ids``)
         decide, as they do in ``_active_slot``: the slot they name is the
@@ -4431,9 +4432,10 @@ class ClaudeAccountSwitcher:
 
         When the ids settle nothing (a login without them, an empty or
         non-OAuth store, a slot with no recorded uuid), the config decides
-        (``_live_identity_matches``). The ``gate`` asks ``_active_slot``
-        instead, and a config that is there and unreadable raises
-        ``ConfigError`` rather than reading as another account.
+        (``_live_identity_matches``). For the gate, a sign-in stamp that
+        ``stored`` shares, and no readable sibling does, says yes first. Else
+        the config and ``_active_slot`` must both name the slot, and an
+        unreadable config raises ``ConfigError``.
         """
         ids = pin.login_ids(self, live)
         if ids:
@@ -4444,18 +4446,24 @@ class ClaudeAccountSwitcher:
             account = data.get("accounts", {}).get(str(account_num), {})
             if self._login_ids_fit_slot(account, *ids) is False:
                 return False
-        if not gate:
+        if stored is None:
             return self._live_identity_matches(email, org_uuid)
+        data = self._get_sequence_data() or {}
+        # ``stored`` is not read again: a sibling's failed Keychain read backs
+        # the Keychain off, and this slot's backup would read as unreadable.
+        live_oauth = oauth.extract_oauth_data(live) or {}
+        if self._live_is_own_newer_generation(
+            str(account_num), {**live_oauth, "expiresAt": math.inf}, stored,
+            data, unreadable_collides=False,
+        ):
+            return True
         # The raw name: ``_active_slot`` itself ignores it while a pin stands.
         named = self._identity_triple_of(
             self._read_json(self._get_claude_config_path(), strict=True)
         )
-        slot, _ = self._active_slot(
-            self._get_sequence_data() or {},
-            named[:2] if named else ("", ""),
-            cached=False,
-            login=live,
-        )
+        if named is None or named[:2] != (email, org_uuid):
+            return False
+        slot, _ = self._active_slot(data, named[:2], cached=False, login=live)
         return slot == str(account_num)
 
     def _is_default_login_from_another_profile(
@@ -4797,14 +4805,8 @@ class ClaudeAccountSwitcher:
         ]
         if len(holders) == 1:
             return holders[0], active
-        # A caller with ``login`` is the refresh gate, which must not post the
-        # live account's grant: another slot's backup that cannot be read does
-        # not unname a slot for it.
-        collides = login is None
         if pinned or pin.has_run(self):
-            stamped = self._login_stamp_slot(
-                live, data, cached=cached, unreadable_collides=collides
-            )
+            stamped = self._login_stamp_slot(live, data, cached=cached)
             if pinned or stamped is not None:
                 return stamped, active
             # A cleared pin's ids stay on a login: they rule out, never name.
@@ -4815,8 +4817,7 @@ class ClaudeAccountSwitcher:
         elif not ids and not holders:
             # The labelled slot is the answer below either way.
             named = self._login_stamp_slot(
-                live, data, cached=cached, skip=label_slot, strict=True,
-                unreadable_collides=collides,
+                live, data, cached=cached, skip=label_slot, strict=True
             )
             if named is not None:
                 return named, active
@@ -10414,7 +10415,6 @@ class ClaudeAccountSwitcher:
         cached: bool,
         skip: str | None = None,
         strict: bool = False,
-        unreadable_collides: bool = True,
     ) -> str | None:
         """The one slot whose stored login has the live login's sign-in stamp,
         or its access token when neither has a refresh token.
@@ -10423,7 +10423,6 @@ class ClaudeAccountSwitcher:
         newer generation of the slot's, and :meth:`_confirmed_foreign` must
         not rule the slot out. ``skip`` is left out of the stamp scan: never
         the answer, though a stamp it shares still rules the answer out.
-        ``unreadable_collides`` is :meth:`_live_is_own_newer_generation`'s.
         """
         held = oauth.extract_oauth_data(login) or {}
         if strict:
@@ -10453,8 +10452,7 @@ class ClaudeAccountSwitcher:
                 continue
             email = acct.get("email", "")
             if self._live_is_own_newer_generation(
-                num, live, reads[num][0], data, reads=reads,
-                unreadable_collides=unreadable_collides,
+                num, live, reads[num][0], data, reads=reads
             ) and not (
                 strict and self._confirmed_foreign(num, email, fingerprint)
             ):

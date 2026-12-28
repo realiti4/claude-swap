@@ -13,10 +13,11 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from claude_swap import oauth, pin, settings, transfer
+from claude_swap import macos_keychain, oauth, pin, settings, transfer
 from claude_swap import session as session_mod
 from claude_swap.credentials import ActiveCredentials
 from claude_swap.exceptions import ClaudeSwitchError, CredentialReadError
+from claude_swap.models import Platform
 from claude_swap.paths import get_credentials_path
 from claude_swap.switcher import ClaudeAccountSwitcher
 
@@ -762,6 +763,62 @@ def test_an_unreadable_sibling_does_not_unname_the_live_accounts_slot(
 
     usage.assert_not_called()
     assert result.error == "live-store-current"
+
+
+@pytest.mark.parametrize("pinned", [True, False], ids=["pinned", "never-pinned"])
+def test_a_siblings_keychain_failure_does_not_unname_the_live_accounts_slot(
+    machine, usage, monkeypatch, pinned
+):
+    """A failed read backs the Keychain off, so every later one fails too."""
+    if not pinned:
+        shutil.rmtree(machine.s.backup_dir / "pin-proxy")
+    machine.s.platform = Platform.MACOS
+    usage.return_value = oauth.RefreshOutcome(login("a", 3, stamp="a"), None)
+    machine.stamp_backups()
+    machine.s._write_credentials(login("a", 2, stamp="a"))
+    get = macos_keychain.get_password
+
+    def locked_for_c(service, account, *args, **kwargs):
+        if "c@example.com" in account:
+            raise macos_keychain.KeychainError("locked")
+        return get(service, account, *args, **kwargs)
+
+    monkeypatch.setattr(macos_keychain, "get_password", locked_for_c)
+
+    result = machine.s.consume_backup_grant(
+        "1", "a@example.com", login("a", stamp="a"))
+
+    usage.assert_not_called()
+    assert result.error == "live-store-current"
+    assert machine.s._read_account_credentials_ex(
+        "1", "a@example.com") == ("", True)
+
+
+@pytest.mark.parametrize("pinned", [True, False], ids=["pinned", "never-pinned"])
+def test_a_slot_the_config_does_not_name_reads_no_other_backup(
+    machine, usage, monkeypatch, pinned
+):
+    """The config names B, and B's renewed login is live."""
+    if not pinned:
+        shutil.rmtree(machine.s.backup_dir / "pin-proxy")
+    usage.return_value = oauth.RefreshOutcome(login("a", 3, stamp="a"), None)
+    machine.stamp_backups()
+    machine.s._write_credentials(login("b", 2, stamp="b"))
+    read = machine.s._store._read_account_credentials
+    slots = set()
+
+    def recorded(num, *args, **kwargs):
+        slots.add(num)
+        return read(num, *args, **kwargs)
+
+    monkeypatch.setattr(machine.s._store, "_read_account_credentials", recorded)
+
+    result = machine.s.consume_backup_grant(
+        "1", "a@example.com", login("a", stamp="a"))
+
+    usage.assert_called_once()
+    assert result.error is None
+    assert slots == {"1"}
 
 
 def test_a_relabelled_config_does_not_post_the_live_accounts_grant(
