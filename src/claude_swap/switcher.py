@@ -2569,9 +2569,8 @@ class ClaudeAccountSwitcher:
     def switchable_account_numbers(self) -> list[str]:
         """Account numbers in rotation order eligible for automatic selection.
 
-        Excludes slots without usable stored backups, slots whose stored login
-        has passed its recorded end (the live slot excepted) and slots the user
-        has disabled (``cswap disable``). Disabled slots stay managed and remain
+        Excludes slots without usable stored backups and slots the user has
+        disabled (``cswap disable``). Disabled slots stay managed and remain
         valid explicit ``cswap switch <num|email>`` targets — they are only
         held out of automatic rotation and the usage-aware strategies.
         """
@@ -2581,10 +2580,6 @@ class ClaudeAccountSwitcher:
             for num in data.get("sequence", [])
             if self._account_is_switchable(str(num))
             and not self._disabled_from_data(data, str(num))
-            and (
-                not self._login_ended(data, str(num))
-                or str(num) == self.current_account_number()
-            )
         ]
 
     @staticmethod
@@ -8886,6 +8881,15 @@ class ClaudeAccountSwitcher:
             self._read_account_credentials(num, email, cached=True)
         )
         return end is not None and end <= time.time()
+
+    def ended_login_numbers(self) -> set[str]:
+        """Slots whose stored login is past the end it records."""
+        data = self._get_sequence_data() or {}
+        return {
+            str(num)
+            for num in data.get("sequence", [])
+            if self._login_ended(data, str(num))
+        }
 
     def switch(
         self,

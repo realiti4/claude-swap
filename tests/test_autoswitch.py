@@ -9954,15 +9954,50 @@ class TestEndedLoginHeldOutOfSelection:
             }}),
         )
 
-    def test_only_a_passed_end_takes_a_slot_off_the_list(self, harness):
+    def test_only_a_passed_end_counts_as_ended(self, harness):
         self._login_ends(harness, 2, -1)
         self._login_ends(harness, 3, 4)
         # Slot 1 records no end at all, which is not an end.
-        assert harness.switcher.switchable_account_numbers() == ["1", "3"]
+        assert harness.switcher.ended_login_numbers() == {"2"}
 
-    def test_the_live_slot_is_not_dropped_for_its_stored_end(self, harness):
+    def test_the_engine_still_acts_on_a_live_slot_with_a_stored_end(self, harness):
         self._login_ends(harness, 1, -1)
-        assert harness.switcher.switchable_account_numbers() == ["1", "2", "3"]
+        self._login_ends(harness, 2, -1)
+        outcome = harness.tick_with_usage(
+            {"1": _usage(99.0), "2": _usage(0.0), "3": _usage(50.0)}
+        )
+        assert outcome is TickOutcome.SWITCHED
+        assert harness.active_number() == 3
+
+    def test_the_model_check_still_reads_a_live_slot_with_a_stored_end(
+        self, temp_home
+    ):
+        h = EngineHarness(temp_home, model="Fable")
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 1)
+        self._login_ends(h, 1, -1)
+        # Only the live account reports the window.
+        h.tick_with_usage({"1": _model_usage(5, 10), "2": _usage(10.0)})
+        assert "config-warning" not in h.kinds()
+
+    def test_ended_slots_add_no_read_of_the_live_login(self, harness):
+        usage = {num: _usage(10.0) for num in ("1", "2", "3")}
+
+        def live_reads() -> int:
+            with patch.object(
+                harness.switcher,
+                "_read_active_credentials",
+                wraps=harness.switcher._read_active_credentials,
+            ) as read:
+                harness.tick_with_usage(usage)
+            return read.call_count
+
+        harness.tick_with_usage(usage)
+        with_none_ended = live_reads()
+        self._login_ends(harness, 2, -1)
+        self._login_ends(harness, 3, -1)
+        assert live_reads() <= with_none_ended
 
     def test_the_engine_passes_over_an_ended_slot(self, harness):
         self._login_ends(harness, 2, -1)
