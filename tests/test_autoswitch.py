@@ -5456,6 +5456,7 @@ class TestDynamicStrategy:
             ((100, 49), None, 1, "already-consuming-soonest"),
             # The active's 10 and these 68.5; over its line, 2 takes nothing off.
             ((10, 100), (10, 30.5), 3, None),
+            ((10, 50), (100, 50, 10.0002), 2, None),  # one reset, read 0.7s apart
         ],
     )
     def test_the_quota_of_all_sooner_accounts_adds_up(
@@ -5466,7 +5467,7 @@ class TestDynamicStrategy:
         h.tick_with_usage({
             "1": self._week(h, 89, 100),
             "2": two and self._week(h, two[1], 10, two[0]),
-            "3": three and self._week(h, three[1], 12, three[0]),
+            "3": three and self._week(h, three[1], (*three, 12)[2], three[0]),
         })
         assert h.active_number() == lands
         assert self._reasons(h) == ([reason] if reason else [])
@@ -5479,14 +5480,15 @@ class TestDynamicStrategy:
         })
         assert (outcome is TickOutcome.SWITCHED) is (pct == 97)
 
-    @pytest.mark.parametrize("failures, lands", [(3, 3), (0, 2)])
+    @pytest.mark.parametrize("trigger, failures, lands", [
+        ("active-stale", 3, 3), ("active-stale", 0, 2), ("consume-first", 0, 2)])
     def test_an_account_left_blind_is_barred_until_read(
-        self, temp_home, failures, lands
+        self, temp_home, trigger, failures, lands
     ):
         """Read again, it is taken back like any account left early."""
         h = self._harness(temp_home, n=3)
         (h.switcher.backup_dir / "autoswitch_state.json").write_text(json.dumps({
-            "lastSwitchFrom": 2, "lastSwitchTo": "1", "leftTrigger": "active-stale",
+            "lastSwitchFrom": 2, "lastSwitchTo": "1", "leftTrigger": trigger,
             "leftHeadroom": None, "leftRecoveryAt": None,
         }))
         now = h.clock.now

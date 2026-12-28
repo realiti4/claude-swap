@@ -644,7 +644,7 @@ def _observe_burn(
     accounts together, from the rises over the last ``BURN_WINDOW_S``, or 0
     while the record covers less than ``BURN_MIN_SPAN_S``. A record that is
     malformed, from the future or older than the window starts afresh, and so
-    does an account whose level was read longer ago than that.
+    does an account whose level was last seen by a tick longer ago than that.
 
     Two limits: points are counted alike on every plan, so plans of different
     sizes are judged roughly (``LAPSE_MARGIN`` allows a factor of two), and
@@ -682,10 +682,9 @@ def _quota_would_lapse(
 ) -> bool:
     """Whether staying on ``current`` could leave weekly quota unspent.
 
-    ``resets`` holds each account's weekly reset. ``targets`` reset before
-    ``current`` and can be landed on now. Staying, what resets by a target's
-    reset is spent after ``current``'s, so all that is due by then is compared
-    with ``LAPSE_MARGIN`` of the burn.
+    ``resets`` holds each account's weekly reset, ``targets`` the sooner ones
+    that can be landed on now. Staying, what is due by a target's reset waits
+    for ``current``'s, so it is compared with ``LAPSE_MARGIN`` of the burn.
     """
 
     def unspent(num: str) -> float:
@@ -695,7 +694,8 @@ def _quota_would_lapse(
 
     return any(
         unspent(current)
-        + sum(max(0.0, unspent(n)) for n, r in resets.items() if r <= resets[num])
+        + sum(max(0.0, unspent(n)) for n, r in resets.items()
+              if r <= resets[num] + RESET_JITTER_S)
         > LAPSE_MARGIN * burn * (resets[num] - now)
         for num in targets
     )
