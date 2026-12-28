@@ -26,6 +26,7 @@ from claude_swap.exceptions import (
     CredentialReadError,
     LockError,
 )
+from claude_swap.locking import FileLock
 from claude_swap.paths import get_credentials_path
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.usage_store import FetchRecord
@@ -1413,7 +1414,7 @@ def signed_in(config: str, *, pinned: bool = False, live: str = NEW) -> Machine:
     machine.s._write_credentials(live)
     now = [time.time()]
     machine.s._usage_store.clock = lambda: now[0]
-    machine.later = lambda: now.__setitem__(0, now[0] + 3600)
+    machine.later = lambda by=3600: now.__setitem__(0, now[0] + by)
     return machine
 
 
@@ -1547,6 +1548,7 @@ def test_a_failed_lookup_is_asked_again(temp_home, lookups):
     assert machine.holders(NEW) == ""
 
     lookups.side_effect = profile_of
+    machine.later()
     usage_pass(machine)
 
     assert machine.holders(NEW) == "3"
@@ -1574,9 +1576,7 @@ def test_a_login_that_could_not_be_saved_is_saved_later_with_no_request(
 
 def test_a_slot_with_no_account_id_takes_its_login(temp_home, lookups):
     machine = signed_in("d")
-    data = machine.s._get_sequence_data()
-    del data["accounts"]["3"]["uuid"]
-    machine.s._write_json(machine.s.sequence_file, data)
+    set_slot(machine, uuid="")
 
     usage_pass(machine)
 
@@ -1601,37 +1601,6 @@ def test_a_login_that_cannot_be_asked_about_is_left_alone(
 
     assert machine.holders(live) == ""
     lookups.assert_not_called()
-
-
-def test_a_busy_roster_leaves_the_login_for_the_next_pass(temp_home, lookups):
-    machine = signed_in("d")
-    data = machine.s._get_sequence_data()
-    del data["accounts"]["3"]["uuid"]
-    machine.s._write_json(machine.s.sequence_file, data)
-
-    with patch.object(
-        machine.s, "backfill_account_uuid", side_effect=LockError("held")
-    ):
-        usage_pass(machine)
-
-    assert machine.holders(NEW) == ""
-
-
-def test_a_login_replaced_while_the_server_is_asked_is_not_saved(
-    temp_home, lookups
-):
-    machine = signed_in("d")
-    before = machine.stored()
-
-    def sign_in_meanwhile(token: str) -> dict:
-        machine.s._write_credentials(login("d", 2))
-        return profile_of(token)
-
-    lookups.side_effect = sign_in_meanwhile
-
-    usage_pass(machine)
-
-    assert machine.stored() == before
 
 
 @pytest.mark.parametrize("command", [
@@ -1723,11 +1692,9 @@ SETUP_TOKEN = json.dumps({"claudeAiOauth": {"accessToken": "at-c-setup"}})
     "held", [API_KEY, SETUP_TOKEN], ids=["api-key", "setup-token"])
 def test_a_slot_that_holds_a_key_or_a_token_keeps_it(temp_home, lookups, held):
     machine = signed_in("d")
-    data = machine.s._get_sequence_data()
-    del data["accounts"]["3"]["uuid"]
+    set_slot(machine, uuid="")
     if held == API_KEY:
-        data["accounts"]["3"]["kind"] = "api_key"
-    machine.s._write_json(machine.s.sequence_file, data)
+        set_slot(machine, kind="api_key")
     machine.store("c", held)
 
     for check in (usage_pass, tick, usage_pass):
@@ -1737,3 +1704,214 @@ def test_a_slot_that_holds_a_key_or_a_token_keeps_it(temp_home, lookups, held):
         assert machine.s._read_account_credentials(
             "3", "c@example.com") == held
     assert lookups.call_count == 1
+
+
+def set_slot(machine: Machine, **changes) -> None:
+    """Change what the account list records about C's slot."""
+    data = machine.s._get_sequence_data()
+    data["accounts"]["3"] |= changes
+    machine.s._write_json(machine.s.sequence_file, data)
+
+
+def add_fourth(machine: Machine, email: str, uuid: str) -> None:
+    """Slot 4, in organisation ``org-d``, holding D's login."""
+    data = machine.s._get_sequence_data()
+    data["accounts"]["4"] = {
+        "email": email, "uuid": uuid, "organizationUuid": "org-d",
+        "organizationName": "Org D",
+    }
+    data["sequence"].append(4)
+    machine.s._write_json(machine.s.sequence_file, data)
+    machine.s._write_account_credentials("4", email, login("d"))
+    config = json.dumps({"oauthAccount": identity("d")})
+    machine.s._write_account_config("4", email, config)
+
+
+def logins_by_organisation(machine: Machine) -> dict:
+    rows = machine.s._get_sequence_data()["accounts"]
+    return {
+        row["organizationUuid"]: machine.backup(num)["refreshToken"]
+        for num, row in rows.items()
+    }
+
+
+def once(change):
+    """``change``, made at the first call only."""
+    pending = [change]
+
+    def run():
+        if pending:
+            pending.pop()()
+
+    return run
+
+
+def at_the_lock_after_the_answer(monkeypatch, machine, lookups, change) -> None:
+    """``change`` lands after the server's answer, before the account list is
+    next locked."""
+    answered = []
+    change = once(change)
+
+    def answer(token):
+        answered.append(token)
+        return profile_of(token)
+
+    lookups.side_effect = answer
+    enter = FileLock.__enter__
+
+    def enter_late(lock):
+        if answered and lock.lock_path == machine.s.lock_file:
+            change()
+        return enter(lock)
+
+    monkeypatch.setattr(FileLock, "__enter__", enter_late)
+
+
+@pytest.mark.parametrize("config", ["e", "a"], ids=["unmanaged-name", "managed"])
+def test_a_swap_while_the_account_id_is_recorded_crosses_no_logins(
+    temp_home, lookups, monkeypatch, config
+):
+    machine = signed_in(config)
+    add_fourth(machine, "d@example.com", "uuid-d")
+    set_slot(machine, uuid="")
+    swap = once(lambda: machine.s.swap_accounts("3", "4"))
+    record = machine.s.backfill_account_uuid
+
+    def swap_first(*args, **kwargs):
+        swap()
+        record(*args, **kwargs)
+
+    monkeypatch.setattr(machine.s, "backfill_account_uuid", swap_first)
+
+    usage_pass(machine)
+
+    assert logins_by_organisation(machine)["org-d"] == "rt-d-1"
+
+
+@pytest.mark.parametrize("config", ["e", "a"], ids=["unmanaged-name", "managed"])
+def test_a_swap_between_the_match_and_the_write_crosses_no_logins(
+    temp_home, lookups, monkeypatch, config
+):
+    """One email in two organisations: one backup name per slot number."""
+    machine = signed_in(config)
+    add_fourth(machine, "c@example.com", "uuid-c")
+    swap = once(lambda: machine.s.swap_accounts("3", "4"))
+    match = machine.s._resolved_matches_slot_identity
+
+    def match_then_swap(num, resolved):
+        answer = match(num, resolved)
+        if answer:
+            swap()
+        return answer
+
+    monkeypatch.setattr(
+        machine.s, "_resolved_matches_slot_identity", match_then_swap)
+    at_the_lock_after_the_answer(monkeypatch, machine, lookups, swap)
+
+    usage_pass(machine)
+
+    held = logins_by_organisation(machine)
+    assert held["org-d"] == "rt-d-1"
+    assert held["org-c"] in ("rt-c-1", "rt-c-2")
+
+
+@pytest.mark.parametrize("config", ["d", "a"], ids=["unmanaged-name", "managed"])
+@pytest.mark.parametrize("blank", ["answer", "slot"])
+def test_a_login_not_named_by_organisation_on_both_sides_is_not_saved(
+    temp_home, lookups, config, blank
+):
+    machine = signed_in(config)
+    if blank == "answer":
+        lookups.side_effect = lambda token: {
+            **profile_of(token), "organizationUuid": None}
+    else:
+        set_slot(machine, organizationUuid="")
+    before = machine.stored()
+
+    usage_pass(machine)
+
+    assert machine.stored() == before
+
+
+@pytest.mark.parametrize("case", ["add-token", "setup-token", "session-login"])
+def test_what_lands_in_the_slot_before_the_lock_is_kept(
+    temp_home, lookups, monkeypatch, case
+):
+    machine = signed_in("d")
+    if case == "add-token":
+        set_slot(machine, organizationUuid="")
+        change = lambda: machine.s.add_account_from_token(
+            "tok-c-setup", "c@example.com")
+    elif case == "setup-token":
+        change = lambda: machine.store("c", SETUP_TOKEN)
+    else:
+        strike(machine, "c")
+        change = lambda: session_login(machine, running=False)
+    at_the_lock_after_the_answer(monkeypatch, machine, lookups, change)
+
+    usage_pass(machine)
+
+    stored = machine.s._read_account_credentials("3", "c@example.com")
+    if case == "session-login":
+        folder = machine.s._session_dir("3", "c@example.com")
+        assert stored == login("c")
+        assert not session_mod.is_session_stale(folder)
+    else:
+        assert token_of(NEW) not in stored
+        assert "tok-c-setup" in stored or stored == SETUP_TOKEN
+
+
+def test_a_failing_lookup_is_not_repeated_on_every_pass(temp_home, lookups):
+    machine = signed_in("d")
+    lookups.side_effect = silent
+
+    for _ in range(200):  # ten minutes of passes three seconds apart
+        usage_pass(machine)
+        machine.later(3)
+
+    assert 1 < lookups.call_count <= 5
+    lookups.side_effect = profile_of
+    machine.later()
+    usage_pass(machine)
+    assert machine.holders(NEW) == "3"
+
+
+@pytest.mark.parametrize("why", ["busy", "busy-roster", "replaced"])
+def test_the_tick_takes_no_slot_for_a_login_it_could_not_save(
+    temp_home, lookups, monkeypatch, why
+):
+    machine = signed_in("d")
+    before = machine.stored()[1]
+    if why == "busy":
+        monkeypatch.setattr(
+            "claude_swap.switcher.claude_credentials_lock",
+            Mock(side_effect=ClaudeCodeLockTimeout("held")))
+    elif why == "busy-roster":  # while the account id is recorded
+        set_slot(machine, uuid="")
+        monkeypatch.setattr(
+            machine.s, "backfill_account_uuid",
+            Mock(side_effect=LockError("held")))
+    else:
+        at_the_lock_after_the_answer(
+            monkeypatch, machine, lookups,
+            lambda: machine.s._write_credentials(login("d", 2)))
+
+    events = tick(machine)
+
+    assert machine.stored()[1] == before
+    assert events[0].active is None
+    assert events[1].reason == "unmanaged-active-account"
+
+
+def test_a_config_that_names_no_account_is_left_to_the_user(temp_home, lookups):
+    machine = signed_in("d")
+    machine.s._get_claude_config_path().write_text("{}")
+    before = machine.stored()
+
+    events = tick(machine)
+    usage_pass(machine)
+
+    assert events[0].active is None
+    assert events[1].reason == "no-active-account"
+    assert machine.stored() == before
+    lookups.assert_not_called()

@@ -147,6 +147,10 @@ _FETCH_STAGGER_S = 0.25
 # it always looks.
 _SESSION_LOGIN_RECHECK_S = 60.0
 
+# How long a live login that could not be saved waits for its next try, so
+# that passes a few seconds apart do not repeat a failing profile request.
+_UNSAVED_LOGIN_RETRY_S = 150.0
+
 # Slack allowed between two slots' reset instants before the lockstep
 # heuristic stops calling them the same window. The two slots are read by two
 # separate usage requests (see _FETCH_STAGGER_S), and the endpoint serialises
@@ -707,9 +711,10 @@ class ClaudeAccountSwitcher:
         self._probe_verdicts: dict[
             tuple[str, str, str, str, str, str], bool
         ] = {}
-        # The profile answered for a live login that had to be placed, by
-        # refresh-token fingerprint, so that it is asked once.
+        # By refresh-token fingerprint: the profile's answer about a live login,
+        # and when a login that could not be saved is next tried.
         self._login_owners: dict[str | None, dict] = {}
+        self._unsaved_logins: dict[str | None, float] = {}
         # Fingerprints already logged by `_log_ignored_degraded_login`.
         self._ignored_logins: set[str | None] = set()
 
@@ -4346,13 +4351,13 @@ class ClaudeAccountSwitcher:
     def _live_identity_matches(self, email: str, org_uuid: str) -> bool:
         """Whether the live config identity is (email, org_uuid) right now.
 
-        The under-lock TOCTOU identity re-check of the locked refresh, for a
-        login that does not say whose it is (``_live_login_is_slots``): a
-        switch or /login landing between a caller's pre-lock read and its lock
-        acquisition changes this identity, and a mismatch means the live store
-        is no longer the caller's account — nothing there is its to adopt,
-        consume, or overwrite. Compares the organization too: two managed slots
-        may share an email across orgs.
+        The under-lock TOCTOU identity re-check of the rotated-backup resync,
+        and of the locked refresh for a login that does not say whose it is
+        (``_live_login_is_slots``): a switch or /login landing between a
+        caller's pre-lock read and its lock acquisition changes this identity,
+        and a mismatch means the live store is no longer the caller's account
+        — nothing there is its to adopt, consume, or overwrite. Compares the
+        organization too: two managed slots may share an email across orgs.
         """
         identity = self._get_current_account()
         return identity is not None and identity == (email, org_uuid or "")
@@ -7400,11 +7405,13 @@ class ClaudeAccountSwitcher:
         """Save a live login no slot is active for in the slot of the account
         the server names; that slot, or None when nothing was saved.
 
-        Nothing on this machine says whose a new sign-in is once the config
-        names another account. The server is asked once per login and process,
-        again after a failed request. Nothing is switched.
+        The profile answer is kept, and a try that saved nothing is repeated
+        after ``_UNSAVED_LOGIN_RETRY_S``. Nothing is switched.
         """
-        if os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR"):
+        if (
+            os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+            or self._get_current_account() is None
+        ):
             return None
         active = active or self._read_active_credentials()
         live = active.value or ""
@@ -7418,60 +7425,82 @@ class ClaudeAccountSwitcher:
         ):
             return None
         fingerprint = oauth.credential_fingerprint(live)
-        profile = self._login_owners.get(fingerprint)
-        if profile is None:
-            profile = oauth.fetch_oauth_profile(oauth.extract_access_token(live))
-            if profile is None:
-                return None
-            self._login_owners[fingerprint] = profile
-        num = self._resync_named_slot(live, profile)
-        if num is None:
+        now = self._usage_store.clock()
+        if now < self._unsaved_logins.get(fingerprint, now):
             return None
-        email = self.account_identity(num)["email"]
-        stored = self._read_account_credentials(num, email)
-        return num if oauth.credential_fingerprint(stored) == fingerprint else None
+        num = None
+        profile = self._login_owners.get(fingerprint) or oauth.fetch_oauth_profile(
+            oauth.extract_access_token(live)
+        )
+        if profile:
+            self._login_owners[fingerprint] = profile
+            try:
+                num = self._resync_named_slot(live, profile)
+            except LockError:
+                pass  # the holder is mid-operation
+            except Exception:
+                self._logger.warning("Saving a new login failed.", exc_info=True)
+        if num is None:
+            self._unsaved_logins[fingerprint] = now + _UNSAVED_LOGIN_RETRY_S
+        return num
 
     def _resync_named_slot(self, live: str, profile: dict) -> str | None:
-        """Resync the slot of the account ``profile`` names to the login
-        ``live``, asking nothing; that slot, or None when no slot has it or the
-        slot keeps what it holds."""
-        data = self._get_sequence_data() or {}
-        owner = self._slot_for_login_ids(
-            data, profile["uuid"], profile.get("organizationUuid") or ""
-        )
-        # A slot with no recorded uuid is matched by email and organisation.
-        candidates = [owner] if owner else [
-            num for num, account in data.get("accounts", {}).items()
-            if not account.get("uuid")
-        ]
-        try:
-            num = next((
-                num for num in candidates
-                if self._resolved_matches_slot_identity(num, profile)
-            ), None)
-        except LockError:
-            return None  # recording the uuid waits for the next pass
-        if num is None:
+        """Store ``live`` in the one slot that records the uuid and
+        organisation ``profile`` names, asking nothing.
+
+        Returns the slot that holds the login afterwards, else None. Raises
+        :class:`LockError` while a lock is held elsewhere.
+        """
+        uuid, org = profile["uuid"], profile.get("organizationUuid")
+        if not org:
             return None
-        own = self.account_identity(num)
-        email, org = own["email"], own["organizationUuid"]
-        # A full login does not replace an API key or a setup token.
-        stored = self._read_account_credentials(num, email)
-        if stored and not self._has_oauth_token_pair(stored):
-            return None
-        # A refused stored login orders nothing, so a newer one in the slot's
-        # session would be dropped for a copy that may be spent.
-        if self._slot_token_dead(num, email):
-            session = self._session_profile_ahead(num, email, org)
-            entry = self._usage_store.entries({num: (email, org)})[num]
-            if session and not entry.token_dead(
-                stored_fp=oauth.credential_fingerprint(session)
-            ):
+
+        def fitting() -> list[str]:
+            accounts = (self._get_sequence_data() or {}).get("accounts", {})
+            return [
+                num for num, account in accounts.items()
+                if (account.get("uuid") or "").strip() == uuid
+                and account.get("organizationUuid") == org
+            ]
+
+        if not fitting():
+            # Records the uuid on a slot of this email and organisation that
+            # has none. That takes the roster lock, so it runs before it.
+            data = self._get_sequence_data() or {}
+            for num, account in data.get("accounts", {}).items():
+                if not account.get("uuid"):
+                    self._resolved_matches_slot_identity(num, profile)
+        with FileLock(self.lock_file), claude_credentials_lock():
+            fits = fitting()
+            if len(fits) != 1:
                 return None
-        fingerprint = oauth.credential_fingerprint(live)
-        self._probe_verdicts[self._lineage_key(num, email, fingerprint)] = True
-        self._resync_rotated_backup(num, email, org, live)
-        return num
+            num = fits[0]
+            email = self.account_identity(num)["email"]
+            fingerprint = oauth.credential_fingerprint(live)
+            stored = self._read_account_credentials(num, email)
+            if oauth.credential_fingerprint(stored) == fingerprint:
+                return num
+            # A full login does not replace an API key or a setup token.
+            if stored and not self._has_oauth_token_pair(stored):
+                return None
+            # A refused stored login orders nothing, so a newer one in the
+            # slot's session would be dropped for a copy that may be spent.
+            if self._slot_token_dead(num, email):
+                session = self._session_profile_ahead(num, email, org)
+                entry = self._usage_store.entries({num: (email, org)})[num]
+                if session and not entry.token_dead(
+                    stored_fp=oauth.credential_fingerprint(session)
+                ):
+                    return None
+            current = self._read_credentials()
+            if not (
+                self._has_oauth_token_pair(current)
+                and oauth.credential_fingerprint(current) == fingerprint
+            ) or self._backup_is_ahead(num, email, current):
+                return None
+            self._write_account_credentials(num, email, current)
+            self._logger.info("Saved a new login in account %s's backup.", num)
+            return num
 
     def _resync_rotated_backup(
         self, account_num: str, email: str, org_uuid: str, creds: str
@@ -7485,9 +7514,9 @@ class ClaudeAccountSwitcher:
         consumed predecessor, and the next expiry's recovery branch would
         POST that dead grant — invalid_grant on a healthy slot. This is the
         adopt-branch resync extended to a rotation that already completed:
-        same full-token-pair guard, same locks.
+        same identity re-check, same full-token-pair guard, same locks.
 
-        The config identity cannot attribute the drifted bytes: a
+        The config identity alone cannot attribute the drifted bytes: a
         foreign credential can occupy the live store while ``~/.claude.json``
         still names this slot (partial cross-machine sync of the credential
         store; a poll landing inside ``/login``'s non-atomic write), and
@@ -7498,17 +7527,16 @@ class ClaudeAccountSwitcher:
         forbidden), while the access token is known-fresh (the usage
         endpoint just accepted it). Definitive verdicts are memoized per
         lineage so a persistent drift state doesn't re-probe every pass.
-        A login the oracle gives another account is never stored here; the
-        slot of that account is resynced to it (:meth:`_resync_named_slot`).
+        A login of another account, or one the config does not name, goes to
+        :meth:`_resync_named_slot` with the oracle's answer.
 
         :meth:`_save_active_login` calls this before any usage request, for a
         quarantined slot's new login. The probe is then that token's first
         request, and a refused one leaves the backup alone like any other
-        unresolved probe. :meth:`_resync_named_slot` calls this with the
-        verdict already recorded, so nothing is asked here.
+        unresolved probe.
 
-        Best-effort: any failure (lock contention, read error, login
-        replaced, oracle unreachable) just leaves the backup stale, and the
+        Best-effort: any failure (lock contention, read error, identity
+        moved, oracle unreachable) just leaves the backup stale — the
         recovery branch consumes nothing it cannot attribute. Never raises.
         """
         try:
@@ -7529,19 +7557,26 @@ class ClaudeAccountSwitcher:
             verdict = self._probe_verdicts.get(
                 self._lineage_key(account_num, email, fp)
             )
-            if verdict is not True:
-                resolved = self._login_owners.get(fp) or oauth.fetch_oauth_profile(
+            answer = self._login_owners.get(fp)
+            if verdict is False and answer is None:
+                return  # known-foreign lineage; already warned
+            # Only chooses the way; both ways check again under their locks.
+            named = self._live_identity_matches(email, org_uuid)
+            if answer is None and (verdict is not True or not named):
+                answer = oauth.fetch_oauth_profile(
                     oauth.extract_access_token(creds) or ""
                 )
-                if resolved is None:
+                if answer is None:
                     self._logger.debug(
                         "Ownership probe for account %s's drifted live "
                         "credential failed; resync skipped this pass.",
                         account_num,
                     )
                     return
+                self._login_owners[fp] = answer
+            if verdict is not True:
                 match = self._resolved_matches_slot_identity(
-                    account_num, resolved
+                    account_num, answer
                 )
                 if match is None:
                     self._logger.debug(
@@ -7550,6 +7585,7 @@ class ClaudeAccountSwitcher:
                         "resync skipped this pass.",
                         account_num,
                     )
+                    self._login_owners.pop(fp, None)  # too partial to keep
                     return
                 # Key built AFTER the match: an email-path affirmation just
                 # backfilled the slot uuid, and the verdict must live under
@@ -7558,10 +7594,7 @@ class ClaudeAccountSwitcher:
                     self._lineage_key(account_num, email, fp)
                 ] = match
                 if not match:
-                    # Another account's login: its slot takes it, from this
-                    # answer on every pass until it is stored.
-                    self._login_owners[fp] = resolved
-                    if self._resync_named_slot(creds, resolved) is not None:
+                    if self._resync_named_slot(creds, answer) is not None:
                         return
                     key = (account_num, email, "resync")
                     if key not in self._provenance_warned:
@@ -7575,12 +7608,20 @@ class ClaudeAccountSwitcher:
                         )
                     return
                 self._provenance_warned.discard((account_num, email, "resync"))
+            if not named:
+                self._resync_named_slot(creds, answer)
+                return
             with (
                 FileLock(self.lock_file),
                 claude_credentials_lock(),
             ):
-                # The config's name is not asked (#489). A switch or /login in
-                # the gap changes the login, which the re-read below catches.
+                # Identity re-check under the lock: a switch/login landing in
+                # the gap means the live store is no longer this account's.
+                # By the config alone, also for a login that carries account
+                # ids: a skipped resync only leaves the backup stale, which
+                # the locked refresh allows for.
+                if not self._live_identity_matches(email, org_uuid):
+                    return
                 # Verdict re-check under the lock: slot mutations hold this
                 # FileLock, so rebuilding the key revalidates that the slot
                 # still IS the account the oracle affirmed.
