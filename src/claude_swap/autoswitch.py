@@ -3469,9 +3469,8 @@ class AutoSwitchEngine:
 
     def _sleep(self, delay: float) -> None:
         """Wait ``delay`` seconds, or until woken, or until the store shows the
-        active account full. One already full as the sleep begins does not end
-        it: the tick has decided on that."""
-
+        active account full. An account already full as the sleep begins is left
+        to the next tick, so that a fleet with nowhere to go does not spin."""
         path = UsageStore(self.switcher.backup_dir / "cache").path
 
         def written() -> int | None:

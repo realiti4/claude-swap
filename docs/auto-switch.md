@@ -52,6 +52,7 @@ When the usage API reports no `five_hour` window for an account (verified Ultra 
 ## Usage polling
 
 Usage polling is adaptive: the active account and every account whose poll is due, busy alternates watched more closely, and exhausted ones checked about every ten minutes (or slower after 429s). One machine starts at most 28 usage checks of an account in an hour.
+A running `cswap auto` also looks every few seconds whether another process, such as `cswap import-usage`, stored a reading that has the active account full, and then checks at once instead of at the end of its wait.
 An account whose organization has no plan to read is asked once a day, or sooner once `cswap login`, `cswap add` or `cswap import` stores a new login for it. If it is the active account and its token expires, auto-switch does not hold on it for long but moves on.
 
 ## When something fails
