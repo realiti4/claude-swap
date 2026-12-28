@@ -37,7 +37,12 @@ from claude_swap.settings import SETTING_SPECS, load_settings, parse_model_names
 from claude_swap.tui import data
 from claude_swap.tui.modals import ConfirmModal
 from claude_swap.tui.theme import Palette
-from claude_swap.tui.widgets import AccountsPanel, fit_login, login_segment
+from claude_swap.tui.widgets import (
+    AccountsPanel,
+    fit_login,
+    login_segment,
+    spend_mini,
+)
 
 if TYPE_CHECKING:
     from claude_swap.tui.app import CswapApp
@@ -357,7 +362,11 @@ class AutoScreen(Screen):
                 )
                 ranked.append((998.0, acc.number))
             elif binding is None:
-                entry.append("  usage unknown", style=palette.muted)
+                entry.append("  ")
+                entry.append_text(
+                    spend_mini(acc, palette)
+                    or Text("usage unknown", style=palette.muted)
+                )
                 ranked.append((999.0, acc.number))
             else:
                 # The raw pct of the window that binds, and — only once the
