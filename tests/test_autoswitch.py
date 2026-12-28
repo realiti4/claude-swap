@@ -6309,6 +6309,32 @@ class TestAllAboveHeadroomDoesNotFlap:
             "eight ticks, so it does not settle at all"
         )
 
+    @pytest.mark.parametrize(
+        "weekly_line,left,spent,expect",
+        [
+            (None, (78, 20), (90, 20), 1),   # 5h line reached, 12 points of room
+            (80.0, (65, 20), (30, 80), 1),   # only the weekly line reached
+            (None, (81, 20), (90, 20), 2),   # 9 points of room: stays barred
+        ],
+    )
+    def test_the_account_left_is_taken_again_once_the_active_is_at_its_line(
+        self, temp_home, weekly_line, left, spent, expect
+    ):
+        h = EngineHarness(
+            temp_home, strategy="consume-first", weekly_threshold=weekly_line
+        )
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 1)
+        one = _usage7(*left, _R_LATER)
+        h.tick_with_usage({"1": one, "2": _usage7(50, 20, _R_SOON)})
+        assert h.active_number() == 2, "premise: 2's week resets sooner"
+
+        for _ in range(2):   # the move, then a check that must not undo it
+            h.clock.advance(301.0)
+            h.tick_with_usage({"1": one, "2": _usage7(*spent, _R_SOON)})
+            assert h.active_number() == expect
+
     def test_a_proactive_move_does_not_lock_out_the_next_one(self, harness):
         """The no-return filter has no release condition on a 2-account fleet.
 
