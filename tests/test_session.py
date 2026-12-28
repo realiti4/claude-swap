@@ -6587,9 +6587,11 @@ class TestAConsumedGrantIsNotSpentOnAProfileThatWonBootstrap:
         data = seeded_switcher._get_sequence_data()
         data["accounts"][ACCOUNT_NUM]["organizationUuid"] = ""
         seeded_switcher._write_json(seeded_switcher.sequence_file, data)
+        caplog.set_level(logging.INFO, logger="claude-swap")
         seeded_switcher.add_account_from_token("sk-ant-oat01-new", email=ACCOUNT_EMAIL)
 
         assert "Keychain item could not be deleted" in caplog.text
+        assert "Invalidated session credentials" not in caplog.text
         assert "sk-ant-oat01-new" in seeded_switcher.read_account_credentials(
             ACCOUNT_NUM, ACCOUNT_EMAIL
         )
@@ -6597,6 +6599,29 @@ class TestAConsumedGrantIsNotSpentOnAProfileThatWonBootstrap:
             seeded_switcher._session_profile_ahead(ACCOUNT_NUM, ACCOUNT_EMAIL, "")
             is None
         )
+
+    def test_a_kept_keychain_item_with_no_stale_mark_is_an_error(
+        self, seeded_switcher, monkeypatch, caplog,
+    ):
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        monkeypatch.setattr(
+            session_mod, "delete_macos_keychain_entry", lambda _: False
+        )
+        monkeypatch.setattr(session_mod, "mark_session_stale", lambda _: False)
+        caplog.set_level(logging.INFO, logger="claude-swap")
+
+        seeded_switcher._invalidate_session_credentials(ACCOUNT_NUM, ACCOUNT_EMAIL)
+
+        assert any(
+            r.levelno == logging.ERROR
+            and "could not be marked stale; it may keep serving the login left "
+            "in it" in r.getMessage()
+            for r in caplog.records
+        )
+        assert "Invalidated session credentials" not in caplog.text
 
     def test_a_failed_persist_does_not_seed_the_profile_from_a_spent_grant(
         self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch

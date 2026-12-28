@@ -4001,10 +4001,10 @@ class ClaudeAccountSwitcher:
                 "Account %s's session Keychain item could not be deleted and "
                 "its profile %s.",
                 account_num,
-                "is marked stale"
+                "was marked stale"
                 if marked
                 else "could not be marked stale; it may keep serving the "
-                "superseded generation",
+                "login left in it",
             )
             return
         clear_session_stale(session_dir)
