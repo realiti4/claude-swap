@@ -1060,8 +1060,9 @@ class AutoSwitchEngine:
         token = data.get("accessToken")
         if not token or oauth.is_oauth_token_expired(data.get("expiresAt")):
             return None
-        # No answer, a partial one and a failed uuid record all wait. A login
-        # with another refresh token is asked about at once.
+        # No answer, a partial one, a failed uuid record and a release or
+        # refusal that could not be stored all wait. A login with another
+        # refresh token is asked about at once.
         fingerprint = _refresh_fingerprint(creds)
         at = entry.get("askedAt")
         if (

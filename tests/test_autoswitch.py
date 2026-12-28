@@ -3380,6 +3380,19 @@ class TestQuarantineLifecycle:
         profile.assert_called_once_with("sk-new")
         assert "rt-new" not in json.dumps(harness.state())
 
+    def test_unreadable_time_of_the_last_question_does_not_hold(self, harness):
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        self._store_login(harness, "new")
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=None
+        ) as profile:
+            self._tick_beside_2(harness, active_pct=10)
+            harness.engine._mutate_state(
+                lambda s: s["quarantine"]["2"].update(askedAt="x")
+            )
+            self._tick_beside_2(harness, active_pct=10)
+        assert profile.call_args_list == [call("sk-new")] * 2
+
     def test_entry_changed_before_the_question_is_not_asked(self, harness):
         # Another process writes the record between this one's read and its
         # request.
