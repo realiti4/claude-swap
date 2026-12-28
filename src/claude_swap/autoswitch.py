@@ -620,6 +620,20 @@ def _binding_recovery_ts(
 LAPSE_MARGIN = 0.5
 BURN_WINDOW_S = 3 * 3600.0
 BURN_MIN_SPAN_S = 600.0
+# ``resets_at`` is not stable to the second between reads: to ``dynamic``, two
+# resets this close are one.
+RESET_JITTER_S = 5.0
+
+
+def _unread_since_blind_departure(
+    state: dict, entries: Mapping[str, UsageEntry] | None
+) -> bool:
+    """Whether the account last left was left because a 429 kept it from being
+    read, and it has not been read since."""
+    if state.get("leftTrigger") != "active-stale" or entries is None:
+        return False
+    left = entries.get(str(state.get("lastSwitchFrom")))
+    return left is None or left.consecutive_failures > 0
 
 
 def _observe_burn(
@@ -627,8 +641,10 @@ def _observe_burn(
 ) -> tuple[dict, float]:
     """Add this tick's weekly percents (by account number) to the burn record
     ``raw``. Returns the new record and the burn: weekly points per second, all
-    accounts together, from the rises over the last ``BURN_WINDOW_S``. A record
-    that is malformed, from the future or older than that starts afresh.
+    accounts together, from the rises over the last ``BURN_WINDOW_S``, or 0
+    while the record covers less than ``BURN_MIN_SPAN_S``. A record that is
+    malformed, from the future or older than the window starts afresh, and so
+    does an account whose level was read longer ago than that.
 
     Two limits: points are counted alike on every plan, so plans of different
     sizes are judged roughly (``LAPSE_MARGIN`` allows a factor of two), and
@@ -636,34 +652,40 @@ def _observe_burn(
     """
     try:
         since, at = float(raw["since"]), float(raw["at"])
-        seen = {str(n): float(v) for n, v in raw["levels"].items()}
+        seen = {str(n): [float(v), float(t)] for n, (v, t) in raw["levels"].items()}
         rises = [[float(t), float(p)] for t, p in raw["rises"]]
     except (AttributeError, KeyError, TypeError, ValueError):
         at = -math.inf
     if not 0 <= now - at <= BURN_WINDOW_S:
         since, seen, rises = now, {}, []
     for num, pct in levels.items():
-        last = seen.get(num)
+        last, read_at = seen.get(num, (None, now))
+        if now - read_at > BURN_WINDOW_S:
+            last = None
         if last is not None and pct > last:
             rises.append([now, pct - last])
         # A fall of up to a point is jitter; a larger one is a window reset.
         if last is None or pct > last or pct < last - 1:
-            seen[num] = pct
+            last = pct
+        seen[num] = [last, now]
     rises = [[t, p] for t, p in rises if now - t <= BURN_WINDOW_S]
-    span = min(BURN_WINDOW_S, max(BURN_MIN_SPAN_S, now - since))
     record = {"since": since, "at": now, "levels": seen, "rises": rises}
-    return record, sum(p for _, p in rises) / span
+    covered = now - since
+    if covered < BURN_MIN_SPAN_S:
+        return record, 0.0
+    return record, sum(p for _, p in rises) / min(BURN_WINDOW_S, covered)
 
 
 def _quota_would_lapse(
-    current: str, sooner: Sequence[str], usage: dict,
-    thresholds: Mapping[str, float], burn: float, now: float,
+    current: str, resets: Mapping[str, float], targets: Sequence[str],
+    usage: dict, thresholds: Mapping[str, float], burn: float, now: float,
 ) -> bool:
     """Whether staying on ``current`` could leave weekly quota unspent.
 
-    ``sooner`` holds accounts that reset before it, soonest first. Staying,
-    their quota is spent after ``current``'s in that order, so at each reset
-    all that is due by then is compared with ``LAPSE_MARGIN`` of the burn.
+    ``resets`` holds each account's weekly reset. ``targets`` reset before
+    ``current`` and can be landed on now. Staying, what resets by a target's
+    reset is spent after ``current``'s, so all that is due by then is compared
+    with ``LAPSE_MARGIN`` of the burn.
     """
 
     def unspent(num: str) -> float:
@@ -671,13 +693,12 @@ def _quota_would_lapse(
         pcts = _window_pcts(value if isinstance(value, dict) else None)
         return thresholds[num] - pcts.get("7d", 0.0)
 
-    due = unspent(current)
-    for num in sooner:
-        due += unspent(num)
-        reset = _seven_day_reset_ts(usage.get(num), now)
-        if due > LAPSE_MARGIN * burn * (reset - now):
-            return True
-    return False
+    return any(
+        unspent(current)
+        + sum(max(0.0, unspent(n)) for n, r in resets.items() if r <= resets[num])
+        > LAPSE_MARGIN * burn * (resets[num] - now)
+        for num in targets
+    )
 
 
 class ThresholdMap(dict):
@@ -1944,6 +1965,7 @@ class AutoSwitchEngine:
                 kw["current"],
                 thresholds=kw["thresholds"],
                 usage=kw["usage"],
+                entries=entries,
             )
             ranked = self._rank_candidates(no_return=no_return, **kw)
             if no_return is not None and not ranked[0] and recovered:
@@ -2008,8 +2030,15 @@ class AutoSwitchEngine:
             if not (dynamic and trigger == "consume-first" and ordered):
                 return False
             binding = self._binding(usage.get(current), settings, thresholds[current])
-            if (binding is not None and binding.over) or _quota_would_lapse(
-                current, ordered, usage, thresholds, burn, decided_now
+            if binding is not None and binding.over:
+                return False
+            resets = {
+                num: reset
+                for num in oauth_candidates
+                if (reset := _seven_day_reset_ts(usage.get(num), decided_now))
+            }
+            if _quota_would_lapse(
+                current, resets, ordered, usage, thresholds, burn, decided_now
             ):
                 return False
             self._emit(NoSwitchEvent(
@@ -2302,6 +2331,7 @@ class AutoSwitchEngine:
         # today's exact semantics: one global line for every account. The
         # engine's own tick always passes the resolved map explicitly.
         thresholds: Mapping[str, float] | None = None,
+        entries: Mapping[str, UsageEntry] | None = None,
     ) -> str | None:
         """The account this engine most recently left, while it is still barred.
 
@@ -2379,8 +2409,12 @@ class AutoSwitchEngine:
             return None
         # ``dynamic``'s early move needs a strictly sooner weekly reset, so burn
         # cannot flip it back, and an account left early must be taken back once
-        # it is the soonest.
-        if trigger == "consume-first" and settings.strategy == "dynamic":
+        # it is the soonest. One left blind stays barred until it is read.
+        if (
+            trigger == "consume-first"
+            and settings.strategy == "dynamic"
+            and not _unread_since_blind_departure(state, entries)
+        ):
             return None
         # Only while we are still standing where that switch put us. A manual
         # switch away already undid the move, so there is nothing left to
@@ -2563,13 +2597,10 @@ class AutoSwitchEngine:
         # two-null inference for it (unchanged behaviour for pre-upgrade
         # state).
         left_trigger = state.get("leftTrigger")
-        if left_trigger == "active-stale" and entries is not None:
-            # Left because a 429 kept it from being read. Until a refresh of
-            # it succeeds, the number it shows is the one that was not
-            # trusted, however good it looks beside the active's.
-            left = entries.get(barred)
-            if left is None or left.consecutive_failures > 0:
-                return False
+        # Left blind: until a refresh of it succeeds, the number it shows is the
+        # one that was not trusted, however good it looks beside the active's.
+        if _unread_since_blind_departure(state, entries):
+            return False
         is_failover_snapshot = (
             # `active-stale` left with no baseline it trusted, like failover.
             left_trigger in ("failover", "active-stale")
@@ -2860,6 +2891,7 @@ class AutoSwitchEngine:
         active_reset_ts = (
             _seven_day_reset_ts(usage.get(current), now) if consume_first else None
         )
+        jitter = RESET_JITTER_S if settings.strategy == "dynamic" else 0.0
         # One binding window per account under THIS snapshot's lines — the
         # consume-first phase-2 refetch hands in fresh `usage`, so nothing the
         # trigger computed is reused here.
@@ -2994,7 +3026,7 @@ class AutoSwitchEngine:
                     if trigger == "consume-first" and (
                         reset_ts is None
                         or active_reset_ts is None
-                        or reset_ts >= active_reset_ts
+                        or reset_ts >= active_reset_ts - jitter
                     ):
                         continue
                     # ...and only with room to spend it: at least the hysteresis

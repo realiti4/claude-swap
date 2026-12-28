@@ -5366,11 +5366,14 @@ class TestDynamicStrategy:
     def _switch(self, h: EngineHarness) -> SwitchEvent:
         return [e for e in h.events if isinstance(e, SwitchEvent)][-1]
 
-    @pytest.mark.parametrize(
-        "pct5, pct7, leaves", [(95, 95, False), (99, 50, True), (50, 99, True)]
-    )
-    def test_its_lines_are_fixed_at_99(self, temp_home, pct5, pct7, leaves):
+    @pytest.mark.parametrize("own, pct5, pct7, leaves", [
+        (None, 95, 95, False), (None, 99, 50, True), (None, 50, 99, True),
+        (80, 85, 20, True),  # an account's own threshold replaces the 99
+    ])
+    def test_its_lines_are_fixed_at_99(self, temp_home, own, pct5, pct7, leaves):
         h = self._harness(temp_home, threshold=50.0, weekly_threshold=60.0)
+        if own:
+            h.switcher.set_account_threshold("1", own)
         outcome = h.tick_with_usage({
             "1": self._week(h, pct7, 10, pct5),
             "2": self._week(h, 10, 100),
@@ -5382,14 +5385,17 @@ class TestDynamicStrategy:
             assert outcome is TickOutcome.NO_ACTION
             assert self._reasons(h) == ["already-consuming-soonest"]
 
-    def test_an_account_threshold_replaces_the_99(self, temp_home):
+    def test_only_a_reset_more_than_5s_sooner_moves_it(self, temp_home):
         h = self._harness(temp_home)
-        h.switcher.set_account_threshold("1", 80)
-        outcome = h.tick_with_usage({
-            "1": self._week(h, 20, 10, 85),
-            "2": self._week(h, 10, 100),
-        })
-        assert outcome is TickOutcome.SWITCHED
+        hour = h.clock.now + 36000
+        pair = (0.327962, -0.442029)  # docs/json-output.md, two reads of one reset
+        for one, two, active in ((*pair, 1), (*pair[::-1], 1), (0, -6, 2)):
+            h.tick_with_usage({
+                "1": _usage7(10, 50, _iso_at(hour + one)),
+                "2": _usage7(10, 50, _iso_at(hour + two)),
+            })
+            assert h.active_number() == active
+            h.clock.advance(400)  # past the cooldown
 
     @pytest.mark.parametrize(
         "per_hour, moves", [(30.0, False), (1.0, True), (None, True)]
@@ -5440,29 +5446,30 @@ class TestDynamicStrategy:
         assert (outcome is TickOutcome.SWITCHED) is moves
 
     @pytest.mark.parametrize(
-        "usable, moves", [((2,), False), ((3,), False), ((2, 3), True)]
+        "two, three, lands, reason",
+        [   # (5h, 7d) of the accounts resetting in 10 and 12 hours
+            ((10, 49), None, 1, "soonest-can-wait"),
+            (None, (10, 49), 1, "soonest-can-wait"),
+            ((10, 49), (10, 49), 2, None),
+            # Behind a full 5h window quota counts, but nothing moves for it.
+            ((100, 49), (10, 49), 3, None),
+            ((100, 49), None, 1, "already-consuming-soonest"),
+            # The active's 10 and these 68.5; over its line, 2 takes nothing off.
+            ((10, 100), (10, 30.5), 3, None),
+        ],
     )
     def test_the_quota_of_all_sooner_accounts_adds_up(
-        self, temp_home, usable, moves
+        self, temp_home, two, three, lands, reason
     ):
         h = self._harness(temp_home, n=3)
         self._burning(h, 13.0)
-        outcome = h.tick_with_usage({
+        h.tick_with_usage({
             "1": self._week(h, 89, 100),
-            "2": self._week(h, 49, 10) if 2 in usable else None,
-            "3": self._week(h, 49, 12) if 3 in usable else None,
+            "2": two and self._week(h, two[1], 10, two[0]),
+            "3": three and self._week(h, three[1], 12, three[0]),
         })
-        assert (outcome is TickOutcome.SWITCHED) is moves
-
-    def test_the_actives_own_quota_counts(self, temp_home):
-        """Account 2's 10 points fit on their own; after the active's 90 they
-        do not."""
-        h = self._harness(temp_home)
-        self._burning(h, 10.0)
-        outcome = h.tick_with_usage({
-            "1": self._week(h, 9, 100), "2": self._week(h, 89, 10),
-        })
-        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == lands
+        assert self._reasons(h) == ([reason] if reason else [])
 
     @pytest.mark.parametrize("pct", [97, 98])
     def test_an_early_move_lands_two_points_under_the_line(self, temp_home, pct):
@@ -5472,53 +5479,48 @@ class TestDynamicStrategy:
         })
         assert (outcome is TickOutcome.SWITCHED) is (pct == 97)
 
-    def test_takes_back_the_account_it_left_early(self, temp_home):
-        h = self._harness(temp_home)
-        first = self._week(h, 50, 50, 50)
-        h.tick_with_usage({"1": first, "2": self._week(h, 10, 20)})
-        assert h.active_number() == 2
-
-        h.clock.advance(400)  # past the cooldown
-        outcome = h.tick_with_usage({"1": first, "2": self._week(h, 0, 168)})
-
-        assert outcome is TickOutcome.SWITCHED
-        assert h.active_number() == 1
-
-    @pytest.mark.parametrize(
-        "trigger, barred", [("consume-first", None), ("proactive", "1")]
-    )
-    def test_the_no_return_bar_stays_for_a_forced_move(
-        self, temp_home, trigger, barred
+    @pytest.mark.parametrize("failures, lands", [(3, 3), (0, 2)])
+    def test_an_account_left_blind_is_barred_until_read(
+        self, temp_home, failures, lands
     ):
-        h = self._harness(temp_home)
-        usage = {"1": self._week(h, 50, 50), "2": self._week(h, 50, 100)}
-        assert h.engine._no_return_account(
-            trigger, {"lastSwitchFrom": 1, "lastSwitchTo": "2"},
-            {"1": 50.0, "2": 50.0}, 50.0, False, h.engine.settings, "2",
-            usage=usage,
-        ) == barred
+        """Read again, it is taken back like any account left early."""
+        h = self._harness(temp_home, n=3)
+        (h.switcher.backup_dir / "autoswitch_state.json").write_text(json.dumps({
+            "lastSwitchFrom": 2, "lastSwitchTo": "1", "leftTrigger": "active-stale",
+            "leftHeadroom": None, "leftRecoveryAt": None,
+        }))
+        now = h.clock.now
+        left = self._week(h, 50, 10)
+        blind = TestActiveStaleLanding._blind(left, now)
+        h.tick_with_entries({
+            "1": _entry_for(self._week(h, 50, 100), now),
+            "2": blind if failures else _entry_for(left, now),
+            "3": _entry_for(self._week(h, 50, 20), now),
+        })
+        assert h.active_number() == lands
 
-    @pytest.mark.parametrize("trigger", ["at-limit", "failover"])
+    def test_the_no_return_bar_stays_for_a_forced_move(self, temp_home):
+        h = self._harness(temp_home)
+        assert h.engine._no_return_account(
+            "proactive", {"lastSwitchFrom": 1, "lastSwitchTo": "2"},
+            {"1": 50.0, "2": 50.0}, 50.0, False, h.engine.settings, "2", usage={},
+        ) == "1"
+
+    @pytest.mark.parametrize("trigger", ["at-limit", "failover", "active-stale"])
     def test_a_forced_move_lands_as_consume_first(self, temp_home, trigger):
         h = self._harness(temp_home, n=3, unhealthy_ticks=1)
-        outcome = h.tick_with_usage({
-            "1": self._week(h, 100, 100) if trigger == "at-limit" else None,
-            "2": self._week(h, 50, 10),     # resets first
-            "3": self._week(h, 10, 50),     # most room: best's pick
-        })
-        assert outcome is TickOutcome.SWITCHED
-        assert self._switch(h).trigger == trigger
-        assert h.active_number() == 2
-
-    def test_a_blind_active_lands_on_the_soonest_reset(self, temp_home):
-        h = self._harness(temp_home, n=3, unhealthy_ticks=1)
         now = h.clock.now
-        outcome = h.tick_with_entries({
-            "1": TestActiveStaleLanding._blind(_usage(70), now),
-            "2": _entry_for(self._week(h, 50, 10), now),
-            "3": _entry_for(self._week(h, 10, 50), now),
-        })
-        assert outcome is TickOutcome.SWITCHED
+        entries = {
+            "1": _entry_for(
+                self._week(h, 100, 100) if trigger == "at-limit" else None, now
+            ),
+            "2": _entry_for(self._week(h, 50, 10), now),  # resets first
+            "3": _entry_for(self._week(h, 10, 50), now),  # most room: best's pick
+        }
+        if trigger == "active-stale":
+            entries["1"] = TestActiveStaleLanding._blind(_usage(70), now)
+        assert h.tick_with_entries(entries) is TickOutcome.SWITCHED
+        assert self._switch(h).trigger == trigger
         assert h.active_number() == 2
 
     def test_an_unknown_reset_names_the_strategy(self, temp_home):
@@ -5529,51 +5531,62 @@ class TestDynamicStrategy:
         assert "dynamic is idle" in event.detail
 
     @pytest.mark.parametrize(
-        "record, levels, expected_levels, expected_rises, rate",
-        [
-            # (seconds since start, last tick, rises) are relative to now
-            (None, {"1": 10}, {"1": 10}, [], 0),
-            ((-7200, -60, []), {"1": 16}, {"1": 16}, [(0, 6)], 6 / 7200),
-            ((-7200, -60, []), {"1": 9}, {"1": 10}, [], 0),   # jitter
-            ((-7200, -60, []), {"1": 2}, {"1": 2}, [], 0),    # a reset
-            ((-7200, -60, []), {"2": 40}, {"1": 10, "2": 40}, [], 0),
-            ((-60, -60, []), {"1": 16}, {"1": 16}, [(0, 6)], 6 / 600),
+        "record, levels, expected_levels, expected_rises, since, rate",
+        [   # Times are relative to now. A record is (since, last tick, rises);
+            # account 1's level of 10 was read at the last tick unless a fourth
+            # item says when.
+            (None, {"1": 10}, {"1": (10, 0)}, [], 0, 0),
+            ((-7200, -60, []), {"1": 16}, {"1": (16, 0)}, [(0, 6)], -7200, 6 / 7200),
+            ((-7200, -60, []), {"1": 9}, {"1": (10, 0)}, [], -7200, 0),
+            ((-7200, -60, []), {"1": 2}, {"1": (2, 0)}, [], -7200, 0),
+            (
+                (-7200, -60, []), {"2": 40},
+                {"1": (10, -60), "2": (40, 0)}, [], -7200, 0,
+            ),
+            ((-599, -60, []), {"1": 16}, {"1": (16, 0)}, [(0, 6)], -599, 0),
+            ((-600, -60, []), {"1": 16}, {"1": (16, 0)}, [(0, 6)], -600, 6 / 600),
             (
                 (-36000, -60, [(-14400, 50), (-7200, 3)]),
-                {}, {"1": 10}, [(-7200, 3)], 3 / 10800,
+                {}, {"1": (10, -60)}, [(-7200, 3)], -36000, 3 / 10800,
             ),
-            ((-36000, -10801, [(-11000, 5)]), {"1": 16}, {"1": 16}, [], 0),
-            ((-7200, 1, [(-60, 5)]), {"1": 16}, {"1": 16}, [], 0),
+            ((-36000, -60, [], -10801), {"1": 16}, {"1": (16, 0)}, [], -36000, 0),
+            ((-36000, -10801, []), {"1": 16}, {"1": (16, 0)}, [], 0, 0),
+            ((-7200, 1, [(-60, 5)]), {"1": 16}, {"1": (16, 0)}, [], 0, 0),
         ],
         ids=[
             "first-tick", "rise", "one-point-fall", "reset", "seen-first",
-            "600s-floor", "3h-window", "gap-over-3h", "from-the-future",
+            "under-10min", "10min", "3h-window", "level-over-3h-old",
+            "gap-over-3h", "from-the-future",
         ],
     )
     def test_the_burn_record(
-        self, record, levels, expected_levels, expected_rises, rate
+        self, record, levels, expected_levels, expected_rises, since, rate
     ):
         now = 100_000.0
         if record is not None:
-            since, at, rises = record
+            start, at, rises, *read = record
             record = {
-                "since": now + since, "at": now + at, "levels": {"1": 10},
+                "since": now + start, "at": now + at,
+                "levels": {"1": [10, now + (read[0] if read else at)]},
                 "rises": [[now + t, p] for t, p in rises],
             }
         new, measured = _observe_burn(record, levels, now)
-        assert new["levels"] == expected_levels
-        assert new["rises"] == [[now + t, p] for t, p in expected_rises]
-        assert new["at"] == now
+        assert new == {
+            "since": now + since, "at": now,
+            "levels": {n: [p, now + t] for n, (p, t) in expected_levels.items()},
+            "rises": [[now + t, p] for t, p in expected_rises],
+        }
         assert measured == pytest.approx(rate)
 
     @pytest.mark.parametrize("record", [
         "x", [], {}, {"since": "?", "at": 1, "levels": {}, "rises": []},
         {"since": 1, "at": 1, "levels": [], "rises": []},
+        {"since": 1, "at": 1, "levels": {"1": 5}, "rises": []},
         {"since": 1, "at": 1, "levels": {}, "rises": [1]},
     ])
     def test_a_malformed_burn_record_starts_afresh(self, record):
         assert _observe_burn(record, {"1": 5}, 10.0) == (
-            {"since": 10.0, "at": 10.0, "levels": {"1": 5}, "rises": []}, 0,
+            {"since": 10.0, "at": 10.0, "levels": {"1": [5, 10.0]}, "rises": []}, 0,
         )
 
     def _two_ticks(self, h: EngineHarness, between=lambda: None) -> TickOutcome:

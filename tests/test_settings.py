@@ -139,13 +139,6 @@ class TestLoadSettings:
         set_setting(tmp_path, "autoswitch.strategy", "consume-first")
         assert load_settings(tmp_path).strategy == "consume-first"
 
-    def test_dynamic_is_a_valid_strategy_and_best_stays_the_default(
-        self, tmp_path: Path
-    ):
-        assert load_settings(tmp_path).strategy == "best"
-        set_setting(tmp_path, "autoswitch.strategy", "dynamic")
-        assert load_settings(tmp_path).strategy == "dynamic"
-
 
 class TestSaveSettings:
     def test_roundtrip(self, tmp_path: Path):
