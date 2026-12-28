@@ -151,9 +151,9 @@ SHARE_MANIFEST = ".cswap-shared.json"
 # session, not a duplicate.
 QUARANTINE_DIRNAME = "history-conflicts"
 
-# Deferred-invalidation marker: the profile still holds a superseded login, so
-# it must be re-bootstrapped on the next non-live `cswap run` even if it still
-# passes the local reuse check.
+# Deferred-invalidation marker: the profile may still hold a superseded login,
+# so it must be re-bootstrapped on the next non-live `cswap run` even if it
+# still passes the local reuse check.
 STALE_MARKER = ".cswap-stale-credentials"
 
 # The user-scope MCP key mirrored from the default profile's .claude.json.
@@ -250,8 +250,8 @@ def clear_session_stale(session_dir: Path) -> bool:
 
 
 def mark_session_stale(session_dir: Path) -> bool:
-    """Flag a profile that still holds a superseded login for re-bootstrap; a
-    live one is re-bootstrapped once it exits.
+    """Flag a profile that may still hold a superseded login for re-bootstrap;
+    a live one is re-bootstrapped once it exits.
 
     Returns whether the marker landed. It can still fail — a read-only mount
     denies the sibling as surely as the child — and the caller that reaches
@@ -1328,7 +1328,7 @@ class SessionManager:
         self._ensure_not_api_key(account_num, email)
         session_dir = session_dir_for(self.switcher.backup_dir, account_num, email)
 
-        # Deferred invalidation: this profile still holds a superseded login,
+        # Deferred invalidation: this profile may still hold a superseded login,
         # so it is presumed stale even if it still passes the local reuse check.
         # Honored only when no session is live:
         # a second `cswap run` joining a live session must not invalidate
@@ -1760,9 +1760,9 @@ class SessionManager:
         # re-add over it.
         return SessionError(
             f"Account-{account_num}'s stored login cannot be read right now. "
-            "If the macOS Keychain is locked or there is no GUI session, retry "
-            "from a GUI terminal. If its credential file cannot be read, fix "
-            "access to the file and retry. Do not re-add."
+            "On macOS, if the Keychain is locked or there is no GUI session, "
+            "retry from a GUI terminal. If its credential file cannot be read, "
+            "fix access to the file and retry. Do not re-add."
         )
 
     @staticmethod

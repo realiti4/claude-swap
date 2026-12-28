@@ -3194,9 +3194,9 @@ class ClaudeAccountSwitcher:
                     profile = read_session_credentials(sdir)
                     if (
                         profile
-                        # A marked profile holds a superseded login (e.g. after
-                        # a deliberate re-add or import): never let it overwrite
-                        # the backup.
+                        # A marked profile may still hold a superseded login
+                        # (e.g. after a deliberate re-add or import): never let
+                        # it overwrite the backup.
                         and not is_session_stale(sdir)
                         and not session_identity_drifted(sdir, email, org_uuid)
                     ):
@@ -4013,9 +4013,9 @@ class ClaudeAccountSwitcher:
         Four shapes answer None outright: an API-key slot, which has no
         login family to follow; a profile that an in-session /login
         re-pointed at another account (a different family, not a newer
-        generation of this one); a profile flagged stale (it holds a superseded
-        login, and cswap has already decided it re-bootstraps); and anything
-        unreadable, because a read error is not evidence of drift. An
+        generation of this one); a profile flagged stale (it may still hold a
+        superseded login, and cswap has already decided it re-bootstraps); and
+        anything unreadable, because a read error is not evidence of drift. An
         unreadable identity file is the one exception:
         like ``session_identity_drifted`` it reads as "not drift" here, so
         the switch guard stays on its safe side; the adopting write, which
