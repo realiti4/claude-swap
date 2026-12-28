@@ -1524,12 +1524,11 @@ class SessionManager:
             self._sync_sharing(session_dir, share, share_history)
 
             verdict = self._session_validity(session_dir, email, org_uuid)
-            # NEITHER probe-failure verdict may reach `_cleanup_failed_session`
-            # below: it deletes the Keychain entry and the whole directory, and
-            # running it here would destroy a profile we never managed to look
-            # at — on nothing worse than a 10s timeout on a loaded machine.
+            # NEITHER probe-failure verdict may reach the invalidation below:
+            # it would drop the login of a profile we never managed to look
+            # at, on nothing worse than a 10s timeout on a loaded machine.
             #
-            # But "do not delete" is not "do not proceed". We have just
+            # But "do not drop" is not "do not proceed". We have just
             # bootstrapped from the backup credentials, so the same local
             # artifacts that answer the reuse path answer this one, and a
             # timeout here must not fail a launch that is fine (#224
@@ -1548,7 +1547,13 @@ class SessionManager:
                     f"`claude` is on PATH, then retry."
                 )
             if verdict != "valid":
-                self._cleanup_failed_session(session_dir)
+                # Only the login: the folder holds the account's history too.
+                try:
+                    self.switcher._invalidate_session_credentials(account_num, email)
+                except OSError as e:
+                    self._logger.warning(
+                        f"Could not remove the login in {session_dir}: {e}"
+                    )
                 raise SessionError(
                     f"Session profile for Account-{account_num} ({email}) failed "
                     f"validation. Log in with that account and re-add it: "
@@ -1713,14 +1718,6 @@ class SessionManager:
         except (json.JSONDecodeError, AttributeError):
             return True  # unknown shape — let the refresh attempt decide
 
-    def _cleanup_failed_session(self, session_dir: Path) -> None:
-        # Keychain first: claude may have partially migrated the seed, and the
-        # hashed service name can't be recomputed once the dir is gone. The
-        # stale marker is a sibling, so rmtree does not take it.
-        delete_macos_keychain_entry(session_dir)
-        shutil.rmtree(session_dir, ignore_errors=True)
-        clear_session_stale(session_dir)
-
     # -- validation ------------------------------------------------------
 
     def _session_validity(
@@ -1733,9 +1730,9 @@ class SessionManager:
 
         The last two are both "the PROBE failed, not the profile", and neither
         may share a return value with ``"invalid"`` — the caller that acts on
-        ``"invalid"`` deletes the profile's Keychain entry and rmtree's the
-        directory, and a probe we could not run is not evidence about the
-        profile. They are split because REUSE wants opposite answers:
+        ``"invalid"`` drops the profile's login, and a probe we could not run
+        is not evidence about the profile. They are split because REUSE wants
+        opposite answers:
 
         ``"unknown"`` — the probe ran and did not answer (timeout, output that
         will not parse). Nothing suggests the profile is bad, so reuse leans
@@ -1816,7 +1813,7 @@ class SessionManager:
 
         Callers that DESTROY on a negative must use the full verdict instead.
         For them the difference between "invalid" and "could not tell" is the
-        difference between a correct cleanup and deleting a working profile,
+        difference between a correct cleanup and dropping a working login,
         and this boolean cannot express it.
         """
         verdict = self._session_validity(session_dir, email, org_uuid)

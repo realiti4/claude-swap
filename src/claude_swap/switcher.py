@@ -3979,8 +3979,8 @@ class ClaudeAccountSwitcher:
 
         The next `cswap run` fails the reuse check and re-bootstraps from
         backup; the bootstrap merges .claude.json, so the profile's own
-        projects/history survive. Used when backup credentials change under
-        an existing profile (e.g. --import --force).
+        projects/history survive. Used when the backup changes under a profile
+        (e.g. --import --force) or a seeded one fails validation.
         """
         from claude_swap.session import (
             clear_session_stale,
