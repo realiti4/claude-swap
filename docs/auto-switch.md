@@ -31,7 +31,7 @@ One threshold compared against the busiest window forces the same number on wind
 
 `cswap threshold <num|email> <pct> --weekly-cap` (50–100; 100 is no cap, `--unset` clears it; the TUI sets it too, from its *Weekly cap…* menu) is a ceiling on one account's weekly windows: the 7-day one and every per-model one its usage reports, whatever `--model` names. The 5-hour window never counts. Under every strategy auto-switch never lands on an account at its cap, and leaves one at once, without waiting for the cooldown, while another can take over. With no account that can serve, it moves to the one at its limit that resets soonest, so work pauses there instead of going on past the cap; an account already at its own limit stays, its work paused where it is. With none of those either it stays, and the log names each capped account (when every account is at 100% it may report only that all are exhausted).
 
-The cap is checked when the account's usage is read, so what is used between two checks can pass it. A manual `cswap switch <num|email>` or plain `cswap switch` still lands on a capped account and says so; `--strategy best` and `next-available` skip it. The cap is independent of both switch lines: setting one leaves the others alone.
+The cap is checked when the account's usage is read, so what is used between two checks can pass it. A manual `cswap switch <num|email>` or plain `cswap switch` still lands on a capped account and says so; `--strategy best` and `next-available` skip it. The cap is independent of both switch lines: setting one leaves the others alone. The TUI shows a `cap 90%` badge, and `at cap 90%` once the cap is reached.
 
 ## Account priority tiers
 

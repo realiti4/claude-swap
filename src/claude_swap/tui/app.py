@@ -321,10 +321,15 @@ class CswapApp(App):
             partial(self.switcher.set_account_disabled, number, target),
         )
 
-    def do_set_account_weekly_cap(self, number: str, cap: float | None) -> None:
+    def do_set_account_weekly_cap(
+        self, acc: AccountSnapshot, cap: float | None
+    ) -> None:
+        """``acc`` is the account as the picked line showed it."""
         self._start_action(
-            f"Weekly cap for account {number}",
-            partial(self.switcher.set_account_weekly_cap, number, cap),
+            f"Weekly cap for account {acc.number}",
+            partial(
+                self.switcher.set_account_weekly_cap, acc.number, cap, shown=acc.row
+            ),
         )
 
     def confirm_remove(self, acc: AccountSnapshot) -> None:
