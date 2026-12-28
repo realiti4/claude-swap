@@ -393,7 +393,7 @@ class TestBackupReadCacheKeychainStamp:
         keychain_file: Path, monkeypatch
     ):
         s = _switcher(temp_home, block_real_keychain, 2)
-        start = time.monotonic()
+        start = 1000.0
         for age, calls in ((0, 1), (599, 1), (600, 2)):
             monkeypatch.setattr(time, "monotonic", lambda: start + age)
             assert self._read(s) == _cred("backup2")

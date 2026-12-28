@@ -169,11 +169,10 @@ KEYCHAIN_RECHECK_COOLDOWN_S = 60.0
 # dashboard repainting every few seconds must not spawn `security` for every
 # slot on every pass (#496: ~8 spawns/s at 11 accounts, and a stream of killed
 # unlock dialogs once the login keychain locks). Below the usage store's fetch
-# floor (poll_policy.SERVE_TTL_S, 180 s), so a slot's next fetch always
-# re-reads after a rotation that happened inside another process's fetch —
-# and the consume gate re-reads under its lock regardless. Bounds the
-# display's lag behind an external rotation that changes a keychain file to a
-# minute: an older entry is served only while none has changed.
+# floor (poll_policy.SERVE_TTL_S, 180 s), so after another process's rotation
+# that changes a keychain file, a slot's next fetch always re-reads and the
+# display lags at most a minute: an older entry is served only while none has
+# changed. The consume gate re-reads under its lock regardless.
 BACKUP_READ_CACHE_TTL_S = 60.0
 # No entry is older than this, changed files or not: a keychain kept outside
 # ~/Library/Keychains moves no stamp.
