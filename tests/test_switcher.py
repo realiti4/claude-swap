@@ -21044,27 +21044,69 @@ class TestLoginOnlyInTheCredentialsFile:
                 return None
             return s.switch_to("2", json_output=True, force=path == "force")
 
-    def _unserved(self, *, path="switch", uuid="uuid-9", **world):
-        """Slot 1's login in the item; a later one of another sign-in in the
-        file alone, which no read serves."""
+    def _unserved(self, *, path="switch", uuid="uuid-9", newer=True, **world):
+        """Slot 1's login in the item; one of another sign-in, ending later, in
+        the file alone, which no read serves. ``newer``: the file's sign-in is
+        the later of the two."""
         ends = self._PAST if path == "renewal" else self._FUTURE - 3_600_000
         item = self._login("rt-old", "sk-old", ends)
+        day = 86_400_000 if newer else -86_400_000
         file = self._login("rt-file", "sk-file", self._FUTURE + 1,
-                           signed_in=self._FUTURE - 86_400_000, uuid=uuid)
+                           signed_in=self._FUTURE + day, uuid=uuid)
         return self._world(item=item, file=file, backup=item, **world)
 
     @pytest.mark.parametrize("path", ["switch", "force", "renewal"])
     @pytest.mark.parametrize("uuid", ["uuid-1", "uuid-2", "uuid-9"])
     def test_a_login_the_file_alone_holds_is_kept(self, uuid, path):
         s = self._unserved(path=path, uuid=uuid)
-        # The same expiry, so the renewed login is not a later copy of the file's.
-        self._live_write(s, path, renewed_ends=self._FUTURE + 1)
+        self._live_write(s, path)
         slot = {"uuid-1": ["1"], "uuid-2": ["2"], "uuid-9": []}[uuid]
-        if (uuid, path) == ("uuid-1", "renewal"):
-            slot = []  # the renewed login expires with the file's: not newer
         assert self._places(s, "rt-file") == slot + ["stash"]
+        if slot:
+            was = "rt-next" if path == "renewal" else "rt-old"
+            assert "stash" in self._places(s, "rt-two" if uuid == "uuid-2" else was)
         if uuid == "uuid-2" and path != "renewal":
             assert self._held() == "rt-file"  # the target's newer login goes live
+
+    @pytest.mark.parametrize("path", ["switch", "force", "renewal"])
+    @pytest.mark.parametrize("uuid", ["uuid-1", "uuid-2"])
+    def test_a_login_of_an_earlier_sign_in_does_not_take_the_slot(self, uuid, path):
+        s = self._unserved(path=path, uuid=uuid, newer=False)
+        self._live_write(s, path)
+        assert self._places(s, "rt-file") == ["stash"]
+        assert self._held() == ("rt-next" if path == "renewal" else "rt-two")
+
+    def test_a_slot_without_a_login_takes_the_one_of_the_file(self):
+        s = self._unserved(uuid="uuid-2")
+        s._write_account_credentials("2", self._E2, self._blank)
+        self._live_write(s, "switch")
+        assert self._places(s, "rt-file") == ["2", "stash"]
+        assert self._held() == "rt-file"
+
+    def test_a_slot_whose_read_failed_keeps_its_login(self):
+        s = self._unserved(uuid="uuid-2")
+        real, failed = s._read_account_credentials_ex, [("", True)]
+        with patch.object(
+            s, "_read_account_credentials_ex",
+            side_effect=lambda *a: failed.pop() if failed else real(*a),
+        ):
+            s._keep_unserved_login("1")
+        assert self._places(s, "rt-file") == ["stash"]
+
+    @pytest.mark.parametrize("live_fails", [False, True])
+    @pytest.mark.parametrize(("renewed_ends", "slot"), [
+        pytest.param(_FUTURE + 3_600_000, [], id="file-ends-first"),
+        pytest.param(_FUTURE, ["1"], id="file-ends-last"),
+    ])
+    def test_a_renewal_keeps_its_successor(self, renewed_ends, slot, live_fails):
+        s = self._unserved(path="renewal", uuid="uuid-1")
+        failing = patch.object(s, "_write_credentials",
+                               side_effect=OSError("disk full"))
+        with failing if live_fails else contextlib.nullcontext():
+            self._live_write(s, "renewal", renewed_ends)
+        assert self._places(s, "rt-file") == slot + ["stash"]
+        assert self._places(s, "rt-next") == (["stash"] if slot else ["1"])
+        assert self._held() == ("rt-old" if live_fails else "rt-next")
 
     @pytest.mark.parametrize(("uuid", "slot"), [("uuid-2", ["2"]), ("uuid-9", [])])
     def test_an_undated_login_beside_a_blank_item_is_kept(self, uuid, slot):

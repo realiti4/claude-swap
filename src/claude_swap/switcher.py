@@ -10420,7 +10420,7 @@ class ClaudeAccountSwitcher:
                 self._login_stamp_slot(login, data, cached=False, strict=True))
             if slot is not None:
                 email = data["accounts"][slot].get("email", "")
-                own = self._read_account_credentials(slot, email)
+                own, unreadable = self._read_account_credentials_ex(slot, email)
                 if _is_later_copy(own, login):
                     continue
             # Undated, of no slot: most often cswap's own last write.
@@ -10429,8 +10429,16 @@ class ClaudeAccountSwitcher:
             self._stash_live_credential(
                 login, "displaced-live-login", current_account, None)
             kept = True
-            if slot is not None:
-                self._rescue_foreign_successor(slot, data, login)
+            if slot is None or unreadable:
+                continue
+            # The slot takes it only in place of no token pair, or as a later
+            # copy of its own, which is kept first.
+            if self._has_oauth_token_pair(own):
+                if not _is_later_copy(login, own):
+                    continue
+                self._stash_live_credential(
+                    own, "displaced-live-login", slot, None)
+            self._rescue_foreign_successor(slot, data, login)
         return kept
 
     def _read_target_credentials(self, account_num: str, email: str) -> str:
