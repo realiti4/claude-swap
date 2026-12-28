@@ -1508,6 +1508,9 @@ class AutoSwitchEngine:
             threshold=thresholds[current],
             weekly_threshold=settings.weekly_threshold,
         )
+        # An ended login is no target. The live one is not judged by its copy.
+        # Ended logins are still polled: a poll takes over one renewed in a session.
+        quarantined |= self.switcher.ended_login_numbers() - {current}
         self._emit(
             PollEvent(
                 active=active_ref,

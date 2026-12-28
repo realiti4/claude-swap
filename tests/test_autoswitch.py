@@ -33,7 +33,7 @@ from claude_swap.autoswitch import (
     UnquarantineEvent,
     pct_label,
 )
-from claude_swap.exceptions import LockError, TargetSlotError
+from claude_swap.exceptions import ConfigError, LockError, TargetSlotError
 from claude_swap.json_output import (
     USAGE_FOREIGN_CREDENTIAL,
     USAGE_TOKEN_EXPIRED,
@@ -9965,3 +9965,165 @@ class TestARaisingConsumer:
         assert slept == [] or max(slept) == 0.0, (
             f"the loop slept {max(slept):.1f}s after the consumer was gone"
         )
+
+
+class TestEndedLoginHeldOutOfSelection:
+    """A stored login past its ``refreshTokenExpiresAt`` mints nothing."""
+
+    @staticmethod
+    def _login_ends(harness: EngineHarness, num: int, days: float) -> None:
+        harness.switcher._write_account_credentials(
+            str(num),
+            f"{'abc'[num - 1]}@example.com",
+            json.dumps({"claudeAiOauth": {
+                "accessToken": f"sk-{num}",
+                "refreshToken": f"rt-{num}",
+                "refreshTokenExpiresAt": int((time.time() + days * 86400) * 1000),
+            }}),
+        )
+
+    def test_only_a_passed_end_counts_as_ended(self, harness):
+        self._login_ends(harness, 2, -1)
+        self._login_ends(harness, 3, 4)
+        # Slot 1 records no end at all, which is not an end.
+        assert harness.switcher.ended_login_numbers() == {"2"}
+
+    def test_the_engine_still_acts_on_a_live_slot_with_a_stored_end(self, harness):
+        self._login_ends(harness, 1, -1)
+        self._login_ends(harness, 2, -1)
+        outcome = harness.tick_with_usage(
+            {"1": _usage(99.0), "2": _usage(0.0), "3": _usage(50.0)}
+        )
+        assert outcome is TickOutcome.SWITCHED
+        assert harness.active_number() == 3
+
+    def test_the_model_check_still_reads_a_live_slot_with_a_stored_end(
+        self, temp_home
+    ):
+        h = EngineHarness(temp_home, model="Fable")
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 1)
+        self._login_ends(h, 1, -1)
+        # Only the live account reports the window.
+        h.tick_with_usage({"1": _model_usage(5, 10), "2": _usage(10.0)})
+        assert "config-warning" not in h.kinds()
+
+    def test_ended_slots_add_no_read_of_the_live_login(self, harness):
+        usage = {num: _usage(10.0) for num in ("1", "2", "3")}
+
+        def live_reads() -> int:
+            with patch.object(
+                harness.switcher,
+                "_read_active_credentials",
+                wraps=harness.switcher._read_active_credentials,
+            ) as read:
+                harness.tick_with_usage(usage)
+            return read.call_count
+
+        harness.tick_with_usage(usage)
+        with_none_ended = live_reads()
+        self._login_ends(harness, 2, -1)
+        self._login_ends(harness, 3, -1)
+        assert live_reads() <= with_none_ended
+
+    def test_a_login_renewed_in_a_session_makes_the_slot_a_target(
+        self, harness, monkeypatch
+    ):
+        monkeypatch.setattr("claude_swap.switcher._FETCH_STAGGER_S", 0)
+        self._login_ends(harness, 2, -1)
+        renewed = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-2-new",
+            "refreshToken": "rt-2-new",
+            "expiresAt": int((time.time() + 7200) * 1000),
+            "refreshTokenExpiresAt": int((time.time() + 30 * 86400) * 1000),
+        }})
+        # An exited `cswap run` session of slot 2 that signed in again.
+        profile = harness.switcher._session_dir("2", "b@example.com")
+        profile.mkdir(parents=True)
+        (profile / ".credentials.json").write_text(renewed)
+        (profile / ".claude.json").write_text(json.dumps(
+            {"oauthAccount": {"emailAddress": "b@example.com"}}
+        ))
+        usage = {"1": _usage(99.0), "2": _usage(0.0), "3": _usage(50.0)}
+
+        # The real collection: the poll of slot 2 is what takes the login over.
+        with (
+            patch("claude_swap.oauth.fetch_oauth_profile", return_value=None),
+            patch(
+                "claude_swap.oauth.try_fetch_usage_for_account",
+                side_effect=lambda num, *a, **k: oauth.UsageOutcome(usage[num]),
+            ),
+        ):
+            outcome = harness.engine.tick()
+
+        assert outcome is TickOutcome.SWITCHED
+        assert harness.active_number() == 2
+
+    def test_the_engine_passes_over_an_ended_slot(self, harness):
+        self._login_ends(harness, 2, -1)
+        outcome = harness.tick_with_usage(
+            {"1": _usage(99.0), "2": _usage(0.0), "3": _usage(50.0)}
+        )
+        assert outcome is TickOutcome.SWITCHED
+        assert harness.active_number() == 3
+
+    @pytest.mark.parametrize("strategy", [None, "next-available", "best"])
+    def test_switch_passes_over_an_ended_slot(self, harness, strategy):
+        self._login_ends(harness, 2, -1)
+        with patch.object(harness.switcher, "_usage_by_account", return_value={
+            "1": _usage(90.0), "2": _usage(0.0), "3": _usage(50.0)
+        }):
+            harness.switcher.switch(strategy=strategy)
+        assert harness.active_number() == 3
+
+    @pytest.mark.parametrize("json_output", [False, True])
+    def test_with_only_ended_targets_switch_stays_and_says_why(
+        self, harness, capsys, json_output
+    ):
+        self._login_ends(harness, 2, -1)
+        self._login_ends(harness, 3, -1)
+        result = harness.switcher.switch(json_output=json_output)
+        out = capsys.readouterr().out
+        said = "\n".join(result["warnings"]) if json_output else out
+        for num in (2, 3):
+            assert (
+                f"Account-{num} (login ended, sign in again with cswap login {num})"
+                in said
+            )
+        assert harness.active_number() == 1
+
+    def test_an_explicit_switch_to_an_ended_slot_is_still_accepted(self, harness):
+        self._login_ends(harness, 2, -1)
+        harness.switcher.switch_to("2")
+        assert harness.active_number() == 2
+
+    @pytest.mark.parametrize("json_output", [False, True])
+    def test_with_no_live_login_an_ended_preferred_slot_says_why(
+        self, harness, temp_home, capsys, json_output
+    ):
+        self._login_ends(harness, 1, -1)
+        (temp_home / ".claude.json").unlink()
+        result = harness.switcher.switch(json_output=json_output)
+        out = capsys.readouterr().out
+        said = "\n".join(result["warnings"]) if json_output else out
+        assert "Account-1 (login ended, sign in again with cswap login 1)" in said
+        assert harness.active_number() == 2
+
+    def test_with_no_live_login_the_fallback_passes_over_an_ended_slot(
+        self, harness, temp_home
+    ):
+        self._login_ends(harness, 1, -1)
+        self._login_ends(harness, 2, -1)
+        (temp_home / ".claude.json").unlink()
+        harness.switcher.switch()
+        assert harness.active_number() == 3
+
+    def test_with_no_live_login_and_every_login_ended_it_asks_for_a_login(
+        self, harness, temp_home
+    ):
+        for num in (1, 2, 3):
+            self._login_ends(harness, num, -1)
+        (temp_home / ".claude.json").unlink()
+        with pytest.raises(ConfigError, match="cswap login"):
+            harness.switcher.switch()

@@ -8390,6 +8390,7 @@ class ClaudeAccountSwitcher:
             if str(n) != str(current_num)
             and self._account_is_switchable(str(n))
             and not self._disabled_from_data(data, str(n))
+            and not self._login_ended(data, str(n))
         ]
         if not others:
             return None, "none"
@@ -9038,6 +9039,23 @@ class ClaudeAccountSwitcher:
         email = data.get("accounts", {}).get(num, {}).get("email", "")
         return self._slot_token_dead(num, email)
 
+    def _login_ended(self, data: dict, num: str) -> bool:
+        """Whether the slot's stored login is past the end it records."""
+        email = data.get("accounts", {}).get(num, {}).get("email", "")
+        end = oauth.login_expires_at_epoch(
+            self._read_account_credentials(num, email, cached=True)
+        )
+        return end is not None and end <= time.time()
+
+    def ended_login_numbers(self) -> set[str]:
+        """Slots whose stored login is past the end it records."""
+        data = self._get_sequence_data() or {}
+        return {
+            str(num)
+            for num in data.get("sequence", [])
+            if self._login_ended(data, str(num))
+        }
+
     def switch(
         self,
         strategy: str | None = None,
@@ -9110,11 +9128,16 @@ class ClaudeAccountSwitcher:
             target = str(preferred)
             target_disabled = self._disabled_from_data(data, target)
             usable = not target_disabled and self._account_is_switchable(target)
-            if not usable or self._struck_from_data(data, target):
+            struck = usable and self._struck_from_data(data, target)
+            if not usable or struck or self._login_ended(data, target):
                 if target_disabled:
                     reason = console_reason = "(disabled)"
-                elif usable:
+                elif struck:
                     reason = console_reason = "(credential rejected by the API)"
+                elif usable:
+                    reason = console_reason = (
+                        f"(login ended, sign in again with cswap login {target})"
+                    )
                 else:
                     reason = "(no stored credentials/config)"
                     console_reason = (
@@ -9130,13 +9153,15 @@ class ClaudeAccountSwitcher:
                      if str(num) != target
                      and not self._disabled_from_data(data, str(num))
                      and self._account_is_switchable(str(num))
-                     and not self._struck_from_data(data, str(num))),
+                     and not self._struck_from_data(data, str(num))
+                     and not self._login_ended(data, str(num))),
                     None,
                 )
                 if not fallback:
                     if any(
                         self._account_is_switchable(str(num))
                         and not self._struck_from_data(data, str(num))
+                        and not self._login_ended(data, str(num))
                         for num in sequence
                     ):
                         raise ConfigError(
@@ -9361,6 +9386,13 @@ class ClaudeAccountSwitcher:
                         f"{accent('Skipping')} Account-{candidate} "
                         "(credential rejected by the API)"
                     )
+                continue
+            if self._login_ended(data, candidate):
+                reason = f"(login ended, sign in again with cswap login {candidate})"
+                if json_output:
+                    warnings.append(f"Skipped Account-{candidate} {reason}")
+                else:
+                    print(f"{accent('Skipping')} Account-{candidate} {reason}")
                 continue
             if strategy == "next-available":
                 headroom = oauth.account_headroom(usage.get(candidate), models)
