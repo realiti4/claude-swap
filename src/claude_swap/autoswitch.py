@@ -27,7 +27,9 @@ activation the target's token is *freshened* (refreshed if it expires within
 under-lock re-read sees a fresh token and aborts its own refresh); a target
 whose refresh token is dead gets quarantined instead of activated. When the
 active account's own usage becomes unreadable for ``unhealthy_ticks``
-consecutive ticks, the engine fails over to any healthy candidate. When it is
+consecutive ticks, the engine fails over to any healthy candidate. A failure to
+reach the network says nothing about the account, so it pauses that count for up
+to ``IDLE_HOLD_MAX_S``. When it is
 a 429 that keeps the active account's usage from being refreshed, the engine
 instead leaves only for an account it has just measured with room to spare
 (``_active_reading_blind``).
@@ -131,7 +133,8 @@ NO_RESET_FALLBACK_S = 300.0
 # NO_RESET_FALLBACK_S): an owned-and-expired token normally means Claude Code
 # is idle and will self-heal on next use, but a *dead* refresh token with an
 # active user would look identical forever, so after this long the engine
-# falls back to normal unhealthy counting.
+# falls back to normal unhealthy counting. It also caps the hold on an active
+# account whose usage cannot be read for lack of network.
 IDLE_HOLD_MAX_S = 30 * 60.0
 
 # How long an identity lookup that settled nothing for a set-aside login waits
@@ -717,7 +720,8 @@ def _active_reading_blind(entry: UsageEntry | None, now: float) -> bool:
 
     A reading another machine hands over (``cswap import-usage``) is being
     refreshed there, so it is not blind. A failure other than a 429 keeps the
-    store's own trust rules and, once those lapse, the failover.
+    store's own trust rules and, once those lapse, the failover, which a
+    ``network`` failure first holds off for a while (``_tick_inner``).
     """
     return (
         entry is not None
@@ -877,6 +881,9 @@ class AutoSwitchEngine:
         # ``_idle_hold_slow`` is per-tick like ``_blocked_wait_long``.
         self._idle_hold_since: float | None = None
         self._idle_hold_slow = False
+        # First network failure since the last healthy reading that left the
+        # active account's usage unknown; caps that hold.
+        self._network_hold_since: float | None = None
         # One-shot typo guard for ``autoswitch.model``: resolved (and possibly
         # warned) on the first tick where every relevant account has readable
         # usage — adaptive polling legitimately leaves gaps before that.
@@ -1385,7 +1392,6 @@ class AutoSwitchEngine:
         between loop ticks keep their progress.
         """
         ticks = state.get("unhealthyTicks")
-        since = state.get("idleHoldSince")
         at = state.get("healthTickAt")
         fresh = (
             state.get("healthAccount") == current
@@ -1401,35 +1407,39 @@ class AutoSwitchEngine:
             and ticks > 0
             else 0
         )
-        self._idle_hold_since = (
+        self._idle_hold_since, self._network_hold_since = (
             float(since)
             if fresh
             and isinstance(since, (int, float))
             and not isinstance(since, bool)
             else None
+            for since in (state.get("idleHoldSince"), state.get("networkHoldSince"))
         )
 
     def _persist_health_counters(self, current: str | None) -> None:
         if self.dry_run:
             return
-        ticks, since = self._unhealthy_ticks, self._idle_hold_since
+        ticks = self._unhealthy_ticks
+        idle, network = self._idle_hold_since, self._network_hold_since
         now = self.clock()
+        counting = bool(ticks) or idle is not None or network is not None
 
         def store(state: dict) -> None:
-            if current is not None and (ticks or since is not None):
+            if current is not None and counting:
                 state["unhealthyTicks"] = ticks
-                state["idleHoldSince"] = since
+                state["idleHoldSince"] = idle
+                state["networkHoldSince"] = network
                 state["healthAccount"] = current
                 state["healthTickAt"] = now
             else:
                 for key in (
-                    "unhealthyTicks", "idleHoldSince", "healthAccount",
-                    "healthTickAt",
+                    "unhealthyTicks", "idleHoldSince", "networkHoldSince",
+                    "healthAccount", "healthTickAt",
                 ):
                     state.pop(key, None)
 
         stored = self._read_state()
-        if not (ticks or since is not None) and "healthAccount" not in stored:
+        if not counting and "healthAccount" not in stored:
             return
         self._mutate_state(store)
 
@@ -1589,6 +1599,7 @@ class AutoSwitchEngine:
         elif active_headroom is not None:
             self._unhealthy_ticks = 0
             self._idle_hold_since = None
+            self._network_hold_since = None
             self._network_outage_logged = False
             if below:
                 if settings.strategy != "consume-first" and not priority_mode:
@@ -1674,6 +1685,30 @@ class AutoSwitchEngine:
                 )
             else:
                 self._idle_hold_since = None
+                if (
+                    active_entry is not None
+                    # A sentinel is the account's own state.
+                    and active_entry.sentinel is None
+                    and active_entry.last_error == "network"
+                ):
+                    # No server answered, which says nothing about this
+                    # account: the count pauses. The cap runs from the first
+                    # such failure to the next healthy reading, whatever fails
+                    # in between; past it this one counts as usual.
+                    now = self.clock()
+                    if self._network_hold_since is None:
+                        self._network_hold_since = now
+                    if now - self._network_hold_since <= IDLE_HOLD_MAX_S:
+                        self._emit(
+                            NoSwitchEvent(
+                                reason="active-usage-unknown",
+                                detail=(
+                                    "the network cannot be reached; holding "
+                                    "until it returns"
+                                ),
+                            )
+                        )
+                        return TickOutcome.NO_ACTION
             self._unhealthy_ticks += 1
             if self._unhealthy_ticks < settings.unhealthy_ticks:
                 self._emit(

@@ -6,6 +6,7 @@ import io
 import json
 import logging
 import os
+import random
 import subprocess
 import sys
 import threading
@@ -1038,6 +1039,99 @@ class TestIdleHold:
         switch = next(e for e in harness.events if isinstance(e, SwitchEvent))
         assert switch.trigger == "failover"
         assert harness.engine._idle_hold_since is None
+
+
+class TestNetworkOutageHold:
+    """`network` says no server answered, so nothing was learned about the
+    active account and no other one can be checked."""
+
+    def test_an_outage_does_not_move_off_the_active_account(
+        self, temp_home, monkeypatch
+    ):
+        # The suite turns the poll jitter off, which keeps every account read
+        # in step. With it, the active account's reading can lapse while one
+        # read later is still served; this seed does that.
+        monkeypatch.setattr(poll_policy, "JITTER_FRAC", 0.1)
+        monkeypatch.setattr("claude_swap.switcher._FETCH_STAGGER_S", 0)
+        random.seed(8)
+        h = EngineHarness(temp_home)
+        for num in (1, 2, 3, 4):
+            h.seed(num, f"acct{num}@example.com")
+        h.make_live("acct1@example.com", 1)
+        monkeypatch.setattr(h.switcher, "_live_session_pids", lambda *a: [])
+        cut = h.clock.now + 3600 + 1800 * random.random()
+        reset = _iso_at(cut + 5 * 86400)
+
+        def fetch(info, rejected_fp=None, last_usage=None):
+            if h.clock.now >= cut:
+                return FetchRecord(error="network")
+            return FetchRecord(usage=_usage7(20.0, 30.0, reset))
+
+        monkeypatch.setattr(h.switcher, "_fetch_account_usage", fetch)
+        while h.clock.now < cut + 5400:
+            outcome = h.engine.tick()
+            assert h.active_number() == 1, (h.clock.now - cut, h.events[-2:])
+            h.clock.advance(h.engine._next_delay(outcome))
+        assert any(
+            isinstance(e, NoSwitchEvent) and "network" in (e.detail or "")
+            for e in h.events
+        )
+
+    @staticmethod
+    def _tick(harness, **active) -> TickOutcome:
+        """One tick with no trusted reading of the active account."""
+        return harness.tick_with_entries({
+            "1": UsageEntry(consecutive_failures=3, **active),
+            "2": _entry_for(_usage(10), harness.clock.now),
+            "3": _entry_for(_usage(20), harness.clock.now),
+        })
+
+    def test_the_hold_is_bounded_from_the_first_failure(self, harness):
+        assert self._tick(harness, last_error="network") is TickOutcome.NO_ACTION
+        assert harness.engine._unhealthy_ticks == 0
+        harness.clock.advance(IDLE_HOLD_MAX_S / 2)
+        self._tick(harness, last_error="timeout")
+        harness.clock.advance(IDLE_HOLD_MAX_S / 2)
+        self._tick(harness, last_error="network")   # the last held one
+        assert harness.engine._unhealthy_ticks == 1
+        harness.clock.advance(1)
+        assert self._tick(harness, last_error="network") is TickOutcome.NO_ACTION
+        assert self._tick(harness, last_error="network") is TickOutcome.SWITCHED
+
+    def test_the_hold_start_is_kept_across_engines_until_a_healthy_reading(
+        self, harness
+    ):
+        def outage_tick():
+            harness.engine = harness._make_engine()
+            self._tick(harness, last_error="network")
+            return harness.engine._unhealthy_ticks
+
+        assert outage_tick() == 0
+        harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+        assert outage_tick() == 1
+        harness.tick_with_usage({"1": _usage(10), "2": _usage(10), "3": _usage(20)})
+        assert "networkHoldSince" not in harness.state()
+        assert outage_tick() == 0
+
+    def test_an_outage_and_an_idle_hold_do_not_use_up_each_other(self, harness):
+        expired = {"1": USAGE_TOKEN_EXPIRED, "2": _usage(10), "3": _usage(20)}
+        self._tick(harness, last_error="network")
+        harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+        harness.tick_with_usage(expired)
+        assert harness.engine._unhealthy_ticks == 0
+
+        harness.tick_with_usage({"1": _usage(10), "2": _usage(10), "3": _usage(20)})
+        harness.tick_with_usage(expired)
+        harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+        self._tick(harness, last_error="network")
+        assert harness.engine._unhealthy_ticks == 0
+
+    def test_a_sentinel_still_counts_after_a_network_failure(self, harness):
+        # The sentinel is the account's own state, whatever failed before it.
+        self._tick(
+            harness, last_error="network", sentinel=USAGE_FOREIGN_CREDENTIAL
+        )
+        assert harness.engine._unhealthy_ticks == 1
 
 
 class TestAdaptiveScheduler:
