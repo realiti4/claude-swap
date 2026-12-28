@@ -958,8 +958,9 @@ class ClaudeAccountSwitcher:
         """The store's read, plus one rule that needs the roster: beside a
         blanked Keychain item, where it or the file's login has no sign-in
         date, the file's login is served only where the slot the config names
-        has no later stored login and the login is not another account's. Else
-        the blank item is the answer.
+        (the recorded active slot while a pin stands) has no later stored login
+        and the login is not another account's. Else the blank item is the
+        answer.
 
         A dated pair is one sign-in, served as the store answered: a later
         stored login is not written over (:meth:`_backup_is_ahead`), and the
@@ -985,18 +986,23 @@ class ClaudeAccountSwitcher:
         Must not read the active login: it runs inside that read.
         """
         try:
-            identity = self._get_current_account()
             data = self._get_sequence_data() or {}
-            slot = identity and self._find_account_slot(data, *identity)
-            if slot is None:
+            if pin.stands(self):  # naming the account would read the login
+                slot = str(data.get("activeAccountNumber"))
+            else:
+                identity = self._get_current_account()
+                slot = identity and self._find_account_slot(data, *identity)
+            account = data.get("accounts", {}).get(slot)
+            if not account:
                 return False
-            ids = oauth.login_account_ids(login)
+            ids = pin.login_ids(self, login)
             if ids and (
                 self._slot_for_login_ids(data, *ids) not in (None, slot)
-                or self._login_ids_fit_slot(data["accounts"][slot], *ids) is False
+                or self._login_ids_fit_slot(account, *ids) is False
             ):
                 return False
-            backup, unreadable = self._read_account_credentials_ex(slot, identity[0])
+            email = account.get("email", "")
+            backup, unreadable = self._read_account_credentials_ex(slot, email)
             if unreadable:
                 return False
             if not backup or (
@@ -7020,9 +7026,10 @@ class ClaudeAccountSwitcher:
                         oauth.credential_fingerprint(live) == backup_fp
                     ):
                         try:
-                            self._write_account_credentials(
-                                account_num, email, live
-                            )
+                            if not self._backup_is_ahead(account_num, email, live):
+                                self._write_account_credentials(
+                                    account_num, email, live
+                                )
                         except Exception:
                             self._logger.warning(
                                 "Backup resync after adopting a rotated "
