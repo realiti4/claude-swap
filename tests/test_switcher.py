@@ -20991,18 +20991,27 @@ class TestLoginOnlyInTheCredentialsFile:
         if case == "backup-of-another-lineage":
             lock.assert_not_called()
 
-    def test_a_failed_write_is_tried_once_and_does_not_fail_the_pass(
+    def test_a_failed_write_is_tried_again_on_the_next_pass(
         self, temp_home, block_real_keychain
     ):
-        s = self._world(temp_home, block_real_keychain, item=self._blank,
-                        file=self._new, backup=self._new)
-        with self._server(), patch.object(
-            s, "_write_credentials", side_effect=OSError("disk full")
-        ) as write:
+        kc = block_real_keychain
+        s = self._world(temp_home, kc, item=self._blank, file=self._new,
+                        backup=self._new)
+        failures = [KeychainError("locked")]
+
+        def write(service, account, password):
+            if (service, account) == self._KEY and failures:
+                raise failures.pop()
+            kc.set_password(service, account, password)
+
+        with self._server(), patch(
+            "claude_swap.macos_keychain.set_password", side_effect=write
+        ):
             record = self._pass(s)
+            assert kc.data.get(self._KEY) == self._blank
             self._pass(s)
-        write.assert_called_once()
         assert record.usage == {"five_hour": {"pct": 10}}
+        assert self._held(kc) == "rt-new"
 
     def test_a_login_the_file_gets_during_a_renewal_stays(
         self, temp_home, block_real_keychain

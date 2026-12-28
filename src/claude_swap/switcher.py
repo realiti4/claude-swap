@@ -54,6 +54,7 @@ from claude_swap.credentials import (  # noqa: F401  (constants re-exported for 
     _LINEAGE_STAMP_JITTER_MS,
     ActiveCredentials,
     CredentialStore,
+    _active_store_is_the_default_secure_store,
     looks_like_api_key,
     looks_like_session_key,
     merge_shared_credential_fields,
@@ -7452,8 +7453,8 @@ class ClaudeAccountSwitcher:
         item first, and stays logged out on a blanked one. Never raises.
         """
         fingerprint = oauth.credential_fingerprint(accepted)
-        # shortcut: one write per login in a process, failed or not, so an
-        # item Claude Code blanks again is not rewritten on every pass. It then
+        # shortcut: one write that worked per login in a process, so an item
+        # Claude Code blanks again is not rewritten on every pass. It then
         # stays as it is until another login or a restart.
         if fingerprint in self._reseated:
             return
@@ -7482,8 +7483,18 @@ class ClaudeAccountSwitcher:
                     and stored()
                 ):
                     return
+                # _write_credentials answers a Keychain error with the file
+                # and a deleted item, which no later pass can write again.
+                if _active_store_is_the_default_secure_store():
+                    macos_keychain.set_password(
+                        CLAUDE_CODE_KEYCHAIN_SERVICE,
+                        macos_keychain.keychain_account_name(),
+                        seen.value,
+                    )
+                    self._store._refresh_stale_credentials_file(seen.value)
+                else:
+                    self._write_credentials(seen.value)
                 self._reseated.add(fingerprint)
-                self._write_credentials(seen.value)
         except LockError:
             return  # holder is mid-operation; the next pass retries
         except Exception:
