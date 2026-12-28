@@ -10206,12 +10206,15 @@ class TestADryRunWritesNoLogin:
 
     @staticmethod
     @contextlib.contextmanager
-    def _server(rejected: str = "", owner: dict | None = None):
+    def _server(rejected: str = "", owner: dict | None = None, asked=None):
         """Usage answers for every token but the ``rejected`` one, with the
-        live login near its limit; yields the refresh grants posted."""
+        live login near its limit; yields the refresh grants posted and adds
+        each token usage was asked with to ``asked``."""
         posted: list[str] = []
 
         def usage(token, **kwargs):
+            if asked is not None:
+                asked.append(token)
             if token == rejected:
                 raise urllib.error.HTTPError("u", 401, "no", None, None)
             pct = 95.0 if token == "sk-live" else 10.0
@@ -10231,9 +10234,7 @@ class TestADryRunWritesNoLogin:
         ):
             yield posted
 
-    def test_a_tick_changes_no_login_stash_or_account_list(
-        self, temp_home: Path
-    ):
+    def test_a_tick_changes_no_login_stash_or_account_list(self, temp_home: Path):
         h = self._harness(temp_home)
         h.seed(1, "a@example.com", expires_at=self._FRESH)
         # Slot 2 is expired; slot 3 has a session profile ahead of its
@@ -10257,7 +10258,7 @@ class TestADryRunWritesNoLogin:
         before = self._logins(h)
 
         with self._server() as posted:
-            h.engine.tick()
+            assert h.engine.tick() is not TickOutcome.ERROR
 
         assert self._logins(h) == before
         assert posted == []
@@ -10273,23 +10274,35 @@ class TestADryRunWritesNoLogin:
         h = self._harness(temp_home)
         h.seed(1, "a@example.com")
         h.make_live("a@example.com", 1)
-        h.switcher._write_credentials(json.dumps({"claudeAiOauth": {
+        login = json.dumps({"claudeAiOauth": {
             "accessToken": "sk-1", "refreshToken": "rt-1",
             "expiresAt": self._FRESH if rejected else self._EXPIRED,
-        }}))
+        }})
+        h.switcher._write_credentials(login)
         before = self._logins(h)
+        asked: list[str] = []
 
-        with self._server(rejected="sk-1" if rejected else "") as posted:
+        with self._server(rejected="sk-1" if rejected else "", asked=asked) as posted:
             h.engine.tick()
-            entry = h.switcher.usage_entries_by_account(fetch=set())["1"]
+            row = h.switcher._usage_store.entries(
+                {"1": ("a@example.com", "")}
+            )["1"]
+            h.clock.now += 3600
+            entry = h.switcher.usage_entries_by_account()["1"]
 
-        assert self._logins(h) == before
-        assert posted == []
-        if rejected:
-            # A refused token is a fetch error with backoff, not a strike.
-            assert (entry.last_error, entry.auth_dead_strikes) == ("http-401", 0)
-        else:
+            assert self._logins(h) == before
+            assert posted == []
             assert entry.sentinel == USAGE_TOKEN_EXPIRED
+            assert (entry.last_error, entry.auth_dead_strikes) == (None, 0)
+            # A refused token is asked with once, and counted as a request.
+            assert asked == (["sk-1"] if rejected else [])
+            assert row.attempts_in_window == len(asked)
+            if rejected:
+                assert row.rejected_fingerprint == oauth.access_token_fingerprint(login)
+                later = EngineHarness(temp_home)
+                later.clock.now = h.clock.now
+                later.switcher.usage_entries_by_account()
+                assert len(posted) == 1
 
     @pytest.mark.parametrize(
         "degraded", [True, False], ids=["keychain", "redirected-store"]
@@ -10326,9 +10339,7 @@ class TestADryRunWritesNoLogin:
         else:
             assert entry.last_error == "store-unmirrored"
 
-    def test_a_login_no_backup_holds_is_asked_whose_it_is(
-        self, temp_home: Path
-    ):
+    def test_a_login_no_backup_holds_is_asked_whose_it_is(self, temp_home: Path):
         """Its own account's login: the usage is cached, and neither the
         backup nor the missing account id is filled in."""
         h = self._harness(temp_home)

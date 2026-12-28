@@ -626,16 +626,10 @@ class ClaudeAccountSwitcher:
     """Multi-account switcher for Claude Code."""
 
     def __init__(
-        self,
-        debug: bool = False,
-        interactive: bool = False,
-        # Skips the data migrations; the legacy backup directory still moves,
-        # since without the move there is no store to read. A store whose
-        # Keychain migration is still pending shows those slots without
-        # credentials until an ordinary run. A usage pass of a read-only
-        # switcher also renews and saves no login.
-        read_only: bool = False,
+        self, debug: bool = False, interactive: bool = False, read_only: bool = False
     ):
+        # read_only: no data migration (the legacy backup directory still moves,
+        # or there is no store to read), and no usage pass renews or saves a login.
         self._read_only = read_only
         self.home = Path.home()
         self.platform = Platform.detect()
@@ -5127,9 +5121,8 @@ class ClaudeAccountSwitcher:
             f"Use account number instead (e.g., cswap --switch-to 1)."
         )
 
-    def _get_sequence_data_migrated(self, *, save: bool = True) -> dict | None:
-        """Get sequence data, ensuring org-field migration has run. With
-        ``save=False`` the missing fields are filled in the answer only."""
+    def _get_sequence_data_migrated(self) -> dict | None:
+        """Get sequence data, ensuring org-field migration has run."""
         data = self._get_sequence_data()
         if not data:
             return data
@@ -5137,21 +5130,21 @@ class ClaudeAccountSwitcher:
             "organizationUuid" not in acc
             for acc in data.get("accounts", {}).values()
         )
-        if needs_migration:
-            data = self._migrate_org_fields(save=save)
+        if needs_migration and not self._read_only:
+            self._migrate_org_fields()
+            data = self._get_sequence_data()  # Re-read after migration
         return data
 
-    def _migrate_org_fields(self, *, save: bool = True) -> dict | None:
+    def _migrate_org_fields(self) -> None:
         """Backfill organizationUuid/Name for accounts added before org support.
 
         For the currently active account, reads org info from the live config
         (which is authoritative). For inactive accounts, falls back to backup
-        configs. Writes updated fields back to sequence.json unless ``save``
-        is False, and returns the filled data.
+        configs. Writes updated fields back to sequence.json.
         """
         data = self._get_sequence_data()
         if not data:
-            return data
+            return
 
         # Read live config for the currently active account
         live_email = ""
@@ -5199,10 +5192,9 @@ class ClaudeAccountSwitcher:
                 account["organizationName"] = ""
             updated = True
 
-        if updated and save:
+        if updated:
             data["lastUpdated"] = get_timestamp()
             self._write_json(self.sequence_file, data)
-        return data
 
     def _ask_whose_login(self) -> tuple[tuple[str, str, str], str]:
         """The server's answer to whose login ``add_account`` captures, and the
@@ -6621,7 +6613,7 @@ class ClaudeAccountSwitcher:
         (:meth:`_active_slot`), and its credentials are that read of the live
         store; every other slot reads its backup copy.
         """
-        data = self._get_sequence_data_migrated(save=not self._read_only) or {}
+        data = self._get_sequence_data_migrated() or {}
         current_identity = self._get_current_account()
 
         active_num = None
@@ -6831,7 +6823,10 @@ class ClaudeAccountSwitcher:
             return FetchRecord(error="store-unmirrored")
 
         if self._read_only:
-            return _defer(force_refresh)  # all below is renewal or restore
+            # All below renews or restores. A refused token is stamped, not
+            # recorded as an error: that backoff would hold up a live run too.
+            stamp = oauth.access_token_fingerprint(creds) if force_refresh else None
+            return FetchRecord(sentinel=USAGE_TOKEN_EXPIRED, sent=sent, rejected_fp=stamp)
 
         # Attribution against the slot's
         # stored backup decides HOW to recover, never whether to give up
@@ -7613,6 +7608,12 @@ class ClaudeAccountSwitcher:
         # through the locked-refresh path (refreshes an expired token under
         # Claude Code's own lock protocol, owner or not).
         if is_active:
+            # A read-only switcher cannot renew a refused token, so it does
+            # not ask with it again.
+            if self._read_only and rejected_fp and (
+                rejected_fp == oauth.access_token_fingerprint(creds)
+            ):
+                return FetchRecord(sentinel=USAGE_TOKEN_EXPIRED)
             return self._fetch_active_usage(
                 str(num), email, creds, org_uuid, last_usage
             )
@@ -7741,11 +7742,10 @@ class ClaudeAccountSwitcher:
         """A fetch with a live session's credential, which cswap must never
         refresh. A 401 is the live claude having rotated past the copy we
         hold, and it renews on its own next call, so the slot is expired
-        rather than failing (a read-only switcher sends an idle slot's
-        unexpired backup here too, where a 401 can mean a token nobody has
-        renewed); the refused token is stamped on the row so no pass asks
-        again until the credential has changed. Every other error keeps its
-        identity, a 429 above all, since that budget is the account's."""
+        rather than failing; the refused token is stamped on the row so no
+        pass asks again until the credential has changed. Every other error
+        keeps its identity, a 429 above all, since that budget is the
+        account's. A read-only switcher sends idle slots' backups here too."""
         stamp = oauth.access_token_fingerprint(creds)
         if stamp is not None and stamp == rejected_fp:
             return FetchRecord(sentinel=USAGE_TOKEN_EXPIRED)
@@ -7885,13 +7885,10 @@ class ClaudeAccountSwitcher:
             entry = entries[num]
             _i = info_by_num[num]
             if self._entry_token_dead(entry, num, _i[1], _i[5], _i[4]):
-                # A read-only switcher saves no new sign-in, so it makes no
-                # attempt either: a failed one would start the row's backoff.
-                if not self._read_only and self._active_login_replaced(entry, _i):
+                if self._active_login_replaced(entry, _i):
                     relogged.add(num)
                 elif (
-                    not self._read_only
-                    and (fetch is None or num in fetch)
+                    (fetch is None or num in fetch)
                     and self._session_login_replaced(entry, _i)
                 ):
                     session_relogged.add(num)
@@ -8031,10 +8028,11 @@ class ClaudeAccountSwitcher:
         or carries no finite expiry time, which has nothing to verify with;
         for a degraded read, whose bytes may be a stale copy; and for a strike
         recorded without a fingerprint, which cannot be told apart from the
-        live generation.
+        live generation. A read-only switcher saves no login, and a failed
+        attempt would start the row's backoff.
         """
         _num, _email, _org_name, _org_uuid, is_active, creds, _alias = account_info
-        if not is_active or self._active_read_degraded:
+        if not is_active or self._active_read_degraded or self._read_only:
             return False
         live = oauth.extract_oauth_data(creds)
         if not (live and live.get("accessToken") and live.get("refreshToken")):
@@ -8159,7 +8157,7 @@ class ClaudeAccountSwitcher:
         stays nominated without another look until its worker has run.
         """
         num, email, _org_name, org_uuid, is_active, _creds, _alias = account_info
-        if is_active:
+        if is_active or self._read_only:
             return False
         slot = str(num)
         now = time.monotonic()
