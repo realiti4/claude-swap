@@ -9999,6 +9999,39 @@ class TestEndedLoginHeldOutOfSelection:
         self._login_ends(harness, 3, -1)
         assert live_reads() <= with_none_ended
 
+    def test_a_login_renewed_in_a_session_makes_the_slot_a_target(
+        self, harness, monkeypatch
+    ):
+        monkeypatch.setattr("claude_swap.switcher._FETCH_STAGGER_S", 0)
+        self._login_ends(harness, 2, -1)
+        renewed = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-2-new",
+            "refreshToken": "rt-2-new",
+            "expiresAt": int((time.time() + 7200) * 1000),
+            "refreshTokenExpiresAt": int((time.time() + 30 * 86400) * 1000),
+        }})
+        # An exited `cswap run` session of slot 2 that signed in again.
+        profile = harness.switcher._session_dir("2", "b@example.com")
+        profile.mkdir(parents=True)
+        (profile / ".credentials.json").write_text(renewed)
+        (profile / ".claude.json").write_text(json.dumps(
+            {"oauthAccount": {"emailAddress": "b@example.com"}}
+        ))
+        usage = {"1": _usage(99.0), "2": _usage(0.0), "3": _usage(50.0)}
+
+        # The real collection: the poll of slot 2 is what takes the login over.
+        with (
+            patch("claude_swap.oauth.fetch_oauth_profile", return_value=None),
+            patch(
+                "claude_swap.oauth.try_fetch_usage_for_account",
+                side_effect=lambda num, *a, **k: oauth.UsageOutcome(usage[num]),
+            ),
+        ):
+            outcome = harness.engine.tick()
+
+        assert outcome is TickOutcome.SWITCHED
+        assert harness.active_number() == 2
+
     def test_the_engine_passes_over_an_ended_slot(self, harness):
         self._login_ends(harness, 2, -1)
         outcome = harness.tick_with_usage(

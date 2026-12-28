@@ -1482,9 +1482,6 @@ class AutoSwitchEngine:
                 )
             return TickOutcome.NO_ACTION
 
-        # An ended login is no target. The live one is not judged by its copy.
-        quarantined |= self.switcher.ended_login_numbers() - {current}
-
         current_email = self.switcher.account_email(current)
         active_ref = _ref(current, current_email) if current_email else {
             "number": int(current),
@@ -1506,6 +1503,9 @@ class AutoSwitchEngine:
             threshold=thresholds[current],
             weekly_threshold=settings.weekly_threshold,
         )
+        # An ended login is no target. The live one is not judged by its copy.
+        # Ended logins are still polled: a poll takes over one renewed in a session.
+        quarantined |= self.switcher.ended_login_numbers() - {current}
         self._emit(
             PollEvent(
                 active=active_ref,
