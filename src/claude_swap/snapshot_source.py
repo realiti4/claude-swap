@@ -33,8 +33,9 @@ _logger = logging.getLogger("claude-swap")
 # The floor between two store reads of a store-only poll while no
 # tracked stamp has moved. Every read of a macOS store costs `security` execs that
 # endpoint software scans; raise this to cut them, lower it to notice a change the
-# stamps do not track (the live identity in ~/.claude.json, a badge that flips
-# with the clock) sooner.
+# stamps do not track (the live identity in ~/.claude.json, a settings file edited
+# in place or through a symlink, which can name the pinned account, a badge that
+# flips with the clock) sooner.
 STORE_REREAD_S = 30.0
 
 
