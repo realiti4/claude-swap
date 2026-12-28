@@ -119,6 +119,7 @@ The weekly ones exist because weekly quota left unused at its reset is lost.
 
 - `cswap disable <num|email>` holds an account out of rotation: auto-switch, bare `cswap switch`, and the `best` / `next-available` strategies skip it until `cswap enable` puts it back. It keeps its login and is still a valid explicit `cswap switch <num|email>` target.
 - `cswap threshold <num|email> <pct>` gives one account its own switch-away line (40–99.9) in place of the global one.
+- `cswap threshold <num|email> <pct> --weekly-cap` keeps auto-switch from taking one account's weekly windows past `<pct>` (50–100; 100 is no cap).
 - `cswap priority <num|email> <tier>` ranks accounts for `priority-consume-first`: higher tiers (0–1000, default 0) are used first. The other strategies ignore tiers.
 
 **Good to know**
@@ -233,6 +234,7 @@ cswap enable 2                  # Return a disabled account to rotation
 cswap threshold 2 85            # Switch away from account 2 at 85%, not the global default
 cswap threshold 2 --unset       # Return account 2 to the global default
 cswap threshold                 # Show the global default and every per-account override
+cswap threshold 2 90 --weekly-cap  # Keep account 2 under 90% of its weekly windows
 cswap priority 2 100            # Use account 2 before lower tiers (priority-consume-first strategy)
 cswap priority 2 --unset        # Return account 2 to tier 0
 cswap priority                  # Show every account's tier
