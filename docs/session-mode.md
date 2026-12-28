@@ -94,7 +94,7 @@ While a session runs, its account's usage is read with the session's own credent
 
 ## While a session is running
 
-These commands refuse on an account with a running session, and name its process id: `cswap remove`, `cswap swap`, `cswap move`, and adding a different account into its slot. `cswap purge` refuses while any session is running. Exit the session and retry. `cswap run` joins a running session's profile, but refuses when a `/login` inside that session signed it in to another account.
+These commands refuse on an account with a running session, and name its process id: `cswap remove`, `cswap swap`, `cswap move`, and adding a different account into its slot. `cswap purge` refuses while any session is running. Exit the session and retry. `cswap run` joins a running session's profile, but refuses when a `/login` inside that session signed it in to another account, or when the profile holds a login that `claude auth status` does not confirm.
 
 A `cswap run` that is still starting is not a running session yet. When it notices that `cswap swap`, `cswap move` or `cswap remove` changed which account its slot holds, it starts nothing and says to check `cswap list` and run the command again. A change that lands after its last check goes unnoticed.
 

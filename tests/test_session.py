@@ -1028,6 +1028,121 @@ class TestBootstrap:
 
         assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
 
+    @pytest.mark.parametrize("probe", ["cannot-be-spawned", "exits-1"])
+    @pytest.mark.parametrize("record", ["running", "unreadable"])
+    def test_a_live_profile_the_probe_cannot_check_keeps_its_login(
+        self, manager, seeded_switcher, refresh_rotates, monkeypatch, record,
+        probe,
+    ):
+        """A `claude` that is being updated, or a check that exits 1, says
+        nothing about the login a running session has refreshed."""
+        # A refusal would look up the session's host with `ps`.
+        monkeypatch.setattr(
+            session_mod, "session_hosts", lambda s: [SessionHost()] * len(s)
+        )
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        if record == "running":
+            make_live(session_dir)
+            refusal = rf"\(PID {os.getpid()}\).*could not be confirmed"
+        else:
+            (session_dir / "sessions").mkdir(parents=True)
+            (session_dir / "sessions" / "4242.json").write_text("{")
+            refusal = "could not be confirmed.*could not be read"
+        creds = session_dir / ".credentials.json"
+        creds.write_text(CREDS)
+        config = session_dir / ".claude.json"
+        config.write_text(CONFIG)
+        item = (
+            keychain_service_name(session_dir),
+            session_mod._keychain_account_name(),
+        )
+        macos_keychain.set_password(*item, ROTATED_CREDS.replace("fresh", "session"))
+
+        def fake_run(cmd, env=None, **kwargs):
+            # The check fails for as long as the session's own login is there.
+            if macos_keychain.get_password(*item) is not None:
+                if probe == "cannot-be-spawned":
+                    raise FileNotFoundError("claude")
+                return SimpleNamespace(returncode=1, stdout="", stderr="")
+            status = {
+                "loggedIn": creds.exists(),
+                "authMethod": "claude.ai",
+                "email": ACCOUNT_EMAIL,
+                "orgId": ORG_UUID,
+            }
+            return SimpleNamespace(
+                returncode=0, stdout=json.dumps(status), stderr=""
+            )
+
+        monkeypatch.setattr(session_mod.subprocess, "run", fake_run)
+
+        def profile():
+            return (
+                creds.read_bytes(),
+                config.read_bytes(),
+                macos_keychain.get_password(*item),
+            )
+
+        before = profile()
+
+        with pytest.raises(SessionError, match=refusal):
+            manager.setup_session("2", share=False)
+
+        assert profile() == before
+
+        shutil.rmtree(session_dir / "sessions")  # the session exits
+        manager.setup_session("2", share=False)
+
+        assert creds.read_text() == ROTATED_CREDS
+        assert macos_keychain.get_password(*item) is None
+
+    @pytest.mark.parametrize(
+        "held", ["emptied-tokens", "setup-token", "unreadable-keychain"]
+    )
+    def test_a_live_profile_is_seeded_only_when_it_holds_no_login(
+        self, manager, seeded_switcher, auth_status_tracks_seed, refresh_rotates,
+        monkeypatch, held,
+    ):
+        """Claude Code leaves both tokens empty after a refused refresh, which
+        is no login. A setup token is one, and a Keychain item that cannot be
+        read may be one."""
+        monkeypatch.setattr(
+            session_mod, "session_hosts", lambda s: [SessionHost()] * len(s)
+        )
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        make_live(session_dir)
+        (session_dir / ".claude.json").write_text(CONFIG)
+        service = keychain_service_name(session_dir)
+        login = {"accessToken": "", "refreshToken": "", "expiresAt": 1}
+        if held == "setup-token":
+            login = {"accessToken": "setup-token"}
+        macos_keychain.set_password(
+            service,
+            session_mod._keychain_account_name(),
+            json.dumps({"claudeAiOauth": login}),
+        )
+        if held == "unreadable-keychain":
+            real = macos_keychain.get_password
+
+            def locked(name, account):
+                if name == service:
+                    raise macos_keychain.KeychainError("locked")
+                return real(name, account)
+
+            monkeypatch.setattr(macos_keychain, "get_password", locked)
+
+        if held == "emptied-tokens":
+            manager.setup_session("2", share=False)
+            assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
+        else:
+            with pytest.raises(SessionError, match="could not be confirmed"):
+                manager.setup_session("2", share=False)
+            assert not (session_dir / ".credentials.json").exists()
+
     def test_new_login_stored_while_a_session_ran_replaces_its_later_refresh(
         self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint
     ):
