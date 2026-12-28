@@ -1,10 +1,11 @@
 """Live auto-switch screen: the real engine, visualized.
 
 Runs :class:`AutoSwitchEngine` in a thread worker and renders its typed
-events. Opens in **dry-run** — opening a view must never start switching
-accounts on its own; going live is an explicit, confirmed action. The
-engine's own state file semantics (shared cooldown, quarantine list, state
-lock) make it safe to run alongside an external ``cswap auto``.
+events. Opens in **dry-run**, since opening a view must never start switching
+accounts on its own: going live is an explicit, confirmed action, or the
+``cswap tui --auto`` flag. The engine's own state file semantics (shared
+cooldown, quarantine list, state lock) make it safe to run alongside an
+external ``cswap auto``.
 
 The active account's full card sits on top (same widget as the dashboard's
 panel, with the threshold tick); this screen adds the engine badge, the
@@ -36,7 +37,12 @@ from claude_swap.settings import SETTING_SPECS, load_settings, parse_model_names
 from claude_swap.tui import data
 from claude_swap.tui.modals import ConfirmModal
 from claude_swap.tui.theme import Palette
-from claude_swap.tui.widgets import AccountsPanel, fit_login, login_segment
+from claude_swap.tui.widgets import (
+    AccountsPanel,
+    fit_login,
+    login_segment,
+    spend_mini,
+)
 
 if TYPE_CHECKING:
     from claude_swap.tui.app import CswapApp
@@ -75,10 +81,11 @@ class AutoScreen(Screen):
 
     app: "CswapApp"
 
-    def __init__(self) -> None:
+    def __init__(self, *, start_live: bool = False) -> None:
         super().__init__()
         self._engine: AutoSwitchEngine | None = None
         self._settings = None
+        self._start_live = start_live
         # Session-only threshold adjustment (t, then arrows). Never written
         # to settings.json — same memory-only precedent as the dry-run
         # toggle. ``_configured_threshold`` is the mount-time file value the
@@ -116,7 +123,10 @@ class AutoScreen(Screen):
         self.watch(self.app, "snapshot", self._on_snapshot)
         self.watch(self.app, "refresh_status", self._on_refresh_status)
         self.watch(self.app, "theme", self._on_theme_change)
-        self._start_engine(dry_run=True)
+        # LIVE only for `cswap tui --auto`: the flag is the consent, for that
+        # launch alone. No saved setting does this, since one confirmed "Go
+        # live" would then make every later menu visit switch accounts unasked.
+        self._start_engine(dry_run=not self._start_live)
 
     def on_unmount(self) -> None:
         if self._engine is not None:
@@ -233,6 +243,9 @@ class AutoScreen(Screen):
             dry_run=dry_run,
         )
         self._engine = engine
+        # A demoted engine refused a LIVE request: report what started. Read
+        # before the worker starts, which may promote it.
+        standby, dry_run = engine.demoted_from_live, engine.dry_run
         self.run_worker(
             engine.run_loop,
             thread=True,
@@ -243,6 +256,8 @@ class AutoScreen(Screen):
         self._update_badge()
         log = self.query_one("#event-log", RichLog)
         mode = "DRY-RUN (watching only)" if dry_run else "LIVE (will switch accounts)"
+        if standby:
+            mode = "STANDBY (goes live when it can)"
         log.write(
             Text(
                 f"— engine started: {mode} —",
@@ -263,13 +278,19 @@ class AutoScreen(Screen):
             return
         palette = Palette.from_theme(self.app.current_theme)
         self.query_one("#event-log", RichLog).write(event_text(event, palette=palette))
+        # A demoted engine can promote itself mid-run.
+        self._update_badge()
         if event.kind == "switch":
             self.app.request_refresh()
 
     def action_toggle_live(self) -> None:
         if self._engine is None:
             return
-        if self._engine.dry_run:
+        # A demoted engine has asked for LIVE already: the key withdraws that.
+        # Demotion read first: a promotion clears `dry_run` before it.
+        if self._engine.demoted_from_live or not self._engine.dry_run:
+            self._restart_engine(dry_run=True)
+        else:
             self.app.push_screen(
                 ConfirmModal(
                     "Go live? claude-swap will switch your active account "
@@ -280,8 +301,6 @@ class AutoScreen(Screen):
                 ),
                 self._on_live_confirm,
             )
-        else:
-            self._restart_engine(dry_run=True)
 
     def _on_live_confirm(self, confirmed: bool | None) -> None:
         if confirmed:
@@ -294,11 +313,14 @@ class AutoScreen(Screen):
 
     def _update_badge(self) -> None:
         badge = self.query_one("#mode-badge", Static)
-        if self._engine is not None and not self._engine.dry_run:
+        engine = self._engine
+        # Demotion read first: a promotion clears `dry_run` before it.
+        standby = engine is not None and engine.demoted_from_live
+        if engine is not None and not engine.dry_run:
             badge.update(" LIVE ")
             badge.set_classes("live")
         else:
-            badge.update(" DRY-RUN ")
+            badge.update(" STANDBY " if standby else " DRY-RUN ")
             badge.set_classes("dry")
 
     # -- candidates -----------------------------------------------------------
@@ -352,7 +374,11 @@ class AutoScreen(Screen):
                 )
                 ranked.append((998.0, acc.number))
             elif binding is None:
-                entry.append("  usage unknown", style=palette.muted)
+                entry.append("  ")
+                entry.append_text(
+                    spend_mini(acc, palette)
+                    or Text("usage unknown", style=palette.muted)
+                )
                 ranked.append((999.0, acc.number))
             else:
                 # The raw pct of the window that binds, and — only once the

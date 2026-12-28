@@ -41,6 +41,8 @@ from claude_swap.poll_policy import (
     EDGE_BACKOFF_S,
     EXHAUSTED_INTERVAL_S,
     JITTER_FRAC,
+    NO_PLAN_BACKOFF_S,
+    NO_PLAN_ERROR,
     RECENT_429_WINDOW_S,
     RESET_SLACK_S,
     SERVE_TTL_S,
@@ -1181,10 +1183,14 @@ class UsageStore:
                     # Kept across later successes: the poll planner floors the
                     # cadence while a 429 is recent (see UsageEntry.last_429_at).
                     row["last429At"] = now
-                row["backoffUntil"] = now + _failure_backoff_s(
-                    failures,
-                    rec.retry_after_s,
-                    rate_limited=rec.error == "http-429",
+                row["backoffUntil"] = now + (
+                    NO_PLAN_BACKOFF_S
+                    if rec.error == NO_PLAN_ERROR
+                    else _failure_backoff_s(
+                        failures,
+                        rec.retry_after_s,
+                        rate_limited=rec.error == "http-429",
+                    )
                 )
                 # Only a permanent-auth failure advances the dead-token count; a
                 # transient error (429/timeout) leaves it as-is — it is no

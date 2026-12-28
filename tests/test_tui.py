@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 
 from claude_swap import pin
-from claude_swap.autoswitch import NoSwitchEvent, SwitchEvent
+from claude_swap.autoswitch import ConfigWarningEvent, NoSwitchEvent, SwitchEvent
 from claude_swap.json_output import USAGE_API_KEY, USAGE_TOKEN_EXPIRED
 from claude_swap.models import AccountPolicy, AccountSnapshot, AccountsSnapshot
 from claude_swap.switcher import ClaudeAccountSwitcher
@@ -72,6 +72,17 @@ def make_entry(
         fetched_at=time.time() - age_s,
         age_s=age_s,
     )
+
+
+def _spend(pct: float) -> dict:
+    """A monthly budget ``pct`` percent used, with a reset still to come."""
+    return {
+        "used": pct,
+        "limit": 100.0,
+        "pct": pct,
+        "currency": "USD",
+        "resets_at": _iso_in(86400 * 9),
+    }
 
 
 def make_account(
@@ -128,6 +139,8 @@ class FakeSwitcher:
         self.fetch_sets: list[set[str] | None] = []
         self.plan_refreshes = 0
         self.desktop_notes: dict[str, str] = {}
+        #: The ``shown`` row each add-token was handed.
+        self.shown: list[dict | None] = []
 
     # -- surface the TUI consumes ------------------------------------------
 
@@ -147,6 +160,12 @@ class FakeSwitcher:
 
     def current_account_number(self) -> str | None:
         return self.active
+
+    def account_policies(self) -> dict:
+        return {}
+
+    def switchable_account_numbers(self) -> list[str]:
+        return []
 
     def switch_to(
         self, identifier: str, json_output: bool = False, force: bool = False
@@ -200,7 +219,9 @@ class FakeSwitcher:
         email: str | None = None,
         slot: int | None = None,
         assume_yes: bool = False,
+        shown: dict | None = None,
     ) -> None:
+        self.shown.append(shown)
         self.calls.append(("add_token", token, email, slot, assume_yes))
         print(f"Added Account {slot or 9}")
 
@@ -919,6 +940,31 @@ class TestMiniAccountText:
         acc = make_account(1, entry=entry)
         assert "pace" not in mini_account_text(acc, now).plain
 
+    @pytest.mark.parametrize(
+        "pct5, pct7, scoped, spent, usage",
+        [
+            (30.0, 50.0, None, 95.0, "5h 30% · 7d 50% · $$ 95%"),
+            (30.0, None, [("Fable", 100.0)], 95.0, "5h 30% · Fable (!) · $$ 95%"),
+            (None, None, None, 95.0, "$$ 95%"),
+            (None, None, None, 100.0, "$$ 100%"),
+        ],
+    )
+    def test_spend_percentage_ends_the_usage(self, pct5, pct7, scoped, spent, usage):
+        from claude_swap.tui.widgets import mini_account_text
+
+        entry = make_entry(pct5, pct7, scoped=scoped, spend=_spend(spent))
+        text = mini_account_text(make_account(1, entry=entry), time.time()).plain
+        assert text.partition("]   ")[2] == usage
+
+    def test_stale_spend_percentage_is_dimmed(self):
+        from claude_swap.tui.widgets import mini_account_text
+        from claude_swap.usage_store import STALE_OK_S
+
+        entry = make_entry(spend=_spend(95.0), age_s=STALE_OK_S + 1)
+        text = mini_account_text(make_account(1, entry=entry), time.time())
+        (style,) = [s.style for s in text.spans if text.plain[s.start:s.end] == "95%"]
+        assert str(style).endswith(" dim")
+
     @pytest.mark.parametrize("show", [True, False])
     def test_org_tag_follows_show_tag(self, show):
         from claude_swap.tui.widgets import account_card_text, mini_account_text
@@ -1087,6 +1133,24 @@ class TestDashboard:
             mini_part = panel.split("user2@example.com", 1)[1]
             assert "5h 92%" in mini_part
             assert "7d" not in mini_part
+
+    async def test_mini_line_shows_a_budget_only_account(self, tmp_path):
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True),
+                make_account(2, entry=make_entry(None, None, spend=_spend(95.0))),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            from claude_swap.tui.widgets import AccountsPanel
+
+            panel = app.screen.query_one(AccountsPanel).render().plain
+            mini_part = panel.split("user2@example.com", 1)[1]
+            assert "$$ 95%" in mini_part
+            assert "usage unknown" not in mini_part
 
     async def test_menu_is_default_navigation_and_nests(self, tmp_path):
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
@@ -1519,6 +1583,55 @@ class TestDashboard:
             await pilot.click("#add")
             await settle(pilot)
             assert ("add_token", "sk-ant-oat01-test", None, 5, True) in fake.calls
+            assert fake.shown == [{}]  # slot 5 was shown as free
+
+    async def test_add_token_overwrite_hands_over_the_row_it_named(self, tmp_path):
+        fake = FakeSwitcher(
+            [make_account(1, active=True), make_account(2)], tmp_path
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            await menu_select(pilot, "add-menu")
+            await menu_select(pilot, "add-token")
+            from textual.widgets import Input
+
+            app.screen.query_one("#token", Input).value = "sk-ant-oat01-test"
+            app.screen.query_one("#slot", Input).value = "2"
+            await pilot.click("#add")
+            await pilot.pause()
+            fake._accounts[1] = make_account(2, email="later@example.com")
+            app.snapshot = fake.accounts_snapshot()
+            await pilot.press("y")
+            await settle(pilot)
+            assert [row["email"] for row in fake.shown] == ["user2@example.com"]
+
+    async def test_add_token_with_a_slot_waits_for_the_account_list(self, tmp_path):
+        release = threading.Event()
+
+        class NoListYet(FakeSwitcher):
+            def accounts_snapshot(self, fetch: set[str] | None = None):
+                release.wait(timeout=5)
+                return super().accounts_snapshot(fetch)
+
+        fake = NoListYet([make_account(2)], tmp_path)
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            try:
+                await menu_select(pilot, "add-menu")
+                await menu_select(pilot, "add-token")
+                from textual.widgets import Input
+
+                app.screen.query_one("#token", Input).value = "sk-ant-oat01-test"
+                app.screen.query_one("#slot", Input).value = "2"
+                await pilot.click("#add")
+                await pilot.pause()
+                said = [n.message for n in app._notifications]
+            finally:
+                release.set()
+            await settle(pilot)
+        assert any("account list is still loading" in message for message in said)
+        assert not any(call[0] == "add_token" for call in fake.calls)
 
     async def test_remove_acts_on_the_row_the_user_picked(self, temp_home):
         """The list is drawn once and the snapshot is polled under it: the slot
@@ -1819,6 +1932,7 @@ class _FakeEngine:
         self.settings = settings
         self.on_event = on_event
         self.dry_run = dry_run
+        self.demoted_from_live = False
         self.stopped = False
         self.applied_thresholds: list[float] = []
         self.wakes = 0
@@ -1876,6 +1990,28 @@ class TestAutoScreen:
             from textual.widgets import RichLog
 
             assert len(app.screen.query_one("#event-log", RichLog).lines) > 0
+
+    async def test_the_auto_flag_opens_the_view_and_starts_live(
+        self, tmp_path, fake_engine
+    ):
+        """Both halves in one: `--auto` must SHOW the auto view (not merely
+        construct it and never push it) and the engine it starts must be LIVE."""
+        from textual.widgets import Static
+
+        from claude_swap.tui.app import CswapApp
+        from claude_swap.tui.autoview import AutoScreen
+
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        app = CswapApp(fake, start="auto")
+        async with app.run_test(size=(100, 40)) as pilot:
+            await pilot.pause(0)  # `pause()` waits for cpu idle, about 0.1 s
+            assert isinstance(app.screen, AutoScreen)
+            assert fake_engine.instances, "no engine was constructed"
+            assert fake_engine.instances[-1].dry_run is False, (
+                "--auto did not start a LIVE engine"
+            )
+            badge = app.screen.query_one("#mode-badge", Static)
+            assert badge.render().plain.strip() == "LIVE"
 
     async def test_summary_shows_snapshot_age(self, tmp_path, fake_engine):
         """An old snapshot, or a refresh running long, leads the summary line:
@@ -2183,6 +2319,283 @@ class TestAutoScreen:
                 "user2@example.com"
             )
 
+    async def test_a_promoted_engine_updates_the_badge(
+        self, tmp_path, contended_fake_engine
+    ):
+        """Another engine holds the lock, then exits: the screen says dry-run
+        for the refused LIVE request, and LIVE once the engine promotes."""
+        from textual.widgets import RichLog, Static
+
+        fake = FakeSwitcher(
+            [make_account(1, active=True), make_account(2)], tmp_path
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await pilot.press("l")
+            await pilot.pause()
+            await pilot.press("y")
+            await settle(pilot)
+            engine = contended_fake_engine.instances[-1]
+            badge = app.screen.query_one("#mode-badge", Static)
+            log = app.screen.query_one("#event-log", RichLog)
+            assert badge.has_class("dry")
+            assert "LIVE (will" not in "".join(line.text for line in log.lines)
+
+            engine.promote.set()
+            await wait_event(engine.promoted)
+
+            assert badge.has_class("live")
+
+    async def test_a_dead_engine_does_not_keep_the_live_badge(
+        self, tmp_path, monkeypatch
+    ):
+        """The real engine, ending on an error rather than by `stop()`: the
+        badge redraws on the event the exit emits."""
+        from textual.widgets import Static
+
+        from claude_swap.autoswitch import AutoSwitchEngine, TickOutcome
+
+        die = threading.Event()
+
+        def broken_wait(timeout=None):
+            raise RuntimeError("boom")
+
+        def tick(engine):
+            die.wait(5)
+            engine._wake.wait = broken_wait
+            return TickOutcome.NO_ACTION
+
+        monkeypatch.setattr(AutoSwitchEngine, "tick", tick)
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await pilot.press("l")
+            await pilot.pause()
+            await pilot.press("y")
+            await settle(pilot)
+            engine = app.screen._engine
+            badge = app.screen.query_one("#mode-badge", Static)
+            assert badge.has_class("live")
+
+            die.set()
+            for _ in range(200):
+                if badge.has_class("dry"):
+                    break
+                await asyncio.sleep(0.01)
+
+            assert engine.dry_run is True
+            assert badge.has_class("dry")
+
+    async def test_the_key_asks_again_after_a_demoted_engine_dies(
+        self, tmp_path, monkeypatch
+    ):
+        """A crashed engine waits for no lock, so there is no request to
+        withdraw."""
+        from textual.widgets import RichLog
+
+        from claude_swap.autoswitch import (
+            LIVE_LOCK_FILENAME,
+            AutoSwitchEngine,
+            TickOutcome,
+        )
+        from claude_swap.locking import FileLock
+        from claude_swap.tui.modals import ConfirmModal
+
+        die = threading.Event()
+
+        def broken_wait(timeout=None):
+            raise RuntimeError("boom")
+
+        def tick(engine):
+            die.wait(5)
+            engine._wake.wait = broken_wait
+            return TickOutcome.NO_ACTION
+
+        monkeypatch.setattr(AutoSwitchEngine, "tick", tick)
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        holder = FileLock(fake.backup_dir / LIVE_LOCK_FILENAME, timeout=0)
+        assert holder.acquire()
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await pilot.press("l")
+            await pilot.pause()
+            await pilot.press("y")
+            await settle(pilot)
+            engine = app.screen._engine
+            assert engine.demoted_from_live
+
+            log = app.screen.query_one("#event-log", RichLog)
+            die.set()
+            for _ in range(200):
+                if "engine stopped" in "".join(line.text for line in log.lines):
+                    break
+                await asyncio.sleep(0.01)
+            assert "engine stopped" in "".join(line.text for line in log.lines)
+
+            await pilot.press("l")
+            await pilot.pause()
+
+            assert isinstance(app.screen, ConfirmModal)
+        holder.release()
+
+    async def test_the_key_withdraws_a_waiting_live_request(
+        self, tmp_path, monkeypatch
+    ):
+        """The real engine, demoted by a held lock, shows standby: the key
+        returns it to a plain dry run, which does not take over when the lock
+        comes free."""
+        from textual.widgets import RichLog, Static
+
+        from claude_swap.autoswitch import (
+            LIVE_LOCK_FILENAME,
+            AutoSwitchEngine,
+            TickOutcome,
+        )
+        from claude_swap.locking import FileLock
+        from claude_swap.tui.modals import ConfirmModal
+
+        monkeypatch.setattr(
+            AutoSwitchEngine, "tick", lambda engine: TickOutcome.NO_ACTION
+        )
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        holder = FileLock(fake.backup_dir / LIVE_LOCK_FILENAME, timeout=0)
+        assert holder.acquire()
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await pilot.press("l")
+            await pilot.pause()
+            await pilot.press("y")
+            await settle(pilot)
+            assert app.screen._engine.demoted_from_live
+            badge = app.screen.query_one("#mode-badge", Static)
+            log = app.screen.query_one("#event-log", RichLog)
+            assert str(badge.render()) == " STANDBY "
+            assert "engine started: STANDBY" in "".join(l.text for l in log.lines)
+
+            await pilot.press("l")
+            await pilot.pause()
+
+            assert not isinstance(app.screen, ConfirmModal)
+            engine = app.screen._engine
+            holder.release()
+            engine._retry_live_promotion()
+            assert engine.dry_run and not engine.demoted_from_live
+            assert str(badge.render()) == " DRY-RUN "
+
+    async def test_the_key_withdraws_a_request_being_promoted(
+        self, tmp_path, monkeypatch, fake_engine
+    ):
+        """A promotion landing while the key reads the flags: still a
+        withdrawal, with no question asked."""
+        from claude_swap.tui.modals import ConfirmModal
+
+        class Promoting(fake_engine):
+            armed = False
+
+            @property
+            def dry_run(self):
+                value = self._dry_run
+                if self.armed:
+                    self._dry_run = self.demoted_from_live = False
+                return value
+
+            @dry_run.setter
+            def dry_run(self, value):
+                self._dry_run = value
+
+        monkeypatch.setattr(
+            "claude_swap.tui.autoview.AutoSwitchEngine", Promoting
+        )
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            screen = app.screen
+            engine = screen._engine
+            engine.demoted_from_live = True
+            toggle = screen.action_toggle_live
+
+            def toggle_armed():
+                # Armed at the key press, so no earlier redraw uses it up.
+                engine.armed = True
+                toggle()
+
+            monkeypatch.setattr(screen, "action_toggle_live", toggle_armed)
+
+            await pilot.press("l")
+            await pilot.pause()
+
+            assert engine.armed
+            assert not isinstance(app.screen, ConfirmModal)
+            assert engine.stopped and app.screen._engine.dry_run
+
+    async def test_candidates_show_the_spend_of_a_budget_only_account(
+        self, tmp_path, fake_engine
+    ):
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True),
+                make_account(2, entry=make_entry(None, None, spend=_spend(95.0))),
+                make_account(3, entry=make_entry(42.0, 10.0, spend=_spend(60.0))),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            from textual.widgets import Static
+
+            plain = app.screen.query_one("#candidates", Static).render().plain
+            rows = plain.splitlines()[1:]
+            # Ranked last, as an account without a binding window is.
+            assert rows[0].endswith("user3@example.com  5h  42% used")
+            assert rows[1].endswith("user2@example.com  $$ 95%")
+
+
+class _ContendedFakeEngine:
+    """An engine that always starts demoted, as one does while another holds
+    the LIVE lock; setting ``promote`` makes it take over from its worker."""
+
+    instances: list["_ContendedFakeEngine"] = []
+
+    def __init__(self, switcher, settings, on_event, *, dry_run=False, **kwargs):
+        self.settings = settings
+        self.on_event = on_event
+        self.dry_run = True
+        self.demoted_from_live = not dry_run
+        self.promote = threading.Event()
+        # set once the UI has handled the promotion's event
+        self.promoted = threading.Event()
+        self._stop = threading.Event()
+        _ContendedFakeEngine.instances.append(self)
+
+    def run_loop(self) -> int:
+        while not self._stop.is_set():
+            if self.promote.wait(0.05):
+                self.promote.clear()
+                self.dry_run = self.demoted_from_live = False
+                self.on_event(ConfigWarningEvent(message="now LIVE"))
+                self.promoted.set()
+        return 0
+
+    def stop(self) -> None:
+        self._stop.set()
+
+
+@pytest.fixture
+def contended_fake_engine(monkeypatch):
+    _ContendedFakeEngine.instances = []
+    monkeypatch.setattr(
+        "claude_swap.tui.autoview.AutoSwitchEngine", _ContendedFakeEngine
+    )
+    return _ContendedFakeEngine
+
 
 class TestEventText:
     def test_switch_event_styling_and_content(self):
@@ -2251,8 +2664,9 @@ class TestBareInvocation:
 
         launched = {}
 
-        def fake_run(switcher, mouse=True):
+        def fake_run(switcher, start="dashboard", mouse=True):
             launched["switcher"] = switcher
+            launched["start"] = start
             launched["mouse"] = mouse
             return 0
 
@@ -2264,6 +2678,7 @@ class TestBareInvocation:
             cli.main()
         assert excinfo.value.code == 0
         assert "switcher" in launched
+        assert launched["start"] == "dashboard"
         assert launched["mouse"] is True
 
     def test_bare_non_tty_keeps_usage_error(self, monkeypatch, temp_home):

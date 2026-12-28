@@ -172,6 +172,7 @@ def get_password(
             capture_output=True,
             text=True,
             timeout=limit,
+            rerun_if_signalled=True,
         )
     except subprocess.TimeoutExpired as e:
         raise KeychainTimeout(
@@ -205,6 +206,7 @@ def item_exists(service: str, account: str) -> bool:
             capture_output=True,
             text=True,
             timeout=_TIMEOUT,
+            rerun_if_signalled=True,
         )
     except (subprocess.TimeoutExpired, OSError):
         return False
@@ -248,6 +250,7 @@ def set_password(service: str, account: str, password: str) -> None:
                 capture_output=True,
                 text=True,
                 timeout=_TIMEOUT,
+                rerun_if_signalled=True,
             )
         else:
             # Overflows the stdin line buffer; fall back to argv. Hex in argv is
@@ -262,6 +265,7 @@ def set_password(service: str, account: str, password: str) -> None:
                 capture_output=True,
                 text=True,
                 timeout=_TIMEOUT,
+                rerun_if_signalled=True,
             )
     except subprocess.TimeoutExpired:
         # Not chained: the timeout's own text is the command line, which in
@@ -289,6 +293,7 @@ def delete_password(service: str, account: str) -> None:
             capture_output=True,
             text=True,
             timeout=_TIMEOUT,
+            rerun_if_signalled=True,
         )
     except subprocess.TimeoutExpired as e:
         raise KeychainTimeout(
