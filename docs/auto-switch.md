@@ -84,6 +84,10 @@ For cron/systemd timers, `--once` reports the outcome in its exit code (`0` swit
 */5 * * * * cswap auto --once --json >> ~/.cswap-auto.log 2>&1
 ```
 
+## One live engine per machine
+
+Only one engine switches at a time, whether it is `cswap auto`, the TUI or the menu bar. A second one is on standby: it switches nothing, says so, and takes over once the first stops. An engine started while the previous one still finishes a check is also on standby until its next check. A `cswap auto --once` that would have switched while another engine is live changes nothing and exits `2`.
+
 ## Defaults
 
 Defaults like the threshold and cooldown are configurable with `cswap config set autoswitch.threshold 80` — flags override them (see [Configuration](../README.md#configuration)).

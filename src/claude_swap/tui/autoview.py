@@ -243,6 +243,9 @@ class AutoScreen(Screen):
             dry_run=dry_run,
         )
         self._engine = engine
+        # A demoted engine refused a LIVE request: report what started. Read
+        # before the worker starts, which may promote it.
+        standby, dry_run = engine.demoted_from_live, engine.dry_run
         self.run_worker(
             engine.run_loop,
             thread=True,
@@ -253,6 +256,8 @@ class AutoScreen(Screen):
         self._update_badge()
         log = self.query_one("#event-log", RichLog)
         mode = "DRY-RUN (watching only)" if dry_run else "LIVE (will switch accounts)"
+        if standby:
+            mode = "STANDBY (goes live when it can)"
         log.write(
             Text(
                 f"— engine started: {mode} —",
@@ -273,13 +278,19 @@ class AutoScreen(Screen):
             return
         palette = Palette.from_theme(self.app.current_theme)
         self.query_one("#event-log", RichLog).write(event_text(event, palette=palette))
+        # A demoted engine can promote itself mid-run.
+        self._update_badge()
         if event.kind == "switch":
             self.app.request_refresh()
 
     def action_toggle_live(self) -> None:
         if self._engine is None:
             return
-        if self._engine.dry_run:
+        # A demoted engine has asked for LIVE already: the key withdraws that.
+        # Demotion read first: a promotion clears `dry_run` before it.
+        if self._engine.demoted_from_live or not self._engine.dry_run:
+            self._restart_engine(dry_run=True)
+        else:
             self.app.push_screen(
                 ConfirmModal(
                     "Go live? claude-swap will switch your active account "
@@ -290,8 +301,6 @@ class AutoScreen(Screen):
                 ),
                 self._on_live_confirm,
             )
-        else:
-            self._restart_engine(dry_run=True)
 
     def _on_live_confirm(self, confirmed: bool | None) -> None:
         if confirmed:
@@ -304,11 +313,14 @@ class AutoScreen(Screen):
 
     def _update_badge(self) -> None:
         badge = self.query_one("#mode-badge", Static)
-        if self._engine is not None and not self._engine.dry_run:
+        engine = self._engine
+        # Demotion read first: a promotion clears `dry_run` before it.
+        standby = engine is not None and engine.demoted_from_live
+        if engine is not None and not engine.dry_run:
             badge.update(" LIVE ")
             badge.set_classes("live")
         else:
-            badge.update(" DRY-RUN ")
+            badge.update(" STANDBY " if standby else " DRY-RUN ")
             badge.set_classes("dry")
 
     # -- candidates -----------------------------------------------------------

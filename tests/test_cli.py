@@ -1834,6 +1834,7 @@ class TestAutoCommand:
             self.settings = settings
             self.on_event = on_event
             self.dry_run = dry_run
+            self.demoted_from_live = False
             type(self).instances.append(self)
 
         def tick(self):
@@ -1944,6 +1945,25 @@ class TestAutoCommand:
     def test_loop_mode_returns_loop_exit(self, temp_home):
         assert self._run([], temp_home) == 0
         assert self.FakeEngine.instances  # loop path constructed the engine
+
+    @pytest.mark.parametrize(
+        "argv, waiting, said",
+        [([], True, "(standby)"), (["--dry-run"], False, "(dry-run)")],
+    )
+    def test_the_banner_tells_standby_from_dry_run(
+        self, temp_home, capsys, monkeypatch, argv, waiting, said
+    ):
+        # A second `cswap auto` demotes itself: it was not asked for a dry run.
+        init = self.FakeEngine.__init__
+
+        def demoted(engine, *args, **kwargs):
+            init(engine, *args, **kwargs)
+            engine.demoted_from_live = waiting
+
+        monkeypatch.setattr(self.FakeEngine, "__init__", demoted)
+        assert self._run(argv, temp_home) == 0
+        out = capsys.readouterr().out
+        assert f"{said} — Ctrl-C" in out
 
     DIALOG_VAR = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
 
@@ -2131,7 +2151,7 @@ class TestAutoCommand:
         stopped = []
 
         class _Engine:
-            dry_run = False
+            dry_run = demoted_from_live = False
 
             def stop(self):
                 stopped.append(True)
@@ -2170,7 +2190,7 @@ class TestAutoCommand:
             installed[sig] = handler
 
         class _Engine:
-            dry_run = False
+            dry_run = demoted_from_live = False
 
             def stop(self):
                 pass
@@ -2205,7 +2225,7 @@ class TestAutoCommand:
         installed = {}
 
         class _Engine:
-            dry_run = False
+            dry_run = demoted_from_live = False
 
             def stop(self):
                 pass
@@ -2234,7 +2254,7 @@ class TestAutoCommand:
         installed = {}
 
         class _Engine:
-            dry_run = False
+            dry_run = demoted_from_live = False
 
             def __init__(self, switcher, settings, on_event, **kwargs):
                 self.on_event = on_event
@@ -2303,7 +2323,7 @@ class TestAutoCommand:
             installed[sig] = handler
 
         class _Engine:
-            dry_run = False
+            dry_run = demoted_from_live = False
 
             def stop(self):
                 pass
@@ -2362,6 +2382,7 @@ class TestAutoCommand:
         harness.seed(1, "a@example.com")
         harness.seed(2, "b@example.com")
         harness.make_live("a@example.com", 1)
+        harness.engine.stop()  # a second live engine would be demoted
         entries = {
             num: _entry_for(_usage(pct), time.time())
             for num, pct in (("1", 95), ("2", 5))

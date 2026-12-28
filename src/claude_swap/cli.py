@@ -1572,6 +1572,7 @@ Defaults live in settings.json in the backup root; flags override them.
                     dimmed(
                         f"Auto-switch running: threshold {pct_label(settings.threshold)}%"
                         f"{weekly}, every {settings.interval_seconds:.0f}s"
+                        f"{' (standby)' if engine.demoted_from_live else ''}"
                         f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
                     )
                 )
