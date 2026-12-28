@@ -820,8 +820,11 @@ class TestDecisionTable:
         harness.tick_with_usage({num: _usage(5.0) for num in ("1", "2", "3")})
         assert "excluded" not in harness.events[0].to_json()
 
-        for num, name in enumerate("defg", start=4):
+        for num, name in enumerate("defgh", start=4):
             harness.seed(num, f"{name}@example.com")
+        harness.switcher._usage_store.record(
+            {"8": FetchRecord(error="invalid_grant")}, {"8": ("h@example.com", "")}
+        )
         # One reason each, the first of: disabled, quarantined, login ended,
         # then what this tick's reading says. The active account has none.
         harness.switcher.set_account_disabled("1", True)
@@ -859,6 +862,7 @@ class TestDecisionTable:
             "4": "login-ended",
             "5": "no-stored-login",
             "6": "keychain-unavailable",
+            "8": "login-refused",
         }
         if not include_api_keys:
             expected["7"] = "api-key"

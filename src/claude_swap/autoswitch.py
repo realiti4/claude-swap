@@ -59,6 +59,7 @@ from claude_swap.json_output import (
     USAGE_API_KEY,
     USAGE_KEYCHAIN_UNAVAILABLE,
     USAGE_NO_CREDENTIALS,
+    USAGE_RELOGIN_REQUIRED,
     USAGE_TOKEN_EXPIRED,
 )
 from claude_swap.lines import BindingWindow, binding_window, line_room, window_line
@@ -311,8 +312,8 @@ class PollEvent(AutoSwitchEvent):
     # the engine compares, never to the numbers it logs.
     weekly_threshold: float | None = None
     # account number → why it is out of rotation ("disabled", "quarantined",
-    # "login-ended", "no-stored-login", "keychain-unavailable", "api-key"),
-    # never the active account. Additive field.
+    # "login-ended", "login-refused", "no-stored-login", "keychain-unavailable",
+    # "api-key"), never the active account. Additive field.
     excluded: dict[str, str] = field(default_factory=dict)
 
     def _fields(self) -> dict:
@@ -1540,6 +1541,7 @@ class AutoSwitchEngine:
         readings = {
             USAGE_NO_CREDENTIALS: "no-stored-login",
             USAGE_KEYCHAIN_UNAVAILABLE: "keychain-unavailable",
+            USAGE_RELOGIN_REQUIRED: "login-refused",
         }
         if not settings.include_api_key_accounts:
             readings[USAGE_API_KEY] = "api-key"
