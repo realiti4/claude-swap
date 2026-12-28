@@ -19517,6 +19517,26 @@ class TestSwitchSkipsRejectedLogins:
         )
         assert "Account-2 (credential rejected by the API)" in said
 
+    def test_one_refusal_skips_a_slot_that_has_a_reading(self, temp_home: Path):
+        """The collectors give such a row a second try. A switch does not."""
+        s = self._two(temp_home, slots=3)
+        ident = {"2": ("b@example.com", "")}
+        s._usage_store.record(
+            {"2": FetchRecord(usage={"five_hour": {"pct": 1.0}})}, ident
+        )
+        self._strike(s, "2", "b@example.com")
+        assert not s._usage_store.entries(ident)["2"].token_dead()  # premise
+
+        with patch.object(s, "list_accounts"), patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials"
+        ), patch("claude_swap.oauth.fetch_oauth_profile", return_value=None):
+            result = s.switch(json_output=True)
+
+        assert result["to"]["number"] == 3
+        assert "Account-2 (credential rejected by the API)" in " ".join(
+            result["warnings"]
+        )
+
     def test_with_no_recorded_rejection_no_credential_is_read(
         self, temp_home: Path
     ):

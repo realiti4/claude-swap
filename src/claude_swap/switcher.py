@@ -7798,11 +7798,14 @@ class ClaudeAccountSwitcher:
         )
         ident = {num: (email, org)}
         entry = self._usage_store.entries(ident).get(num)
-        # No strike: nothing to bind, so no credential is read.
-        if entry is None or not entry.token_dead():
+        if entry is None:
             return False
-        # A login in hand waits for no second refusal: judge without the reading.
+        # One refusal is enough here: a switch passes the slot over, and a login in
+        # hand replaces the slot's. So judge without the reading.
         entry = dataclasses.replace(entry, fetched_at=None)
+        # No strike: nothing to bind, so no credential is read.
+        if not entry.token_dead():
+            return False
         is_active = num == self.current_account_number()
         # The backup is a stored source on BOTH paths — directly when idle,
         # and as _entry_token_dead's second source when active — and each
