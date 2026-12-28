@@ -869,18 +869,28 @@ class TestBootstrap:
         assert seed.read_text() == CREDS
         assert not session_mod.is_session_stale(session_dir)
 
+    @pytest.mark.parametrize("stored, extra", [
+        (CREDS, {}),
+        # Without a refresh token the fingerprint covers the whole text.
+        ('{"claudeAiOauth": {"accessToken": "setup-token"}}',
+         {"mcpOAuth": {}}),
+    ], ids=["same-text", "token-beside-another-key"])
     def test_an_item_that_stays_with_the_stored_login_is_seeded(
-        self, manager, seeded_switcher, monkeypatch
+        self, manager, seeded_switcher, monkeypatch, stored, extra
     ):
+        seeded_switcher._write_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL, stored
+        )
         session_dir = self._signed_in_profile(
-            seeded_switcher, monkeypatch, CREDS, probe_failures=0
+            seeded_switcher, monkeypatch,
+            json.dumps({**json.loads(stored), **extra}), probe_failures=0,
         )
         _mark_stale(session_dir)
         self._refuse_the_item_delete(monkeypatch, session_dir)
 
         manager.setup_session("2", share=False)
 
-        assert (session_dir / ".credentials.json").read_text() == CREDS
+        assert (session_dir / ".credentials.json").read_text() == stored
         assert not session_mod.is_session_stale(session_dir)
 
     def test_a_token_slot_holding_a_newer_login_is_told_to_add_a_token(

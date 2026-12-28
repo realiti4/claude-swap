@@ -1733,9 +1733,15 @@ class SessionManager:
                 item = _keychain_entry(service, strict=True)
             except macos_keychain.KEYCHAIN_ERRORS:
                 item = None  # cannot tell
-            if item and _oauth.credential_fingerprint(
+            # A setup token's fingerprint covers the whole text, which Claude
+            # may have added keys to, so the access token is compared too.
+            token = _oauth.access_token_fingerprint(creds)
+            if (
                 item
-            ) != _oauth.credential_fingerprint(creds):
+                and _oauth.credential_fingerprint(item)
+                != _oauth.credential_fingerprint(creds)
+                and not (token and _oauth.access_token_fingerprint(item) == token)
+            ):
                 # Unmarked, the next run would reuse the profile on that login.
                 if not mark_session_stale(session_dir):
                     self._logger.error(
