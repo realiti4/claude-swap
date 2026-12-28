@@ -20854,14 +20854,16 @@ class TestLoginOnlyInTheCredentialsFile:
         assert self._stored(s) == "rt-new"
         assert not any("rt-old" in str(call) for call in post.call_args_list)
 
-    @pytest.mark.parametrize(("pin", "path"), [
-        (None, "pass"), ("standing", "pass"), ("cleared", "pass"), ("cleared", "add"),
+    @pytest.mark.parametrize(("pin", "path", "signed_in", "ends"), [
+        (None, "pass", None, _FUTURE), ("standing", "pass", None, _FUTURE),
+        ("cleared", "pass", None, _FUTURE), ("cleared", "add", None, _FUTURE),
+        ("cleared", "add", _FUTURE, _PAST + 1),  # expired: stored with no lookup
     ])
     def test_another_accounts_file_does_not_stand_in_for_a_blank_item(
-        self, pin, path
+        self, pin, path, signed_in, ends
     ):
-        item = self._login("", "", 0, signed_in=None)
-        two = self._login("rt-two", "sk-two", self._FUTURE, uuid="uuid-2")
+        item = self._login("", "", 0, signed_in=signed_in)
+        two = self._login("rt-two", "sk-two", ends, uuid="uuid-2")
         s = self._world(item=item, file=two, backup=self._old, pin=pin)
         with self._server():  # the profile lookup gives no answer
             if path == "add":
@@ -20872,6 +20874,12 @@ class TestLoginOnlyInTheCredentialsFile:
                 assert self.kc.data[self._KEY] == item
                 assert self._stored(s) == "rt-old"
                 s.switch_to("2", json_output=True)
+        assert self._stored(s) == "rt-old"
+
+    def test_add_does_not_take_the_file_beside_a_blank_item(self):
+        s = self._world(item=self._blank, file=self._new, backup=self._old)
+        with self._server(profile=self._ME), pytest.raises(ConfigError):
+            s.add_account()
         assert self._stored(s) == "rt-old"
 
     @pytest.mark.parametrize(("pin", "signed_in", "login", "stored", "served"), [
@@ -20897,7 +20905,7 @@ class TestLoginOnlyInTheCredentialsFile:
             s._read_account_credentials_ex = MagicMock(return_value=("", True))
         read = s._store._read_active_credentials
         with patch.object(s._store, "_read_active_credentials", wraps=read) as reads:
-            active = s._read_active_credentials(capture=True)
+            active = s._read_active_credentials()
         assert reads.call_count == 1
         assert active.value == (file if served else item)
 
