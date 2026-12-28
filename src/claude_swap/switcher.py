@@ -13,6 +13,7 @@ import threading
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -617,6 +618,22 @@ def _is_later_copy(stored: str, live: str) -> bool:
     if at and live_at and live_at - at > _LINEAGE_STAMP_JITTER_MS:
         return False
     return ends > live_ends > 0
+
+
+def _is_copy_of(held: str, stored: str) -> bool:
+    """Whether ``held`` is the login ``stored`` or an earlier one of its
+    sign-in: the same refresh token, or the same sign-in date and an access
+    token that ends no later.
+    """
+    if not stored:
+        return False
+    if oauth.credential_fingerprint(held) == oauth.credential_fingerprint(stored):
+        return True
+    dates = [oauth.refresh_token_expiry_ms(c) for c in (held, stored)]
+    ends = [oauth.access_token_expiry_ms(c) for c in (held, stored)]
+    if None in dates + ends:
+        return False
+    return abs(dates[0] - dates[1]) <= _LINEAGE_STAMP_JITTER_MS and ends[0] <= ends[1]
 
 
 class ClaudeAccountSwitcher:
@@ -5459,6 +5476,7 @@ class ClaudeAccountSwitcher:
             self._add_account_locked(
                 slot, alias, identity, current_creds, asked, listed
             )
+            self._bring_file_along(current_creds, claude_credentials_lock)
 
     def _add_account_locked(
         self,
@@ -7027,6 +7045,7 @@ class ClaudeAccountSwitcher:
                                 self._write_account_credentials(
                                     account_num, email, live
                                 )
+                                self._bring_file_along(live)
                         except Exception:
                             self._logger.warning(
                                 "Backup resync after adopting a rotated "
@@ -7507,6 +7526,47 @@ class ClaudeAccountSwitcher:
                 ".credentials.json.", account_num, exc_info=True,
             )
 
+    def _bring_file_along(self, login: str, lock=nullcontext) -> None:
+        """Write ``login``, a live login a slot was just given, over a copy of
+        it in ``.credentials.json``: Claude Code on macOS can sign in and renew
+        in the Keychain alone, and a shell that cannot open it reads the file.
+
+        A copy is of ``login`` or of a login a slot holds, now or before
+        (:func:`_is_copy_of`). Any other may be the only one of a sign-in, and
+        stays. Never raises. The caller holds Claude Code's credential locks,
+        or ``lock`` takes them.
+        """
+
+        def copies():
+            yield login
+            accounts = (self._get_sequence_data() or {}).get("accounts", {})
+            for read in (
+                self._read_account_credentials,
+                self._store._read_previous_backup,
+            ):
+                for num, account in accounts.items():
+                    yield read(num, account.get("email", ""))
+
+        try:
+            with lock():
+                path = get_credentials_path()
+                if not path.exists():
+                    return
+                held = path.read_text(encoding="utf-8")
+                if oauth.extract_oauth_data(held) == oauth.extract_oauth_data(login):
+                    return
+                if any(_is_copy_of(held, stored) for stored in copies()):
+                    self._store._refresh_stale_credentials_file(login)
+                else:
+                    self._logger.debug(
+                        ".credentials.json holds a login no slot has; kept."
+                    )
+        except Exception:
+            self._logger.warning(
+                "Could not bring .credentials.json to the stored login; a shell "
+                "without the Keychain may get an older one.", exc_info=True,
+            )
+
     def _resync_rotated_backup(
         self, account_num: str, email: str, org_uuid: str, creds: str
     ) -> None:
@@ -7643,6 +7703,7 @@ class ClaudeAccountSwitcher:
                 if self._backup_is_ahead(account_num, email, live):
                     return
                 self._write_account_credentials(account_num, email, live)
+                self._bring_file_along(live)
                 self._logger.info(
                     "Resynced account %s's backup to the rotated live "
                     "credential (rotation completed outside a collect pass).",
