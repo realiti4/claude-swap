@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from claude_swap import oauth
 from claude_swap.exceptions import AccountNotFoundError, ConfigError
 from claude_swap.models import AccountPolicy, Platform
 from claude_swap.switcher import ClaudeAccountSwitcher
@@ -290,6 +291,13 @@ class TestSnapshotCarriesPolicy(PolicyStoreBase):
         snapshot = s.accounts_snapshot()
         assert next(a for a in snapshot.accounts if a.number == "1").policy == AccountPolicy()
 
+    def test_snapshot_row_carries_the_access_token_fingerprint(self, temp_home: Path):
+        s = self._fleet(temp_home)
+        row = s.accounts_snapshot(fetch=set()).accounts[1]
+        assert row.access_token_fp == oauth.access_token_fingerprint(
+            json.dumps({"claudeAiOauth": {"accessToken": "sk-2"}})
+        )
+
     def test_json_row_omits_policy_when_unset(self, temp_home: Path):
         """Additive-field convention, exactly as `disabled` uses it.
 
@@ -482,7 +490,7 @@ class TestPolicySurvivesSlotReadd(PolicyStoreBase):
         self._park_with_policy(s, "2")
         self._make_live(temp_home, "account-2@example.test", 2)
 
-        s.add_account(slot=5)
+        s.add_account(slot=5, assume_yes=True)
 
         assert "2" not in (s._get_sequence_data() or {})["accounts"]
         assert s.account_policies()["5"] == AccountPolicy(threshold=85.0, priority=2)

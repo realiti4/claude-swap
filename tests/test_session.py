@@ -838,6 +838,49 @@ class TestBootstrap:
 
         assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
 
+    def test_an_unreadable_stash_stops_the_launch(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch
+    ):
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher, "consume_backup_grant",
+            lambda self, num, email, snap: oauth.RefreshOutcome(
+                None, "stash-unreadable"
+            ),
+        )
+
+        with pytest.raises(SessionError, match="cswap unclaimed --purge ID"):
+            manager.setup_session("2", share=False)
+
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        assert not (session_dir / ".credentials.json").exists()
+
+    def test_a_stashed_login_that_cannot_be_written_back_stops_the_launch(
+        self, manager, seeded_switcher, auth_status_tracks_seed,
+        token_endpoint, monkeypatch,
+    ):
+        """The stored login is spent: its successor is waiting in the stash."""
+        seeded_switcher._store._write_unclaimed_credential(ROTATED_CREDS, {
+            "reason": "consume-gate-persist-failed",
+            "configSlot": ACCOUNT_NUM,
+            "consumedFp": oauth.credential_fingerprint(CREDS),
+            "fingerprint": oauth.credential_fingerprint(ROTATED_CREDS),
+        })
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher, "_write_account_credentials",
+            MagicMock(side_effect=OSError("disk full")),
+        )
+
+        with pytest.raises(SessionError, match="spent"):
+            manager.setup_session("2", share=False)
+
+        assert token_endpoint.posted == []
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        assert not (session_dir / ".credentials.json").exists()
+
     def test_a_session_is_not_seeded_from_the_live_login(
         self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch
     ):
@@ -1146,6 +1189,33 @@ class TestBootstrap:
         assert token_endpoint.posted in ([], [live])
         assert token_endpoint.accepts((session_dir / ".credentials.json").read_text())
 
+    def test_a_refresh_interrupted_while_saving_starts_on_the_set_aside_login(
+        self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint,
+        monkeypatch,
+    ):
+        """Ctrl-C lands while the new login is written to the slot, and the
+        idle profile still holds the used refresh token. The next run takes
+        the set-aside login without posting that token again."""
+        session_dir, _, _ = manager.setup_session("2", share=False)
+        stored = seeded_switcher.read_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        with monkeypatch.context() as m:
+            m.setattr(
+                ClaudeAccountSwitcher, "_write_account_credentials",
+                MagicMock(side_effect=KeyboardInterrupt),
+            )
+            with pytest.raises(KeyboardInterrupt):
+                seeded_switcher.consume_backup_grant(
+                    ACCOUNT_NUM, ACCOUNT_EMAIL, stored
+                )
+        posted = list(token_endpoint.posted)
+
+        manager.setup_session("2", share=False)
+
+        assert token_endpoint.posted == posted
+        assert token_endpoint.accepts((session_dir / ".credentials.json").read_text())
+
     def test_a_dead_stored_login_refuses_instead_of_seeding_the_profile(
         self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint
     ):
@@ -1166,6 +1236,105 @@ class TestBootstrap:
 
         assert not (session_dir / ".credentials.json").exists()
         assert (session_dir / "keep.txt").read_text() == "the profile's own file"
+
+    def test_a_live_profile_is_not_reseeded_over_another_accounts_login(
+        self, manager, seeded_switcher, auth_status_reads_profile, refresh_rotates,
+        monkeypatch,
+    ):
+        """After a /login inside a running session the probe answers that
+        account: the login stays until the session exits."""
+        # The host lookup runs `ps`, which the probe fake would answer.
+        monkeypatch.setattr(
+            session_mod, "session_hosts", lambda s: [SessionHost()] * len(s)
+        )
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        make_live(session_dir)
+        creds = session_dir / ".credentials.json"
+        creds.write_text("the login made in the session")
+        config = session_dir / ".claude.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "oauthAccount": {
+                        "emailAddress": "other@example.com",
+                        "organizationUuid": "other-org",
+                    }
+                }
+            )
+        )
+        before = creds.read_bytes(), config.read_bytes()
+
+        with pytest.raises(
+            SessionError,
+            match=rf"signed in to another account .*\(PID {os.getpid()}\)",
+        ):
+            manager.setup_session("2", share=False)
+
+        assert (creds.read_bytes(), config.read_bytes()) == before
+
+        shutil.rmtree(session_dir / "sessions")  # the session exits
+        manager.setup_session("2", share=False)
+
+        assert creds.read_text() == ROTATED_CREDS
+        assert read_session_identity(session_dir) == (ACCOUNT_EMAIL, ORG_UUID)
+
+    def test_an_unreadable_session_record_keeps_another_accounts_login(
+        self, manager, seeded_switcher, auth_status_reads_profile, refresh_rotates
+    ):
+        """A record that cannot be read is not proof that no session runs, so
+        the login made in the session stays, as with a readable record."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        (session_dir / "sessions").mkdir(parents=True)
+        (session_dir / "sessions" / "4242.json").write_text("{")
+        creds = session_dir / ".credentials.json"
+        creds.write_text("the login made in the session")
+        config = session_dir / ".claude.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "oauthAccount": {
+                        "emailAddress": "other@example.com",
+                        "organizationUuid": "other-org",
+                    }
+                }
+            )
+        )
+        before = creds.read_bytes(), config.read_bytes()
+
+        with pytest.raises(SessionError, match="could not be read"):
+            manager.setup_session("2", share=False)
+
+        assert (creds.read_bytes(), config.read_bytes()) == before
+
+        shutil.rmtree(session_dir / "sessions")  # the record is gone
+        manager.setup_session("2", share=False)
+
+        assert creds.read_text() == ROTATED_CREDS
+        assert read_session_identity(session_dir) == (ACCOUNT_EMAIL, ORG_UUID)
+
+    def test_a_live_profile_on_its_own_account_with_no_login_is_seeded(
+        self, manager, seeded_switcher, auth_status_tracks_seed, refresh_rotates,
+        monkeypatch,
+    ):
+        """A running session does not stop the seed of a profile that names
+        the slot's account and holds no login."""
+        # A refusal would look up the session's host with `ps`.
+        monkeypatch.setattr(
+            session_mod, "session_hosts", lambda s: [SessionHost()] * len(s)
+        )
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        make_live(session_dir)
+        (session_dir / ".claude.json").write_text(CONFIG)
+
+        manager.setup_session("2", share=False)
+
+        assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
 
     def test_new_login_stored_while_a_session_ran_replaces_its_later_refresh(
         self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint
@@ -1218,6 +1387,104 @@ class TestBootstrap:
         merged = json.loads((session_dir / ".claude.json").read_text())
         assert merged["projects"] == {"/some/project": {"history": ["x"]}}
         assert merged["oauthAccount"]["emailAddress"] == ACCOUNT_EMAIL
+
+    @pytest.mark.skipif(
+        sys.platform == "win32" or os.geteuid() == 0,
+        reason="needs POSIX permission semantics (non-root)",
+    )
+    @pytest.mark.parametrize("rename", ["works", "fails"])
+    def test_a_config_that_cannot_be_read_is_kept_before_it_is_replaced(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch,
+        rename,
+    ):
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        config = session_dir / ".claude.json"
+        config.write_text('{"projects": {"/work": {}}}')
+        config.chmod(0)
+        kept = session_dir / ".claude.json.unreadable"
+
+        if rename == "fails":
+            real = os.replace
+
+            def replace(src, dst):
+                if Path(dst) == kept:
+                    raise OSError(30, "Read-only file system")
+                return real(src, dst)
+
+            monkeypatch.setattr(session_mod.os, "replace", replace)
+            with pytest.raises(SessionError, match="Read-only file system"):
+                manager.setup_session("2", share=False)
+            assert not (session_dir / ".credentials.json").exists()
+            untouched = config
+        else:
+            manager.setup_session("2", share=False)
+            assert read_session_identity(session_dir) == (ACCOUNT_EMAIL, ORG_UUID)
+            untouched = kept
+
+        untouched.chmod(0o600)
+        assert untouched.read_text() == '{"projects": {"/work": {}}}'
+
+    @pytest.mark.parametrize(
+        "fault", ["not-json", "unreadable", "undecodable", "list"]
+    )
+    def test_a_config_kept_earlier_is_not_replaced(
+        self, manager, seeded_switcher, auth_status_tracks_seed, caplog, fault,
+    ):
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        earlier = [".claude.json.unreadable", ".claude.json.unreadable.1"]
+        for name in earlier:
+            (session_dir / name).write_text(name)
+        broken = {"undecodable": b"\xff\xfe{}", "list": b"[1]"}.get(fault, b"{broken")
+        config = session_dir / ".claude.json"
+        config.write_bytes(broken)
+        if fault == "unreadable":
+            if sys.platform == "win32" or os.geteuid() == 0:
+                pytest.skip("needs POSIX permission semantics (non-root)")
+            config.chmod(0)
+
+        with caplog.at_level(logging.WARNING, logger="claude-swap"):
+            manager.setup_session("2", share=False)
+
+        for name in earlier:
+            assert (session_dir / name).read_text() == name
+        kept = session_dir / ".claude.json.unreadable.2"
+        kept.chmod(0o600)
+        assert kept.read_bytes() == broken
+        assert str(kept) in caplog.text
+
+    def test_a_broken_config_that_cannot_be_copied_is_not_replaced(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch
+    ):
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        config = session_dir / ".claude.json"
+        config.write_text("{broken")
+        deleted = []
+        monkeypatch.setattr(
+            session_mod, "delete_macos_keychain_entry", deleted.append
+        )
+
+        def refuse(path, data):
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(
+            session_mod, "atomic_write_bytes", refuse, raising=False
+        )
+        with pytest.raises(SessionError, match="move it away, then retry"):
+            manager.setup_session("2", share=False)
+
+        assert config.read_text() == "{broken"
+        assert not (session_dir / ".credentials.json").exists()
+        # A launch that stops here has not dropped the profile's login.
+        assert deleted == []
 
 
 # ---------------------------------------------------------------------------
