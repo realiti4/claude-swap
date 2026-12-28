@@ -6538,7 +6538,7 @@ class TestAConsumedGrantIsNotSpentOnAProfileThatWonBootstrap:
 
     def test_a_login_the_keychain_will_not_delete_is_not_read_as_this_accounts(
         self, manager, seeded_switcher, refresh_rotates, block_real_keychain,
-        monkeypatch,
+        monkeypatch, caplog,
     ):
         session_dir = session_dir_for(
             seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
@@ -6589,6 +6589,7 @@ class TestAConsumedGrantIsNotSpentOnAProfileThatWonBootstrap:
         seeded_switcher._write_json(seeded_switcher.sequence_file, data)
         seeded_switcher.add_account_from_token("sk-ant-oat01-new", email=ACCOUNT_EMAIL)
 
+        assert "Keychain item could not be deleted" in caplog.text
         assert "sk-ant-oat01-new" in seeded_switcher.read_account_credentials(
             ACCOUNT_NUM, ACCOUNT_EMAIL
         )

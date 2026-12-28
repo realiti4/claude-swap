@@ -3994,10 +3994,20 @@ class ClaudeAccountSwitcher:
             return
         item_gone = delete_macos_keychain_entry(session_dir)
         (session_dir / ".credentials.json").unlink(missing_ok=True)
-        if item_gone:
-            clear_session_stale(session_dir)
-        else:
-            mark_session_stale(session_dir)
+        if not item_gone:
+            marked = mark_session_stale(session_dir)
+            self._logger.log(
+                logging.WARNING if marked else logging.ERROR,
+                "Account %s's session Keychain item could not be deleted and "
+                "its profile %s.",
+                account_num,
+                "is marked stale"
+                if marked
+                else "could not be marked stale; it may keep serving the "
+                "superseded generation",
+            )
+            return
+        clear_session_stale(session_dir)
         self._logger.info(
             f"Invalidated session credentials for account {account_num}"
         )
