@@ -150,10 +150,9 @@ SHARE_MANIFEST = ".cswap-shared.json"
 # session, not a duplicate.
 QUARANTINE_DIRNAME = "history-conflicts"
 
-# Deferred-invalidation marker: the backup moved to a login the profile does
-# not hold while a session was live (we never pull credentials out from under
-# a running claude), so the profile must be re-bootstrapped on the next
-# non-live `cswap run` even if it still passes the local reuse check.
+# Deferred-invalidation marker: the profile may still hold a superseded login,
+# so it must be re-bootstrapped on the next non-live `cswap run` even if it
+# still passes the local reuse check.
 STALE_MARKER = ".cswap-stale-credentials"
 
 # The user-scope MCP key mirrored from the default profile's .claude.json.
@@ -195,7 +194,7 @@ _STAGED_CLEANUP_LOCK_TIMEOUT = 5.0
 def stale_marker_for(session_dir: Path) -> Path:
     """Where a profile's stale marker is WRITTEN: a SIBLING of the profile dir.
 
-    Not a child. One of the two writers is the fallback for a session-dir
+    Not a child. One of the writers is the fallback for a session-dir
     invalidation that just failed, and the faults it exists for — EACCES on
     the session dir, a read-only mount — are faults on that same directory.
     A child marker therefore asks the very directory that denied the unlink
@@ -228,17 +227,16 @@ def clear_session_stale(session_dir: Path) -> bool:
 
     Both are unlinked under their own ``try/except OSError``, not just
     ``missing_ok=True``: that only covers ENOENT, not EACCES/EROFS, and a
-    caller that just tolerated a denied dir (``_delete_session_profile``'s
-    ``rmtree(ignore_errors=True)``) runs into the same denial again here --
-    on the sibling location (``stale_marker_for``, a denied PARENT) as much
-    as the legacy CHILD location. Each unlink still runs first, so the
-    happy-path removal is unaffected.
+    caller that just tolerated a denied dir (``rmtree(ignore_errors=True)``)
+    runs into the same denial again here -- on the sibling location
+    (``stale_marker_for``, a denied PARENT) as much as the legacy CHILD
+    location. Each unlink still runs first, so the happy-path removal is
+    unaffected.
 
     Returns whether every marker is gone, the way ``mark_session_stale``
     reports its own landing. Tolerating the fault is right; reporting a
-    removal that did not happen is not -- the caller logs the profile as
-    removed while a marker survives, and the next run's stale arm re-fires
-    on it forever, POSTing a refresh grant each time.
+    removal that did not happen is not -- while a marker survives, each run
+    takes the stale arm again, POSTing a refresh grant each time.
     """
     cleared = True
     for marker in (stale_marker_for(session_dir), session_dir / STALE_MARKER):
@@ -250,7 +248,8 @@ def clear_session_stale(session_dir: Path) -> bool:
 
 
 def mark_session_stale(session_dir: Path) -> bool:
-    """Flag a live session profile for re-bootstrap once it exits.
+    """Flag a profile that may still hold a superseded login for re-bootstrap;
+    a live one is re-bootstrapped once it exits.
 
     Returns whether the marker landed. It can still fail — a read-only mount
     denies the sibling as surely as the child — and the caller that reaches
@@ -1327,9 +1326,9 @@ class SessionManager:
         self._ensure_not_api_key(account_num, email)
         session_dir = session_dir_for(self.switcher.backup_dir, account_num, email)
 
-        # Deferred invalidation: backup credentials changed while this profile
-        # was live, so its credentials are presumed stale even if they still
-        # pass the local reuse check. Honored only when no session is live —
+        # Deferred invalidation: this profile may still hold a superseded login,
+        # so it is presumed stale even if it still passes the local reuse check.
+        # Honored only when no session is live:
         # a second `cswap run` joining a live session must not invalidate
         # under the running claude (the marker survives for later).
         stale = is_session_stale(session_dir) and profile_is_quiescent(session_dir)
