@@ -314,13 +314,15 @@ def rank_switch_candidates(
         ordered = [n for n in candidates if accounts[n].kind == "api_key"]
     if ordered:
         return ordered, ""
+    # These two move an account that is below its line, so with no one better it stays.
+    if trigger in ("consume-first", "priority"):
+        return [], STAYING
     if trigger == "active-stale":
         return [], "no candidate qualifies on the last readings"
     return [], "no candidate qualifies"
 
 
 __all__ = [
-    "STAYING",
     "ActionResult",
     "SnapshotSource",
     "format_age",

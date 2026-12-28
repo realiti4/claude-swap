@@ -2447,9 +2447,9 @@ class TestAutoScreen:
             return app.screen.query_one("#candidates", Static).render().plain.split("\n")
 
     @staticmethod
-    def _weekly(pct5: float, days: float) -> UsageEntry:
+    def _weekly(pct5: float, days: float, pct7: float = 10.0) -> UsageEntry:
         """A reading whose weekly window resets ``days`` ahead."""
-        entry = make_entry(pct5, 10.0)
+        entry = make_entry(pct5, pct7)
         entry.last_good["seven_day"]["resets_at"] = _iso_in(days * 86400)
         return entry
 
@@ -2473,23 +2473,26 @@ class TestAutoScreen:
         assert lines[3] == "   4  user4@example.com  5h 100% used"
 
     @pytest.mark.parametrize(
-        ("strategy", "order"), [("best", (3, 2)), ("weekly-first", (2, 3))]
+        "strategy",
+        ["best", "weekly-first", "consume-first", "priority-consume-first"],
     )
     async def test_candidates_below_the_line_say_the_engine_stays(
-        self, tmp_path, fake_engine, strategy, order
+        self, tmp_path, fake_engine, strategy
     ):
         lines = await self._panel(
             tmp_path, strategy,
             [
-                make_account(1, active=True, entry=self._weekly(20.0, 3)),
-                make_account(2, entry=self._weekly(60.0, 1)),
-                make_account(3, entry=self._weekly(10.0, 5), disabled=True),
+                make_account(1, active=True, entry=self._weekly(20.0, 2)),
+                make_account(2, entry=self._weekly(60.0, 3)),
+                make_account(3, entry=self._weekly(10.0, 0.5, 100.0)),  # spent
+                make_account(4, entry=self._weekly(10.0, 1), disabled=True),
             ],
         )
 
         assert lines[1] == "  active account below its line: staying"
+        # By headroom, however soon a weekly window resets.
         assert [line.split()[1] for line in lines[2:]] == [
-            f"user{n}@example.com" for n in order
+            f"user{n}@example.com" for n in (4, 2, 3)
         ]
 
     @pytest.mark.parametrize(

@@ -30,7 +30,6 @@ from claude_swap import oauth
 from claude_swap.autoswitch import (
     AutoSwitchEngine,
     AutoSwitchEvent,
-    _seven_day_reset_ts,
     pct_label,
 )
 from claude_swap.lines import binding_window
@@ -338,8 +337,7 @@ class AutoScreen(Screen):
         self, snap: AccountsSnapshot, active_number: str | None
     ) -> Text:
         """The accounts the engine would switch to, in its own order, then the
-        other switchable ones by headroom against their own switch lines (all
-        by soonest weekly reset while a weekly-first tick is staying)."""
+        other switchable ones by headroom against their own switch lines."""
         # The rows' figures read the same window set and lines as the engine:
         # autoswitch.model, each account's own line (its policy threshold, else
         # the session threshold, `_settings` being what `_set_threshold`
@@ -353,9 +351,8 @@ class AutoScreen(Screen):
             acc for acc in snap.accounts
             if acc.number != active_number and acc.switchable
         ]
-        now = time.time()
         ordered, note = data.rank_switch_candidates(
-            snap, settings, now, active_number,
+            snap, settings, time.time(), active_number,
             state=data.read_engine_state(self.app.switcher.backup_dir),
         )
         ranked: list[tuple[float, str]] = []  # (sort key: -policy headroom, number)
@@ -407,17 +404,14 @@ class AutoScreen(Screen):
             text.append("\n  no other switchable accounts", style=palette.muted)
             return text
         place = {number: i for i, number in enumerate(ordered)}
-
-        def position(row: tuple[float, str]) -> tuple:
-            headroom_key, number = row
-            if note == data.STAYING and settings.strategy == "weekly-first":
-                reset = _seven_day_reset_ts(lines[number][0].usage.last_good, now)
-                return (reset or float("inf"), headroom_key, number)
-            return (place.get(number, len(place)), headroom_key, number)
-
         if note:
             text.append(f"\n  {note}", style=palette.muted)
-        order = [lines[number] for _key, number in sorted(ranked, key=position)]
+        order = [
+            lines[number]
+            for _key, number in sorted(
+                ranked, key=lambda row: (place.get(row[1], len(place)), *row)
+            )
+        ]
         # The box has no width before its first layout; its CSS padding is 2 a side.
         budget = self.query_one("#candidates", Static).size.width or self.app.size.width - 4
         for row in fit_login(
