@@ -9,10 +9,10 @@ and these tests pin their contract:
 - ``_kc_read_backup`` honours ``_keychain_disabled_until``: no spawn inside the
   cooldown, pinned file mode exempt, the cache consulted first;
 - ``cached=True`` reads are served from a per-slot cache (TTL, longer while no
-  keychain file has changed; dropped after own writes/deletes and on any ``sequence.json`` change; failures never
-  cached; a fill that raced a drop is discarded) and only display/eligibility
-  sites opt in — in particular the strike scan re-reads fresh before it can
-  heal a quarantine.
+  keychain file has changed, up to a ceiling; dropped after own writes/deletes
+  and on any ``sequence.json`` change; failures never cached; a fill that raced
+  a drop is discarded) and only display/eligibility sites opt in — in
+  particular the strike scan re-reads fresh before it can heal a quarantine.
 """
 
 from __future__ import annotations
@@ -383,19 +383,27 @@ class TestBackupReadCacheKeychainStamp:
     def _read(self, s: ClaudeAccountSwitcher) -> str:
         return s._store._read_account_credentials("2", _email(2), cached=True)
 
-    def test_unchanged_files_serve_and_a_changed_one_is_read_again(
+    def _touch(self, path: Path) -> None:
+        """Move the mtime alone: same inode, same number of bytes."""
+        later = path.stat().st_mtime_ns + 10**9
+        os.utime(path, ns=(later, later))
+
+    def test_an_entry_ends_at_ten_minutes_or_when_a_file_moves(
         self, temp_home: Path, block_real_keychain, keychain: _Keychain,
-        keychain_file: Path,
+        keychain_file: Path, monkeypatch
     ):
         s = _switcher(temp_home, block_real_keychain, 2)
-        assert [self._read(s), self._read(s)] == [_cred("backup2")] * 2
-        assert keychain.backup_calls(2) == 1
+        start = time.monotonic()
+        for age, calls in ((0, 1), (599, 1), (600, 2)):
+            monkeypatch.setattr(time, "monotonic", lambda: start + age)
+            assert self._read(s) == _cred("backup2")
+            assert keychain.backup_calls(2) == calls
 
         # Another process writes the item: the keychain file moves.
         block_real_keychain.data[_backup_key(2)] = _cred("B")
-        keychain_file.write_bytes(b"made up, rewritten")
+        self._touch(keychain_file)
         assert self._read(s) == _cred("B")
-        assert keychain.backup_calls(2) == 2
+        assert keychain.backup_calls(2) == 3
 
     def test_a_changed_file_does_not_cut_the_ttl_short(
         self, temp_home: Path, block_real_keychain, keychain: _Keychain,
@@ -404,42 +412,45 @@ class TestBackupReadCacheKeychainStamp:
         monkeypatch.setattr("claude_swap.credentials.BACKUP_READ_CACHE_TTL_S", 60.0)
         s = _switcher(temp_home, block_real_keychain, 2)
         self._read(s)
-        keychain_file.write_bytes(b"made up, rewritten")
+        self._touch(keychain_file)
         self._read(s)
         assert keychain.backup_calls(2) == 1
 
-    def test_without_a_keychain_file_the_ttl_alone_applies(
-        self, temp_home: Path, block_real_keychain, keychain: _Keychain
-    ):
-        s = _switcher(temp_home, block_real_keychain, 2)
-        self._read(s)
-        self._read(s)
-        assert keychain.backup_calls(2) == 2
-
-    def test_a_failed_keychain_operation_stops_the_entry_outliving_the_ttl(
+    def test_a_failure_ends_the_entry_even_after_a_later_success(
         self, temp_home: Path, block_real_keychain, keychain: _Keychain,
         keychain_file: Path,
     ):
         """A Keychain that locks leaves its files unchanged."""
         s = _switcher(temp_home, block_real_keychain, 2)
         self._read(s)
-        keychain.fail = lambda *_: True
-        s._store._read_active_credentials()
+        keychain.fail = lambda service, _a: service == SECURITY_SERVICE
+        s._store._read_account_credentials_ex("2", _email(2))
+        s._store._keychain_disabled_until = time.monotonic() - 1
+        assert s._store._read_active_credentials().keychain_unavailable is False
         assert s._store._read_account_credentials_ex(
             "2", _email(2), cached=True
         ) == ("", True)
 
-    def test_a_write_during_the_read_is_not_served_past_the_ttl(
+    @pytest.mark.parametrize("during", ["write", "failure"])
+    def test_what_lands_during_the_read_is_not_served_past_the_ttl(
         self, temp_home: Path, block_real_keychain, keychain: _Keychain,
-        keychain_file: Path, monkeypatch
+        keychain_file: Path, monkeypatch, during: str
     ):
         s = _switcher(temp_home, block_real_keychain, 2)
         inner = macos_keychain.get_password
 
+        def locked():
+            raise KeychainError("locked (simulated)")
+
         def overtaken(service, account):
             value = inner(service, account)
             block_real_keychain.data[_backup_key(2)] = _cred("B")
-            keychain_file.write_bytes(b"made up, rewritten")
+            if during == "write":
+                self._touch(keychain_file)
+            else:  # another thread's operation fails meanwhile
+                with pytest.raises(KeychainError):
+                    s._store._kc_call(locked)
+                s._store._keychain_disabled_until = 0.0
             return value
 
         monkeypatch.setattr(macos_keychain, "get_password", overtaken)

@@ -172,9 +172,12 @@ KEYCHAIN_RECHECK_COOLDOWN_S = 60.0
 # floor (poll_policy.SERVE_TTL_S, 180 s), so a slot's next fetch always
 # re-reads after a rotation that happened inside another process's fetch —
 # and the consume gate re-reads under its lock regardless. Bounds the
-# display's lag behind an external rotation to a minute: an older entry is
-# served only while no keychain file has changed.
+# display's lag behind an external rotation that changes a keychain file to a
+# minute: an older entry is served only while none has changed.
 BACKUP_READ_CACHE_TTL_S = 60.0
+# No entry is older than this, changed files or not: a keychain kept outside
+# ~/Library/Keychains moves no stamp.
+BACKUP_READ_CACHE_MAX_AGE_S = 600.0
 
 
 class KeychainBackedOff(macos_keychain.KeychainError):
@@ -438,6 +441,9 @@ class CredentialStore:
         # which _pin_file_mode sets deliberately: a routing choice must not
         # erase an observation. See _keychain_unreadable.
         self._keychain_op_failed: bool = False
+        # How many ops have failed. Never reset, so a later success cannot
+        # revive a cached backup read that is past its TTL.
+        self._keychain_failures: int = 0
         # Set by the ACTIVE OAuth read when THAT read could not reach the
         # Keychain. Per-item, not per-process: `_kc_call` clears
         # `_keychain_op_failed` on any success, and a backup read for an idle
@@ -466,12 +472,12 @@ class CredentialStore:
         self._last_active_credentials_backend: str | None = None
         # Per-slot cache for DISPLAY reads of backup Keychain items (see
         # `_kc_read_backup`): (num, email) -> (value or "", monotonic read_at,
-        # keychain stamp from before the read).
+        # (keychain stamp, failure count) from before the read).
         # The lock guards dict and epoch; the epoch voids fills that raced a
         # drop; the generation is sequence.json's (inode, mtime_ns, size) the
         # entries were read under.
         self._backup_read_cache: dict[
-            tuple[str, str], tuple[str, float, tuple | None]
+            tuple[str, str], tuple[str, float, tuple[tuple | None, int]]
         ] = {}
         self._backup_read_cache_lock = threading.Lock()
         self._backup_read_cache_epoch = 0
@@ -503,6 +509,7 @@ class CredentialStore:
             # observation, and an observation cannot be undone by a later
             # choice. See `_keychain_unreadable`.
             self._keychain_op_failed = True
+            self._keychain_failures += 1
             self._keychain_usable_cache = False
             # Monotonic so a wall-clock jump can't expire the cooldown early/late.
             self._keychain_disabled_until = (
@@ -1353,9 +1360,10 @@ class CredentialStore:
         bounded burst, not exactly one probe.
 
         ``cached=True`` serves the value from a per-slot cache for
-        ``BACKUP_READ_CACHE_TTL_S``, and past that while no keychain file has
-        changed (``keychain_stamp``) and the last Keychain operation did not
-        fail (a lock leaves the files as they were). For DISPLAY and ELIGIBILITY
+        ``BACKUP_READ_CACHE_TTL_S``, and past that, up to
+        ``BACKUP_READ_CACHE_MAX_AGE_S``, while no keychain file has changed
+        (``keychain_stamp``) and no Keychain operation has failed since the read
+        (a lock leaves the files as they were). For DISPLAY and ELIGIBILITY
         reads only: sentinels, the snapshot's ``switchable`` flag, token-status
         lines. Anything whose bytes are POSTed, written, activated or compared to
         decide a write reads fresh (the default): the consume gate, the switch
@@ -1364,16 +1372,17 @@ class CredentialStore:
         ``""``); a failure is never cached — the cooldown is what stops
         re-probing it. Dropped after every own write/delete of a backup item
         and whenever ``sequence.json`` changes (any process). A rotation
-        another process performs without touching the registry is seen once
-        the entry is past the TTL; staleness until then only lags the display:
-        the fetch path re-reads (``_consume_backup_grant_locked`` adopts a
-        moved generation rather than consuming a stale snapshot).
+        another process performs without touching the registry is seen past
+        the TTL if it changed a keychain file, and at the maximum age if not;
+        staleness until then only lags the display: the fetch path re-reads
+        (``_consume_backup_grant_locked`` adopts a moved generation rather than
+        consuming a stale snapshot).
         """
         key = (str(account_num), email)
         if cached:
             generation = self._registry_generation()
-            # Before the read, so a write landing during it is not missed.
-            stamp = macos_keychain.keychain_stamp()
+            # Before the read, so a write or failure during it is not missed.
+            mark = (macos_keychain.keychain_stamp(), self._keychain_failures)
             now = time.monotonic()
             with self._backup_read_cache_lock:
                 if generation != self._backup_read_cache_gen:
@@ -1384,11 +1393,12 @@ class CredentialStore:
                     self._backup_read_cache_gen = generation
                 hit = self._backup_read_cache.get(key)
                 if hit is not None:
-                    value, read_at, read_stamp = hit
-                    if now - read_at < BACKUP_READ_CACHE_TTL_S or (
-                        stamp is not None
-                        and stamp == read_stamp
-                        and not self._keychain_op_failed
+                    value, read_at, read_mark = hit
+                    age = now - read_at
+                    if age < BACKUP_READ_CACHE_TTL_S or (
+                        age < BACKUP_READ_CACHE_MAX_AGE_S
+                        and mark[0] is not None
+                        and mark == read_mark
                     ):
                         return value
                 epoch = self._backup_read_cache_epoch
@@ -1415,7 +1425,7 @@ class CredentialStore:
             with self._backup_read_cache_lock:
                 # Store only if nothing was dropped while `security` ran.
                 if epoch == self._backup_read_cache_epoch:
-                    self._backup_read_cache[key] = (value, now, stamp)
+                    self._backup_read_cache[key] = (value, now, mark)
         return value
 
     def _kc_write_backup(self, account_num: str, email: str, credentials: str) -> None:
