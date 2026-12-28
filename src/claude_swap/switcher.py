@@ -4797,8 +4797,14 @@ class ClaudeAccountSwitcher:
         ]
         if len(holders) == 1:
             return holders[0], active
+        # A caller with ``login`` is the refresh gate, which must not post the
+        # live account's grant: another slot's backup that cannot be read does
+        # not unname a slot for it.
+        collides = login is None
         if pinned or pin.has_run(self):
-            stamped = self._login_stamp_slot(live, data, cached=cached)
+            stamped = self._login_stamp_slot(
+                live, data, cached=cached, unreadable_collides=collides
+            )
             if pinned or stamped is not None:
                 return stamped, active
             # A cleared pin's ids stay on a login: they rule out, never name.
@@ -4809,7 +4815,8 @@ class ClaudeAccountSwitcher:
         elif not ids and not holders:
             # The labelled slot is the answer below either way.
             named = self._login_stamp_slot(
-                live, data, cached=cached, skip=label_slot, strict=True
+                live, data, cached=cached, skip=label_slot, strict=True,
+                unreadable_collides=collides,
             )
             if named is not None:
                 return named, active
@@ -10407,6 +10414,7 @@ class ClaudeAccountSwitcher:
         cached: bool,
         skip: str | None = None,
         strict: bool = False,
+        unreadable_collides: bool = True,
     ) -> str | None:
         """The one slot whose stored login has the live login's sign-in stamp,
         or its access token when neither has a refresh token.
@@ -10415,6 +10423,7 @@ class ClaudeAccountSwitcher:
         newer generation of the slot's, and :meth:`_confirmed_foreign` must
         not rule the slot out. ``skip`` is left out of the stamp scan: never
         the answer, though a stamp it shares still rules the answer out.
+        ``unreadable_collides`` is :meth:`_live_is_own_newer_generation`'s.
         """
         held = oauth.extract_oauth_data(login) or {}
         if strict:
@@ -10444,7 +10453,8 @@ class ClaudeAccountSwitcher:
                 continue
             email = acct.get("email", "")
             if self._live_is_own_newer_generation(
-                num, live, reads[num][0], data, reads=reads
+                num, live, reads[num][0], data, reads=reads,
+                unreadable_collides=unreadable_collides,
             ) and not (
                 strict and self._confirmed_foreign(num, email, fingerprint)
             ):
@@ -10459,6 +10469,7 @@ class ClaudeAccountSwitcher:
         data: dict,
         *,
         reads: dict[str, tuple[str, bool]] | None = None,
+        unreadable_collides: bool = True,
     ) -> bool:
         """Whether the stamps show the live login to be this slot's newer
         generation. It reads bytes only, for when no identity lookup answered
@@ -10468,9 +10479,11 @@ class ClaudeAccountSwitcher:
         A refresh does not move ``refreshTokenExpiresAt``, so a live value
         within ``_LINEAGE_STAMP_JITTER_MS`` of the slot's backup marks the
         same login, and a later access-token ``expiresAt`` the newer
-        generation. No other slot's backup may sit within that jitter too.
-        A login stamp that cannot be compared refuses, and so does a live
-        login without both an access token and a refresh token.
+        generation. No other slot's backup may sit within that jitter too,
+        and one that cannot be read counts as doing so unless
+        ``unreadable_collides`` is False. A login stamp that cannot be
+        compared refuses, and so does a live login without both an access
+        token and a refresh token.
         """
         if not backup or not live_oauth:
             return False
@@ -10498,7 +10511,7 @@ class ClaudeAccountSwitcher:
                 reads[num] if reads is not None
                 else self._read_account_credentials_ex(num, acct.get("email", ""))
             )
-            if unreadable:
+            if unreadable and unreadable_collides:
                 # Cannot verify counts as a collision, not as an empty slot.
                 return False
             if not other_backup:

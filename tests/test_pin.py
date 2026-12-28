@@ -742,6 +742,28 @@ def test_under_a_pin_the_live_accounts_stored_grant_is_not_refreshed(
     assert result.error == (None if posts else "live-store-current")
 
 
+@pytest.mark.parametrize("pinned", [True, False], ids=["pinned", "never-pinned"])
+def test_an_unreadable_sibling_does_not_unname_the_live_accounts_slot(
+    machine, usage, monkeypatch, pinned
+):
+    """The config names B over A's renewed login."""
+    if not pinned:
+        shutil.rmtree(machine.s.backup_dir / "pin-proxy")
+    usage.return_value = oauth.RefreshOutcome(login("a", 3, stamp="a"), None)
+    machine.stamp_backups()
+    machine.s._write_credentials(login("a", 2, stamp="a"))
+    read = machine.s._read_account_credentials_ex
+    monkeypatch.setattr(
+        machine.s, "_read_account_credentials_ex",
+        lambda num, *a, **k: ("", True) if num == "3" else read(num, *a, **k))
+
+    result = machine.s.consume_backup_grant(
+        "1", "a@example.com", login("a", stamp="a"))
+
+    usage.assert_not_called()
+    assert result.error == "live-store-current"
+
+
 def test_a_relabelled_config_does_not_post_the_live_accounts_grant(
     temp_home, usage, monkeypatch
 ):
