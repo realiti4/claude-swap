@@ -1,14 +1,22 @@
 """``claude_swap.spawn``: the no-fork spawn path on macOS (issue #517)."""
 
+import contextlib
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-from claude_swap import macos_keychain, process_detection, spawn
+from claude_swap import (
+    desktop,
+    macos_keychain,
+    process_detection,
+    session,
+    spawn,
+)
 
 ARGV = ["ps", "-o", "pid=", "-p", "1234"]
 DARWIN = sys.platform == "darwin"
@@ -126,6 +134,25 @@ class TestDecision:
         assert recorder == [(ARGV, {"capture_output": True})]
 
 
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM], ids=["sigint", "sigterm"])
+def test_a_helper_killed_by_sigint_or_sigterm_is_run_once_more_only_when_asked(
+    monkeypatch, sig
+):
+    calls = []
+    codes = iter([-sig, -sig, 0])
+
+    def fake(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return subprocess.CompletedProcess(cmd, next(codes), "", "")
+
+    monkeypatch.setattr(spawn.subprocess, "run", fake)
+    assert spawn.run(ARGV, capture_output=True).returncode == -sig
+    assert len(calls) == 1
+    assert spawn.run(ARGV, rerun_if_signalled=True, capture_output=True).returncode == 0
+    assert len(calls) == 3 and calls[1] == calls[2]
+    assert not any("rerun_if_signalled" in kwargs for _, kwargs in calls)
+
+
 # ---------------------------------------------------------------------------
 # the descriptor gate
 # ---------------------------------------------------------------------------
@@ -223,6 +250,55 @@ class TestCallSites:
             ["/usr/bin/security", "add-generic-password"],
             ["/usr/bin/security", "delete-generic-password"],
         ]
+
+    @pytest.mark.no_keychain_fake
+    @pytest.mark.parametrize(
+        "call, runs",
+        [
+            (lambda _: process_detection._ps(1234, "lstart"), 2),
+            (lambda _: macos_keychain.get_password("svc", "acct"), 2),
+            (lambda _: macos_keychain.item_exists("svc", "acct"), 2),
+            (lambda _: macos_keychain.set_password("svc", "acct", "value"), 2),
+            (
+                lambda _: macos_keychain.set_password(
+                    "svc", "acct", "v" * macos_keychain.SECURITY_STDIN_LINE_LIMIT
+                ),
+                2,
+            ),
+            (lambda _: macos_keychain.delete_password("svc", "acct"), 2),
+            (
+                lambda tmp: session.SessionManager._session_validity(
+                    None, tmp, "a@example.com", ""
+                ),
+                1,
+            ),
+            (lambda tmp: desktop._start_mac(tmp), 1),
+        ],
+        ids=[
+            "ps",
+            "get",
+            "exists",
+            "set-stdin",
+            "set-argv",
+            "delete",
+            "auth-status",
+            "open",
+        ],
+    )
+    def test_only_the_calls_a_switch_needs_are_run_again(
+        self, monkeypatch, tmp_path, call, runs
+    ):
+        calls = []
+
+        def killed(cmd, **kwargs):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, -signal.SIGTERM, "", "")
+
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setattr(spawn.subprocess, "run", killed)
+        with contextlib.suppress(macos_keychain.KeychainError, desktop.DesktopError):
+            call(tmp_path)
+        assert len(calls) == runs
 
 
 # ---------------------------------------------------------------------------
