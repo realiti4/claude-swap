@@ -1445,6 +1445,12 @@ class SessionManager:
                     "unclaimed --purge ID` removes one and drops the login "
                     "saved in it. One purge is enough to clear a damaged list."
                 )
+            if outcome.error == "stash-write-failed":
+                raise SessionError(
+                    f"Account-{account_num}: the stored login is spent, and "
+                    "the refreshed one could not be written back. Fix the "
+                    "storage failure, then retry."
+                )
             if outcome.error is not None:
                 warning(
                     f"Could not refresh the token for Account-{account_num}; "

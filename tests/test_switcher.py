@@ -27,6 +27,7 @@ from claude_swap.exceptions import (
     ClaudeSwitchError,
     ConfigError,
     CredentialReadError,
+    CredentialWriteError,
     LockError,
     SessionError,
     SwitchError,
@@ -16174,6 +16175,196 @@ class TestConsumeGate:
             "resurrected the slot's stored credential from the profile"
         )
 
+    _AHEAD = json.dumps({
+        "claudeAiOauth": {
+            "accessToken": "sk-prof", "refreshToken": "rt-prof",
+            "expiresAt": 5000,
+        }
+    })
+
+    def _profile_holding(self, s, creds: str):
+        from claude_swap.session import session_dir_for
+        sdir = session_dir_for(s.backup_dir, "1", "test@example.com")
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / ".credentials.json").write_text(creds)
+        return sdir
+
+    def _gate_once(self, s, post=None):
+        """One gate pass whose POST spends ``_OLD``'s grant; ``post`` runs
+        once the server has answered."""
+        def refresh(credentials, **kw):
+            if post:
+                post()
+            return oauth.RefreshOutcome(self._NEW, None)
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   side_effect=refresh), \
+             patch.object(s, "_live_session_pids", return_value=[]):
+            return s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+    @pytest.mark.parametrize(
+        "at", ["slot-write", "slot-lock", "stash-after-a-failed-write"]
+    )
+    def test_an_interrupted_save_sets_the_login_aside(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch, at: str,
+    ):
+        from claude_swap.session import is_session_stale
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        sdir = self._profile_holding(s, self._OLD)
+        interrupt = KeyboardInterrupt(at)
+        real_stash = s._store._write_unclaimed_credential
+        stashes = []
+
+        def interrupted_first_stash(*args):
+            stashes.append(args)
+            if len(stashes) == 1:
+                raise interrupt
+            return real_stash(*args)
+
+        def arm():
+            if at == "slot-write":
+                monkeypatch.setattr(s, "_write_account_credentials",
+                                    MagicMock(side_effect=interrupt))
+            elif at == "slot-lock":
+                lock = MagicMock()
+                lock.return_value.__enter__.side_effect = interrupt
+                monkeypatch.setattr("claude_swap.switcher.FileLock", lock)
+            else:
+                monkeypatch.setattr(s, "_write_account_credentials",
+                                    MagicMock(side_effect=OSError("disk full")))
+                monkeypatch.setattr(s._store, "_write_unclaimed_credential",
+                                    interrupted_first_stash)
+
+        with pytest.raises(KeyboardInterrupt) as raised:
+            self._gate_once(s, arm)
+
+        assert raised.value is interrupt
+        (entry,) = s.list_unclaimed_credentials().values()
+        assert entry["reason"] == "consume-gate-interrupted"
+        assert entry["consumedFp"] == oauth.credential_fingerprint(self._OLD)
+        assert is_session_stale(sdir), "the profile holds the spent grant"
+
+    @pytest.mark.parametrize(
+        "second", [KeyboardInterrupt("second"), OSError("disk full")],
+        ids=["second-ctrl-c", "failed-write"],
+    )
+    def test_the_first_interrupt_survives_a_stash_that_does_not_land(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch, caplog,
+        second: BaseException,
+    ):
+        from claude_swap.session import is_session_stale
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        sdir = self._profile_holding(s, self._OLD)
+        first = KeyboardInterrupt("first")
+
+        def arm():
+            monkeypatch.setattr(s, "_write_account_credentials",
+                                MagicMock(side_effect=first))
+            monkeypatch.setattr(s._store, "_write_unclaimed_credential",
+                                MagicMock(side_effect=second))
+
+        with pytest.raises(KeyboardInterrupt) as raised:
+            self._gate_once(s, arm)
+
+        assert raised.value is first
+        assert "could not be stashed" in caplog.text
+        assert is_session_stale(sdir)
+
+    def test_a_normal_refresh_writes_no_unclaimed_file(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        stash = MagicMock()
+        monkeypatch.setattr(s._store, "_write_unclaimed_credential", stash)
+
+        out = self._gate_once(s)
+
+        assert out.error is None
+        stash.assert_not_called()
+
+    @pytest.mark.parametrize("profile", [_AHEAD, _OLD], ids=["resynced", "level"])
+    def test_a_profile_holding_the_spent_grant_is_not_left_reusable(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
+        profile: str,
+    ):
+        """The gate POSTs the grant a quiescent profile holds when the profile
+        is ahead of the backup (the resync copies it in first) AND when it is
+        level with it already (a plain bootstrap, or an adopt). #638 keeps a
+        profile that a write leaves level with the backup, so only the gate
+        can say that grant was spent: when the persist after the
+        POST fails, a profile left unmarked passes `setup_session`'s reuse
+        check (checked before the gate that would adopt the stash) and
+        launches claude on the spent refresh token."""
+        from claude_swap.session import is_session_stale
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        sdir = self._profile_holding(s, profile)
+
+        def arm():
+            monkeypatch.setattr(s, "_write_account_credentials",
+                                MagicMock(side_effect=OSError("disk full")))
+
+        out = self._gate_once(s, arm)
+
+        assert out.error == "transient" and out.credentials == self._NEW
+        assert s.list_unclaimed_credentials(), "successor must be stashed"
+        assert is_session_stale(sdir), (
+            "the profile's refresh token was spent by the POST, and "
+            "nothing keeps `cswap run` from reusing it"
+        )
+
+    @pytest.mark.parametrize("mark, interrupted", [
+        (MagicMock(return_value=False), False),
+        (MagicMock(side_effect=OSError("read-only")), False),
+        (MagicMock(side_effect=OSError("read-only")), True),
+    ], ids=["not-written", "raises", "raises-during-an-interrupt"])
+    def test_a_mark_that_cannot_be_written_is_logged(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch, caplog,
+        mark: MagicMock, interrupted: bool,
+    ):
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        self._profile_holding(s, self._OLD)
+        monkeypatch.setattr("claude_swap.session.mark_session_stale", mark)
+        fault = KeyboardInterrupt() if interrupted else OSError("disk full")
+
+        def arm():
+            monkeypatch.setattr(s, "_write_account_credentials",
+                                MagicMock(side_effect=fault))
+
+        if interrupted:
+            with pytest.raises(KeyboardInterrupt) as raised:
+                self._gate_once(s, arm)
+            assert raised.value is fault
+        else:
+            assert self._gate_once(s, arm).stashed
+
+        assert "could not be marked stale" in caplog.text
+
+    def test_a_swap_that_cannot_save_a_set_aside_login_says_nothing_changed(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        s._write_account_credentials("2", "account2@example.com", self._NEW)
+        s._store._write_unclaimed_credential(self._NEW, {
+            "reason": "consume-gate-persist-failed",
+            "configSlot": "1",
+            "consumedFp": oauth.credential_fingerprint(self._OLD),
+            "fingerprint": oauth.credential_fingerprint(self._NEW),
+        })
+
+        def full_disk(*args, **kwargs):
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(s._store, "_write_account_credentials", full_disk)
+
+        with pytest.raises(ConfigError, match="Nothing was changed. Fix the storage"):
+            s.swap_accounts("1", "2")
+
 
 class TestInactiveRefreshRoutesThroughGate:
     """M2: the collector's inactive-account refresh consumes via the gate,
@@ -17572,7 +17763,7 @@ class TestGateUltraReviewFixes:
             )
         else:
             assert stored == self._OLD, "premise: the store rejected the write"
-            assert isinstance(raised, OSError), (
+            assert isinstance(raised, CredentialWriteError), (
                 "the store never advanced; claiming an adoption would "
                 "return credentials the slot does not hold"
             )
