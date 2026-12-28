@@ -13,6 +13,7 @@ import json
 import plistlib
 import sys
 import threading
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, call
 
@@ -787,17 +788,25 @@ def test_quit_waits_for_the_refresh_worker(tmp_path, monkeypatch):
 
 
 def test_quit_gives_up_on_a_thread_that_never_ends(tmp_path, monkeypatch):
-    monkeypatch.setattr(menubar, "QUIT_WAIT_S", 0.2, raising=False)
+    wait = 0.5
+    monkeypatch.setattr(menubar, "QUIT_WAIT_S", wait, raising=False)
     app = _app_with_real_threads(tmp_path, monkeypatch)
     app._start_engine()
-    (engine,) = _HeldEngine.built
+    for _ in range(9):
+        app._restart_engine()
+    engines = list(_HeldEngine.built)
     try:
+        started = time.monotonic()
         app.on_quit(None)
-        assert not engine.ended
+        elapsed = time.monotonic() - started
+        # One wait for all the threads together, not one for each.
+        assert elapsed < len(engines) * wait / 2
+        assert not any(e.ended for e in engines)
         sys.modules["rumps"].quit_application.assert_called_once_with()
         app.switcher._logger.warning.assert_called_once()
     finally:
-        engine.release.set()
+        for engine in engines:
+            engine.release.set()
 
 
 # --- a window whose recorded reset has passed (issue #376) ---------------------
