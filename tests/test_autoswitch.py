@@ -847,8 +847,8 @@ class TestIdleHold:
         assert harness.active_number() == 1
 
     def test_plain_fetch_failure_still_counts_unhealthy(self, harness):
-        # A None (network failure / dead creds) is NOT the idle sentinel:
-        # unhealthy counting and the hold clock reset both apply.
+        # A None (dead creds, no network failure recorded) is NOT the idle
+        # sentinel: unhealthy counting and the hold clock reset both apply.
         harness.tick_with_usage(self._HELD)
         unknown = {"1": None, "2": _usage(10), "3": _usage(20)}
         assert harness.tick_with_usage(unknown) is TickOutcome.NO_ACTION
@@ -1046,13 +1046,14 @@ class TestNetworkOutageHold:
     active account and no other one can be checked."""
 
     def test_an_outage_does_not_move_off_the_active_account(
-        self, temp_home, monkeypatch
+        self, temp_home, monkeypatch, request
     ):
         # The suite turns the poll jitter off, which keeps every account read
         # in step. With it, the active account's reading can lapse while one
         # read later is still served; this seed does that.
         monkeypatch.setattr(poll_policy, "JITTER_FRAC", 0.1)
         monkeypatch.setattr("claude_swap.switcher._FETCH_STAGGER_S", 0)
+        request.addfinalizer(lambda s=random.getstate(): random.setstate(s))
         random.seed(8)
         h = EngineHarness(temp_home)
         for num in (1, 2, 3, 4):
