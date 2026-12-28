@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import itertools
 import json
 import logging
 import math
@@ -54,6 +56,7 @@ from claude_swap.credentials import (  # noqa: F401  (constants re-exported for 
     _LINEAGE_STAMP_JITTER_MS,
     ActiveCredentials,
     CredentialStore,
+    _active_oauth_keychain_services,
     _active_store_is_the_default_secure_store,
     looks_like_api_key,
     looks_like_session_key,
@@ -7332,6 +7335,13 @@ class ClaudeAccountSwitcher:
                                     live_write = self._prepare_credentials_for_activation(
                                         working, current
                                     )
+                                try:
+                                    self._keep_unserved_login(account_num)
+                                except Exception:
+                                    # A consumed grant's successor must be
+                                    # stored somewhere.
+                                    if backup_ok:
+                                        raise
                                 self._write_credentials(live_write)  # active store — CC reads this
                     except Exception:
                         live_ok = False
@@ -10318,8 +10328,8 @@ class ClaudeAccountSwitcher:
         partial leaves the backup as it was, and so does a stored login with
         no expiry to compare (a setup token). The caller has already written
         the safety copy, so this never removes the only copy of anything.
-        Called inside the switch's locks. Store and lock faults return
-        False; a refusal from the write propagates.
+        Called inside the switch's or the renewal's locks. Store and lock
+        faults return False; a refusal from the write propagates.
         """
         try:
             live = oauth.extract_oauth_data(original_creds) or {}
@@ -10367,6 +10377,61 @@ class ClaudeAccountSwitcher:
                 foreign_slot, exc_info=True,
             )
             return False
+
+    def _keep_unserved_login(self, current_account: str) -> bool:
+        """Set aside a login the next live write would lose: it replaces or
+        deletes both the Keychain item and ``.credentials.json``, and a read
+        serves only one. Returns whether it did. Raises if it cannot stash.
+        """
+        if self.platform != Platform.MACOS:
+            return False
+        data = self._get_sequence_data() or {}
+        kept, item, filed = False, "", ""
+        # No call inside the cooldown of a failed one. A pin has no cooldown.
+        if time.monotonic() >= self._keychain_disabled_until:
+            # Locked, as over ssh: the write mostly leaves the item too.
+            with contextlib.suppress(*macos_keychain.KEYCHAIN_ERRORS):
+                item = macos_keychain.get_password(
+                    _active_oauth_keychain_services()[0],
+                    macos_keychain.keychain_account_name(),
+                ) or ""
+        with contextlib.suppress(OSError, UnicodeDecodeError):
+            filed = get_credentials_path().read_text(encoding="utf-8")
+        for login in filter(self._has_oauth_token_pair, (item, filed)):
+            fingerprint = oauth.credential_fingerprint(login)
+            signed_in = oauth.refresh_token_expiry_ms(login)
+            stored = itertools.chain(
+                (self._read_account_credentials(num, row.get("email", ""))
+                 for num, row in data.get("accounts", {}).items()),
+                (self._store._read_unclaimed_credential(entry_id)[0]
+                 for entry_id in self._store._list_unclaimed_credentials()),
+            )
+            if any(
+                oauth.credential_fingerprint(held) == fingerprint
+                or signed_in is not None
+                and (at := oauth.refresh_token_expiry_ms(held)) is not None
+                and abs(at - signed_in) <= _LINEAGE_STAMP_JITTER_MS
+                and _is_later_copy(held, login)
+                for held in stored
+            ):
+                continue
+            ids = pin.login_ids(self, login)
+            slot = self._slot_for_login_ids(data, *ids) if ids else (
+                self._login_stamp_slot(login, data, cached=False, strict=True))
+            if slot is not None:
+                email = data["accounts"][slot].get("email", "")
+                own = self._read_account_credentials(slot, email)
+                if _is_later_copy(own, login):
+                    continue
+            # Undated, of no slot: most often cswap's own last write.
+            elif signed_in is None and self._has_oauth_token_pair(item):
+                continue
+            self._stash_live_credential(
+                login, "displaced-live-login", current_account, None)
+            kept = True
+            if slot is not None:
+                self._rescue_foreign_successor(slot, data, login)
+        return kept
 
     def _read_target_credentials(self, account_num: str, email: str) -> str:
         """The switch target's stored credential, or a TargetSlotError naming why.
@@ -11067,6 +11132,9 @@ class ClaudeAccountSwitcher:
                             acct["uuid"] = resolved["uuid"]
                     self._logger.info(f"Backed up account {current_account}{note}")
 
+                if self._keep_unserved_login(current_account):
+                    target_creds = None  # it may be the target's newer login
+
                 # Step 2: Retrieve target account
                 if target_creds is None:
                     target_creds = self._read_target_credentials(
@@ -11245,30 +11313,35 @@ class ClaudeAccountSwitcher:
         # login actually being the fresher generation. A failed stash
         # aborts, except under --force where the user explicitly
         # asked for the overwrite.
-        if rollback_creds and rollback_creds != target_creds:
-            try:
+        try:
+            if rollback_creds and rollback_creds != target_creds:
                 self._stash_live_credential(
                     rollback_creds,
                     "displaced-live-login",
                     current_account or "unmanaged",
                     None,
                 )
-            except Exception as e:
-                if not force_activate:
-                    raise SwitchError(
-                        "Could not preserve the live credential before "
-                        f"activation (safety-copy write failed: {e}); "
-                        "aborting rather than destroying it"
-                    )
-                msg = (
-                    "Could not preserve the replaced live credential "
-                    f"(safety-copy write failed: {e}) — proceeding "
-                    "because --force explicitly rewrites the live login."
+            self._keep_unserved_login(current_account or "unmanaged")
+        except Exception as e:
+            if not force_activate:
+                raise SwitchError(
+                    "Could not preserve the live credential before "
+                    f"activation (safety-copy write failed: {e}); "
+                    "aborting rather than destroying it"
                 )
-                if emit_output:
-                    warning(msg)
-                else:
-                    warnings_out.append(msg)
+            msg = (
+                "Could not preserve the replaced live credential "
+                f"(safety-copy write failed: {e}) — proceeding "
+                "because --force explicitly rewrites the live login."
+            )
+            if emit_output:
+                warning(msg)
+            else:
+                warnings_out.append(msg)
+        # A login just kept may be the target's newer one.
+        target_creds = self._read_target_credentials(
+            target_account, target_email
+        )
 
         creds_written = False
         config_written = False
