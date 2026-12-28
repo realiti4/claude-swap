@@ -13,6 +13,10 @@ cswap menubar --uninstall-service   # stop it and remove the LaunchAgent
 cswap menubar --foreground          # run attached to this terminal, for debugging
 ```
 
+## Refresh now
+
+*Refresh now* reads usage for every account whose reading is more than three minutes old, without waiting for its usual polling schedule, and does so while auto-switch is running too. It still skips an account that is rate-limited or waiting out an error, was rate-limited in the last hour, or needs a re-login; a quarantined active account whose login was renewed in Claude Code is picked up by it. A click during a refresh already under way runs right after it.
+
 ## Auto-switch
 
 Enable *Settings → Auto-switch accounts* to run the same engine as [`cswap auto`](../README.md#automatic-switching) in the background; it shares the `autoswitch.*` settings, so the menu bar and CLI stay in sync. Off until you turn it on: `cswap menubar --auto-switch` turns it on from the terminal (`--no-auto-switch` off), and both that command and `--service-status` say which it is. The menu's first row says whether auto-switch is running, off, or stopped (click it to restart) and when usage was last refreshed; the title carries a ⚠ while a stopped engine waits for that click.

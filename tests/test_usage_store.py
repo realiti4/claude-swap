@@ -7,6 +7,7 @@ import json
 import pytest
 
 from claude_swap import oauth, usage_store
+from claude_swap.poll_policy import EDGE_BACKOFF_S, RECENT_429_WINDOW_S
 from claude_swap.usage_store import (
     BACKOFF_BASE_S,
     BACKOFF_CAP_S,
@@ -1480,6 +1481,65 @@ class TestReserve:
         ) == {"1"}
         # A second collector meets the first one's lease.
         assert store.reserve(["1"], IDENT, respect_plans=False, struck_ok={"1"}) == {}
+
+    def test_explicit_fetches_a_stale_entry_whose_plan_is_not_due(
+        self, store, clock
+    ):
+        self._stale(store, clock)
+        store.set_poll_plan({"1": (clock.now + 600.0, 600.0)}, IDENT)
+        assert store.reserve(["1"], IDENT, respect_plans=True) == {}
+        assert set(
+            store.reserve(["1"], IDENT, respect_plans=True, explicit=True)
+        ) == {"1"}
+
+    def test_explicit_keeps_the_serve_ttl_as_its_floor(self, store, clock):
+        # Pressing refresh over and over fetches an account at most once per
+        # SERVE_TTL_S, the sustained rate poll_policy budgets for.
+        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
+        store.set_poll_plan({"1": (clock.now + 600.0, 600.0)}, IDENT)
+        clock.advance(SERVE_TTL_S)
+        assert store.reserve(
+            ["1"], IDENT, respect_plans=True, explicit=True
+        ) == {}
+        clock.advance(1)
+        assert set(
+            store.reserve(["1"], IDENT, respect_plans=True, explicit=True)
+        ) == {"1"}
+
+    @pytest.mark.parametrize("case", ["backoff", "held", "claimed", "dead"])
+    def test_explicit_still_skips_what_every_fetch_skips(
+        self, store, clock, case
+    ):
+        self._stale(store, clock)
+        if case == "backoff":
+            store.record({"1": FetchRecord(error="timeout")}, IDENT)
+            clock.advance(BACKOFF_BASE_S - 1)
+        elif case == "held":
+            store.adopt({"1": (USAGE, SERVE_TTL_S + 1)}, IDENT, hold_s=600.0)
+        elif case == "claimed":
+            store.claim(["1"], IDENT)
+        else:
+            store.record({"1": FetchRecord(error="invalid_grant")}, IDENT)
+            clock.advance(TRUST_MAX_AGE_S)
+        assert store.reserve(
+            ["1"], IDENT, respect_plans=True, explicit=True
+        ) == {}
+
+    def test_explicit_waits_for_the_plan_a_recent_429_set(self, store, clock):
+        # The post-429 plan is congestion control, not a freshness choice.
+        store.record({"1": FetchRecord(error="http-429")}, IDENT)
+        clock.advance(EDGE_BACKOFF_S + 1)  # backoff over, the 429 still recent
+        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
+        store.set_poll_plan({"1": (clock.now + 900.0, 900.0)}, IDENT)
+        clock.advance(SERVE_TTL_S + 1)
+        assert store.reserve(
+            ["1"], IDENT, respect_plans=True, explicit=True
+        ) == {}
+        clock.advance(RECENT_429_WINDOW_S)
+        store.set_poll_plan({"1": (clock.now + 900.0, 900.0)}, IDENT)
+        assert set(
+            store.reserve(["1"], IDENT, respect_plans=True, explicit=True)
+        ) == {"1"}
 
     def test_unknown_row_and_identity_mismatch_win(self, store, clock):
         assert set(store.reserve(["1"], IDENT, respect_plans=True)) == {"1"}
