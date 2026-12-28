@@ -1356,8 +1356,8 @@ class CredentialStore:
         ``BACKUP_READ_CACHE_TTL_S``, and past that while no keychain file has
         changed (``keychain_stamp``) and the last Keychain operation did not
         fail (a lock leaves the files as they were). For DISPLAY and ELIGIBILITY
-        reads only: sentinels, the snapshot's ``switchable`` flag, token-status lines.
-        Anything whose bytes are POSTed, written, activated or compared to
+        reads only: sentinels, the snapshot's ``switchable`` flag, token-status
+        lines. Anything whose bytes are POSTed, written, activated or compared to
         decide a write reads fresh (the default): the consume gate, the switch
         path, resync/adopt, session bootstrap, export, migrations, and the
         strike binding before a heal. Successes only (an absent item caches as
