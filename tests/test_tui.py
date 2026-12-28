@@ -2433,7 +2433,9 @@ class TestAutoScreen:
             assert rows[0].endswith("user3@example.com  5h  42% used")
             assert rows[1].endswith("user2@example.com  $$ 95%")
 
-    async def _panel(self, tmp_path, strategy: str, accounts: list) -> list[str]:
+    async def _panel(
+        self, tmp_path, strategy: str, accounts: list, width: int = 100
+    ) -> list[str]:
         """The 'Next best' panel's lines."""
         from textual.widgets import Static
 
@@ -2441,7 +2443,7 @@ class TestAutoScreen:
             "schemaVersion": 1, "autoswitch": {"strategy": strategy},
         }))
         app = make_app(FakeSwitcher(accounts, tmp_path))
-        async with app.run_test(size=(100, 40)) as pilot:
+        async with app.run_test(size=(width, 40)) as pilot:
             await self._open(pilot)
             await settle(pilot)
             return app.screen.query_one("#candidates", Static).render().plain.split("\n")
@@ -2490,9 +2492,53 @@ class TestAutoScreen:
         )
 
         assert lines[1] == "  active account below its line: staying"
-        # By headroom, however soon a weekly window resets.
-        assert [line.split()[1] for line in lines[2:]] == [
-            f"user{n}@example.com" for n in (4, 2, 3)
+        # By headroom, however soon a weekly window resets; the disabled
+        # account last, under its reason.
+        assert [line.split()[1] if "@" in line else line for line in lines[2:]] == [
+            "user2@example.com", "user3@example.com",
+            "  disabled:", "user4@example.com",
+        ]
+
+    async def test_candidates_out_of_rotation_stand_last_under_their_reason(
+        self, tmp_path, fake_engine
+    ):
+        (tmp_path / "autoswitch_state.json").write_text(
+            json.dumps({"quarantine": {"3": {}, "7": {}}})
+        )
+
+        lines = await self._panel(
+            tmp_path, "best",
+            [
+                make_account(1, active=True, entry=make_entry(95.0)),
+                # Disabled with the most room.
+                make_account(2, entry=make_entry(5.0, 1.0), disabled=True),
+                make_account(3, entry=make_entry(20.0)),
+                dataclasses.replace(
+                    make_account(4, entry=make_entry(30.0)),
+                    login_expires_at=time.time() - 60,
+                ),
+                make_account(5, entry=make_entry(40.0)),
+                make_account(6, entry=make_entry(60.0)),
+                # Also quarantined: one reason each.
+                make_account(
+                    7, entry=make_entry(None, None, spend=_spend(95.0)),
+                    disabled=True,
+                ),
+            ],
+            width=80,
+        )
+
+        assert lines == [
+            "Next best",
+            "   5  user5@example.com  5h  40% used",
+            "   6  user6@example.com  5h  60% used",
+            "  disabled:",
+            "   2  user2@example.com  5h   5% used",
+            "   7  user7@example.com  $$ 95%",
+            "  login ended:",
+            "   4  user4@example.com  5h  30% used  re-login needed",
+            "  quarantined:",
+            "   3  user3@example.com  5h  20% used",
         ]
 
     @pytest.mark.parametrize(

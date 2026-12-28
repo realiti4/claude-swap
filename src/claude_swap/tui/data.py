@@ -208,6 +208,23 @@ def read_engine_state(backup_dir: Path) -> dict:
 STAYING = "active account below its line: staying"
 
 
+def out_of_rotation(snap: AccountsSnapshot, state: dict, now: float) -> dict[str, str]:
+    """Account number to the reason the engine would not switch to it: the
+    first that holds of ``disabled``, ``quarantined`` (in the engine's state
+    file) and ``login ended``."""
+    quarantine = state.get("quarantine")
+    quarantined = quarantine if isinstance(quarantine, dict) else {}
+    reasons: dict[str, str] = {}
+    for acc in snap.accounts:
+        if acc.disabled:
+            reasons[acc.number] = "disabled"
+        elif acc.number in quarantined:
+            reasons[acc.number] = "quarantined"
+        elif acc.login_expires_at is not None and acc.login_expires_at <= now:
+            reasons[acc.number] = "login ended"
+    return reasons
+
+
 def rank_switch_candidates(
     snap: AccountsSnapshot,
     settings: AutoSwitchSettings,
@@ -261,13 +278,8 @@ def rank_switch_candidates(
         return [], STAYING
 
     switchable = [n for n, a in accounts.items() if a.switchable and not a.disabled]
-    quarantine = state.get("quarantine")
-    quarantined = set(quarantine) if isinstance(quarantine, dict) else set()
-    quarantined |= {
-        n for n, a in accounts.items()
-        if a.login_expires_at is not None and a.login_expires_at <= now
-    }
-    candidates = [n for n in switchable if n != current and n not in quarantined]
+    out = out_of_rotation(snap, state, now)
+    candidates = [n for n in switchable if n != current and n not in out]
     oauth_candidates = [n for n in candidates if accounts[n].kind != "api_key"]
 
     if trigger == "active-stale":
@@ -328,6 +340,7 @@ __all__ = [
     "format_age",
     "format_duration",
     "last_seen_note",
+    "out_of_rotation",
     "rank_switch_candidates",
     "read_engine_state",
     "reset_clock",
