@@ -10200,7 +10200,8 @@ class ClaudeAccountSwitcher:
         live login. A stored one that may still be good is copied here first,
         and where that fails it is not replaced.
         Called inside the switch's locks. Store and lock faults return
-        False; a refusal from the write propagates.
+        False; a refusal from the write, or a list of safety copies that
+        cannot be read, propagates.
         """
         try:
             live = oauth.extract_oauth_data(original_creds) or {}
