@@ -6,8 +6,7 @@ and the ``.enc``-wins backup reconciliation that landed in #66. Split out of
 ``switcher.py`` so the switcher reads as account orchestration again.
 
 ``CredentialStore`` is a leaf collaborator: it imports only the OS-primitive and
-path helpers (``macos_keychain``, ``paths``) and the credential parsers of
-``oauth``, and never imports ``switcher``. It
+path helpers (``macos_keychain``, ``paths``, ``oauth``), never ``switcher``. It
 reads its live configuration (``platform``, ``_logger``, ``credentials_dir``)
 from a host *view* — a small data-only window onto the switcher that constructs
 it — and must never call a switcher *method* through that host, or storage and
@@ -204,9 +203,8 @@ class ActiveCredentials(NamedTuple):
     A degraded credential may be adopted or served, but its refresh token
     must never be consumed — POSTing a superseded one-time rt yields
     invalid_grant and a false dead-token strike on a live account.
-    ``item_behind`` is the Keychain item where ``value`` holds the login of
-    ``.credentials.json`` in its place (see ``_login_over_item``), else None:
-    Claude Code reads the item first, so it does not have that login yet.
+    ``item_behind`` is the Keychain item where ``value`` holds the file's login
+    in its place (``_login_over_item``): Claude Code still reads the item.
     """
 
     value: str | None
@@ -221,12 +219,9 @@ _LINEAGE_STAMP_JITTER_MS = 5_000
 
 
 def _login_over_item(item: str, logger: logging.Logger) -> str | None:
-    """The Keychain ``item`` with the login of ``.credentials.json`` in place
-    of its own, where the file's is the one to use; None keeps the item.
-
-    Claude Code can store a refresh in the file alone, leaving the item with
-    the spent pair, or with both tokens blank once another session was refused
-    on it.
+    """The Keychain ``item`` holding the login of ``.credentials.json`` instead
+    of its own, or None to keep the item. Claude Code can store a refresh in
+    the file alone, and blank both tokens of the item once that is refused.
     """
     try:
         text = get_credentials_path().read_text(encoding="utf-8")
@@ -251,9 +246,9 @@ def _login_over_item(item: str, logger: logging.Logger) -> str | None:
             item_ends = oauth.access_token_expiry_ms(item)
             if not (dated and item_ends is not None and ends > item_ends):
                 return None
-        # A blank item says nothing about generations, and a slot backup can
-        # be ahead of an old file.
-        elif oauth.is_oauth_token_expired(ends):
+        # A blank item says nothing about generations. Dated, the two are one
+        # sign-in, so an expired login is still the one to renew.
+        elif not dated and oauth.is_oauth_token_expired(ends):
             return None
         # The item's other keys (mcpOAuth) are the live ones.
         data["claudeAiOauth"] = login
@@ -831,9 +826,9 @@ class CredentialStore:
         Non-mutating.
 
         A Keychain item that answers is served, unless the file holds a later
-        login of the same sign-in, or a working one beside a blanked item:
-        then the file's login is served inside the item's object
-        (:func:`_login_over_item`).
+        login of the same sign-in, or a login beside a blanked item (an
+        expired one only where both are dated): then the file's login is served
+        inside the item's object (:func:`_login_over_item`).
 
         One environment has a last step after those: with ``CLAUDE_CONFIG_DIR``
         naming the default profile, the unsuffixed OAuth item is read when

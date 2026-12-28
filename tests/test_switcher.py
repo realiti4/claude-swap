@@ -20673,8 +20673,7 @@ class TestSwitchSkipsRejectedLogins:
 
 class TestLoginOnlyInTheCredentialsFile:
     """macOS: a refresh can land only in ``.credentials.json`` while the
-    Keychain item keeps the spent pair, or has both tokens blanked once
-    another session was refused on it."""
+    Keychain item keeps the spent pair, or has both tokens blanked."""
 
     _FUTURE = 9999999999000
     _E1, _E2 = "a@example.com", "b@example.com"
@@ -20767,66 +20766,65 @@ class TestLoginOnlyInTheCredentialsFile:
                    return_value=refused) as post:
             yield post
 
+    @pytest.mark.parametrize("path", ["pass", "switch"])
     @pytest.mark.parametrize("backup", ["_old", "_new"])
-    def test_a_pass_gives_claude_code_the_login_of_the_file(
-        self, temp_home, block_real_keychain, backup
-    ):
-        kc = block_real_keychain
-        s = self._world(temp_home, kc, item=self._blank, file=self._new,
-                        backup=getattr(self, backup))
-        with self._server(profile={"uuid": "uuid-1", "email": self._E1,
-                                   "organizationUuid": None}) as post:
-            s.usage_entries_by_account()
-        assert self._held(kc) == "rt-new"
-        post.assert_not_called()
-
-    @pytest.mark.parametrize("backup", ["_old", "_new"])
-    def test_a_switch_away_and_back_keeps_the_login_of_the_file(
-        self, temp_home, block_real_keychain, backup
-    ):
-        kc = block_real_keychain
-        s = self._world(temp_home, kc, item=self._blank, file=self._new,
-                        backup=getattr(self, backup))
-        with self._server():
-            s.switch_to("2", json_output=True)
-            assert self._stored(s) == "rt-new"
-            s.switch_to("1", json_output=True)
-        assert self._held(kc) == "rt-new"
-
-    def test_an_older_item_of_the_same_sign_in_is_not_refreshed(
-        self, temp_home, block_real_keychain
-    ):
-        s = self._world(temp_home, block_real_keychain, item=self._old,
-                        file=self._new, backup=self._old)
-        with self._server() as post:
-            entries = s.usage_entries_by_account()
-        post.assert_not_called()
-        assert entries["1"].last_good == {"five_hour": {"pct": 10}}
-
-    def test_the_items_other_keys_survive(
-        self, temp_home, block_real_keychain
+    def test_claude_code_is_given_the_login_of_the_file(
+        self, temp_home, block_real_keychain, backup, path
     ):
         kc = block_real_keychain
         item = self._login("", "", 0, mcpOAuth={"server": "live"})
         file = self._login("rt-new", "sk-new", self._FUTURE,
                            mcpOAuth={"server": "stale"})
-        s = self._world(temp_home, kc, item=item, file=file, backup=self._new)
-        with self._server():
-            s.usage_entries_by_account()
-        written = json.loads(kc.data[self._KEY])
-        assert written["mcpOAuth"] == {"server": "live"}
-        assert written["claudeAiOauth"]["refreshToken"] == "rt-new"
+        s = self._world(temp_home, kc, item=item, file=file,
+                        backup=getattr(self, backup))
+        with self._server(profile={"uuid": "uuid-1", "email": self._E1,
+                                   "organizationUuid": None}) as post:
+            if path == "pass":
+                s.usage_entries_by_account()
+            else:
+                s.switch_to("2", json_output=True)
+                assert self._stored(s) == "rt-new"
+                s.switch_to("1", json_output=True)
+        assert self._held(kc) == "rt-new"
+        assert json.loads(kc.data[self._KEY])["mcpOAuth"] == {"server": "live"}
+        post.assert_not_called()
 
-    def test_the_file_of_the_same_sign_in_within_the_jitter_is_read(
+    @pytest.mark.parametrize(("rt", "ends", "backup", "usage", "held"), [
+        pytest.param("rt-new", 1_000_000_000_000, None, None, "rt-next",
+                     id="expired"),
+        pytest.param("rt-new", _FUTURE, None,
+                     oauth.UsageOutcome(None, error="http-401"), "rt-next",
+                     id="refused"),
+        pytest.param("rt-old", 1_000_000_000_000, "_new", None, "rt-new",
+                     id="expired-and-older-than-stored"),
+    ])
+    def test_a_dead_login_of_the_file_is_renewed_or_restored(
+        self, temp_home, block_real_keychain, rt, ends, backup, usage, held
+    ):
+        kc = block_real_keychain
+        file = self._login(rt, "sk-file", ends)
+        s = self._world(temp_home, kc, item=self._blank, file=file,
+                        backup=getattr(self, backup) if backup else file)
+        with self._server(usage=usage) as post:
+            post.return_value = oauth.RefreshOutcome(
+                self._login("rt-next", "sk-next", self._FUTURE + 3_600_000), None
+            )
+            self._pass(s)
+        assert post.call_count == (held == "rt-next")
+        assert self._held(kc) == self._stored(s) == held
+
+    def test_an_older_item_of_the_same_sign_in_is_not_refreshed(
         self, temp_home, block_real_keychain
     ):
         file = self._login("rt-new", "sk-new", self._FUTURE,
-                           signed_in=self._FUTURE - 3000)
+                           signed_in=self._FUTURE - 3000)  # within the jitter
         s = self._world(temp_home, block_real_keychain, item=self._old,
                         file=file, backup=self._old)
-        active = s._read_active_credentials()
-        assert oauth.extract_access_token(active.value) == "sk-new"
-        assert active.item_behind == self._old
+        assert s._read_active_credentials().item_behind == self._old
+        with self._server() as post:
+            entries = s.usage_entries_by_account()
+        post.assert_not_called()
+        assert entries["1"].last_good == {"five_hour": {"pct": 10}}
 
     @pytest.mark.parametrize(("item", "file"), [
         pytest.param(
@@ -20835,7 +20833,7 @@ class TestLoginOnlyInTheCredentialsFile:
             id="another-sign-in",
         ),
         pytest.param(
-            ("", "", 0), ("rt-new", "sk-new", 1_000_000_000_000),
+            ("", "", 0, None), ("rt-new", "sk-new", 1_000_000_000_000),
             id="blank-item-expired-file",
         ),
         pytest.param(
@@ -20890,27 +20888,21 @@ class TestLoginOnlyInTheCredentialsFile:
                         file=self._new, backup=self._old)
         assert s._read_active_credentials().value == item
 
-    def test_a_switch_keeps_the_backup_beside_an_expired_file(
-        self, temp_home, block_real_keychain
-    ):
-        stale = self._login("rt-stale", "sk-stale", 1_000_000_000_000)
-        s = self._world(temp_home, block_real_keychain, item=self._blank,
-                        file=stale, backup=self._new)
-        with self._server():
-            s.switch_to("2", json_output=True)
-        assert self._stored(s) == "rt-new"
-
-    @pytest.mark.parametrize("path", ["switch", "pass"])
+    @pytest.mark.parametrize("path", ["switch", "pass", "add"])
+    @pytest.mark.parametrize("ends", [_FUTURE - 3_600_000, 1_000_000_000_000])
     def test_a_later_backup_is_not_replaced_by_the_file(
-        self, temp_home, block_real_keychain, path
+        self, temp_home, block_real_keychain, path, ends
     ):
-        file = self._login("rt-old", "sk-old", self._FUTURE - 3_600_000)
+        file = self._login("rt-old", "sk-old", ends)
         s = self._world(temp_home, block_real_keychain, item=self._blank,
                         file=file, backup=self._new)
         with self._server(profile={"uuid": "uuid-1", "email": self._E1,
                                    "organizationUuid": None}) as post:
             if path == "switch":
                 s.switch_to("2", json_output=True)
+            elif path == "add":
+                with pytest.raises(ConfigError):
+                    s.add_account()
             else:
                 s.usage_entries_by_account()
         assert self._stored(s) == "rt-new"
@@ -20932,13 +20924,14 @@ class TestLoginOnlyInTheCredentialsFile:
     def test_a_blank_item_stays_beside_an_unreadable_backup(
         self, temp_home, block_real_keychain
     ):
-        s = self._world(temp_home, block_real_keychain, item=self._blank,
+        item = self._login("", "", 0, signed_in=None)
+        s = self._world(temp_home, block_real_keychain, item=item,
                         file=self._new, backup=self._new)
         with patch.object(
             s, "_read_account_credentials_ex", return_value=("", True)
         ):
             active = s._read_active_credentials()
-        assert active == ActiveCredentials(self._blank, False)
+        assert active == ActiveCredentials(item, False)
 
     def test_cswap_run_still_sees_a_blanked_default_login_as_signed_out(
         self, temp_home, block_real_keychain
@@ -21010,22 +21003,6 @@ class TestLoginOnlyInTheCredentialsFile:
             self._pass(s)
         write.assert_called_once()
         assert record.usage == {"five_hour": {"pct": 10}}
-
-    def test_a_login_renewed_after_a_401_reaches_the_blank_item(
-        self, temp_home, block_real_keychain
-    ):
-        kc = block_real_keychain
-        s = self._world(temp_home, kc, item=self._blank, file=self._new,
-                        backup=self._new)
-        renewed = self._login("rt-next", "sk-next", self._FUTURE + 3_600_000)
-        with self._server(
-            usage=oauth.UsageOutcome(None, error="http-401")
-        ) as post:
-            post.return_value = oauth.RefreshOutcome(renewed, None)
-            self._pass(s)
-        post.assert_called_once()
-        assert self._stored(s) == "rt-next"
-        assert self._held(kc) == "rt-next"
 
     def test_a_login_the_file_gets_during_a_renewal_stays(
         self, temp_home, block_real_keychain

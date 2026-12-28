@@ -686,8 +686,7 @@ class ClaudeAccountSwitcher:
         # conditions don't suppress each other's warning.
         self._provenance_warned: set[tuple[str, str, str]] = set()
 
-        # Refresh-lineage fingerprints of the logins already written to a
-        # Keychain item that was behind them (``_reseat_keychain_item``).
+        # Fingerprints of the logins ``_reseat_keychain_item`` has written.
         self._reseated: set[str | None] = set()
 
         # Definitive ownership verdicts for credential lineages, keyed by
@@ -952,11 +951,19 @@ class ClaudeAccountSwitcher:
     def _read_credentials(self) -> str | None:
         return self._read_active_credentials().value
 
-    def _read_active_credentials(self) -> ActiveCredentials:
+    def _read_active_credentials(
+        self, *, capture: bool = False
+    ) -> ActiveCredentials:
         """The store's read, plus one rule that needs the roster: beside a
-        blanked Keychain item, the file's login is served only where the slot
-        the config names has no later stored login and the login is not
-        another account's. Else the blank item is the answer.
+        blanked Keychain item, where it or the file's login has no sign-in
+        date, the file's login is served only where the slot the config names
+        has no later stored login and the login is not another account's. Else
+        the blank item is the answer.
+
+        A dated pair is one sign-in, served as the store answered: a later
+        stored login is not written over (:meth:`_backup_is_ahead`), and the
+        refresh of an expired one restores it. A ``capture`` stores what it
+        reads over the slot's login, so the roster judges a dated pair there.
         """
         active = self._store._read_active_credentials()
         item = active.item_behind
@@ -965,7 +972,9 @@ class ClaudeAccountSwitcher:
         held = oauth.extract_oauth_data(item) or {}
         if held.get("accessToken") or held.get("refreshToken"):
             return active
-        if self._file_login_may_replace_blank(active.value):
+        login = active.value
+        dated = None not in map(oauth.refresh_token_expiry_ms, (item, login))
+        if (dated and not capture) or self._file_login_may_replace_blank(login):
             return active
         return ActiveCredentials(item, False)
 
@@ -994,9 +1003,7 @@ class ClaudeAccountSwitcher:
                 == oauth.credential_fingerprint(login)
             ):
                 return True
-            stored_ends = oauth.access_token_expiry_ms(backup)
-            ends = oauth.access_token_expiry_ms(login)
-            return None not in (stored_ends, ends) and stored_ends < ends
+            return _is_later_copy(login, backup)
         except Exception:
             self._logger.debug(
                 "Could not tell whether the login in .credentials.json may "
@@ -1025,7 +1032,7 @@ class ClaudeAccountSwitcher:
         first and fails the second passes the guard and then captures the
         possibly-stale plaintext fallback anyway.
         """
-        active = self._read_active_credentials()
+        active = self._read_active_credentials(capture=True)
         # A managed API key is left to `_reject_live_api_key_capture`, which
         # `add_account` runs right after this read and which names
         # `cswap add-token`. A key has no generation to supersede, and in a
@@ -7292,7 +7299,7 @@ class ClaudeAccountSwitcher:
                                 # covered all leave what Claude Code holds
                                 # unseen.
                                 try:
-                                    # The store's answer: the backup written above must not judge it.
+                                    # The store's own answer, not the roster's.
                                     seen = self._store._read_active_credentials()
                                 except Exception:
                                     seen = None
