@@ -7436,8 +7436,8 @@ class ClaudeAccountSwitcher:
             self._login_owners[fingerprint] = profile
             try:
                 num = self._resync_named_slot(live, profile)
-            except LockError:
-                pass  # the holder is mid-operation
+            except (LockError, CredentialReadError):
+                pass  # a held lock or an unreadable slot: a later try
             except Exception:
                 self._logger.warning("Saving a new login failed.", exc_info=True)
         if num is None:

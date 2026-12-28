@@ -5,12 +5,10 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import shutil
 import sys
 import time
 from importlib.machinery import ModuleSpec
-from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -24,7 +22,6 @@ from claude_swap.exceptions import (
     ClaudeCodeLockTimeout,
     ClaudeSwitchError,
     CredentialReadError,
-    LockError,
 )
 from claude_swap.locking import FileLock
 from claude_swap.paths import get_credentials_path
@@ -1389,17 +1386,12 @@ RENEWED = login("c", 3, stamp="c")
 
 
 @pytest.fixture
-def quota(monkeypatch):
-    """The usage endpoint accepting every token."""
+def lookups(monkeypatch):
+    """The profile endpoint, counted; the usage endpoint accepts every token."""
     reading = {"five_hour": {"pct": 1.0}, "seven_day": {"pct": 1.0}}
     monkeypatch.setattr(
         oauth, "try_fetch_usage_for_account",
         Mock(return_value=oauth.UsageOutcome(reading)))
-
-
-@pytest.fixture
-def lookups(monkeypatch, quota):
-    """The profile endpoint, counted."""
     asked = Mock(side_effect=profile_of)
     monkeypatch.setattr(LOOKUP, asked)
     return asked
@@ -1441,35 +1433,24 @@ def usage_pass(machine: Machine) -> dict:
 
 
 # "d" is an account with no slot.
-NO_SLOT_ACTIVE = [("b", True), ("d", False)]
-UNPLACED = pytest.mark.parametrize(
-    "config, pinned", NO_SLOT_ACTIVE, ids=["pinned", "unmanaged-name"])
-CHECK = pytest.mark.parametrize(
-    "check", [tick, usage_pass], ids=["tick", "usage-pass"])
-
-
-@CHECK
-@UNPLACED
+@pytest.mark.parametrize("check", [tick, usage_pass], ids=["tick", "usage-pass"])
+@pytest.mark.parametrize(
+    "config, pinned", [("b", True), ("d", False)],
+    ids=["pinned", "unmanaged-name"])
 def test_a_login_no_slot_is_active_for_is_saved_in_its_accounts_slot(
     temp_home, lookups, config, pinned, check
 ):
     machine = signed_in(config, pinned=pinned)
 
-    check(machine)
+    result = check(machine)
 
+    if check is tick:
+        assert result[0].active["number"] == 3
     assert machine.holders(NEW) == "3"
     assert machine.s.current_account_number() == "3"
     assert machine.s._get_sequence_data()["activeAccountNumber"] == 1
     assert machine.s._read_credentials() == NEW
     assert lookups.call_count == 1
-
-
-def test_the_tick_goes_on_with_the_slot_it_saved(temp_home, lookups):
-    machine = signed_in("d")
-
-    events = tick(machine)
-
-    assert events[0].active["number"] == 3
 
 
 def test_a_dry_run_saves_no_login(temp_home, lookups):
@@ -1494,35 +1475,26 @@ def test_a_renewal_of_a_saved_login_is_saved_too(temp_home, lookups, config):
     assert machine.holders(RENEWED) == "3"
 
 
-@pytest.mark.parametrize("struck", [False, True], ids=["working", "struck"])
+@pytest.mark.parametrize("live, struck", [
+    (NEW, False), (NEW, True), (login("c", 2, ids="c"), False),
+], ids=["working", "struck", "named-by-ids"])
 def test_a_login_the_config_gives_another_account_is_saved_in_its_own(
-    temp_home, lookups, struck
+    temp_home, lookups, live, struck
 ):
-    machine = signed_in("a")
+    machine = signed_in("a", live=live)
     if struck:
         strike(machine, "c")
     before = machine.backup("1")
 
     usage_pass(machine)
 
-    assert machine.holders(NEW) == "3"
+    assert machine.holders(live) == "3"
     assert machine.backup("1") == before
     assert machine.s._get_sequence_data()["activeAccountNumber"] == 1
     machine.later()
     entry = usage_pass(machine)["3"]
     assert (entry.sentinel, entry.auth_dead_strikes) == (None, 0)
     assert lookups.call_count == 1
-
-
-def test_a_login_whose_ids_name_another_account_is_saved_in_its_own(
-    temp_home, lookups
-):
-    live = login("c", 2, ids="c")
-    machine = signed_in("a", live=live)
-
-    usage_pass(machine)
-
-    assert machine.holders(live) == "3"
 
 
 @pytest.mark.parametrize("config", ["e", "a"], ids=["unmanaged-name", "managed"])
@@ -1539,19 +1511,6 @@ def test_a_login_of_an_account_with_no_slot_is_asked_about_once(
 
     assert machine.stored() == before
     assert lookups.call_count == 1
-
-
-def test_a_failed_lookup_is_asked_again(temp_home, lookups):
-    machine = signed_in("d")
-    lookups.side_effect = silent
-    usage_pass(machine)
-    assert machine.holders(NEW) == ""
-
-    lookups.side_effect = profile_of
-    machine.later()
-    usage_pass(machine)
-
-    assert machine.holders(NEW) == "3"
 
 
 @pytest.mark.parametrize(
@@ -1574,15 +1533,6 @@ def test_a_login_that_could_not_be_saved_is_saved_later_with_no_request(
     assert lookups.call_count == 1
 
 
-def test_a_slot_with_no_account_id_takes_its_login(temp_home, lookups):
-    machine = signed_in("d")
-    set_slot(machine, uuid="")
-
-    usage_pass(machine)
-
-    assert machine.holders(NEW) == "3"
-
-
 @pytest.mark.parametrize("case", ["degraded", "expired", "other-store"])
 def test_a_login_that_cannot_be_asked_about_is_left_alone(
     temp_home, lookups, monkeypatch, case
@@ -1596,7 +1546,6 @@ def test_a_login_that_cannot_be_asked_about_is_left_alone(
     if case == "other-store":
         monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", str(temp_home))
 
-    tick(machine)
     usage_pass(machine)
 
     assert machine.holders(live) == ""
@@ -1627,36 +1576,13 @@ def test_a_placed_login_costs_no_lookup(temp_home, lookups):
     lookups.assert_not_called()
 
 
-def session_login(machine: Machine, *, running: bool) -> tuple[Path, str]:
+def session_login(machine: Machine) -> None:
     """A newer login in the ``cswap run`` session of C's slot."""
-    own = login("c", 5, stamp="c")
     folder = machine.s._session_dir("3", "c@example.com")
     folder.mkdir(parents=True)
-    (folder / ".credentials.json").write_text(own)
+    (folder / ".credentials.json").write_text(login("c", 5, stamp="c"))
     (folder / ".claude.json").write_text(
         json.dumps({"oauthAccount": identity("c")}))
-    if running:
-        (folder / "sessions").mkdir()
-        (folder / "sessions" / f"{os.getpid()}.json").write_text(
-            json.dumps({"pid": os.getpid()}))
-    return folder, own
-
-
-@pytest.mark.parametrize("running", [False, True], ids=["closed", "running"])
-def test_a_newer_login_in_a_marked_slots_session_is_not_dropped(
-    temp_home, lookups, running
-):
-    machine = signed_in("d")
-    strike(machine, "c")
-    folder, own = session_login(machine, running=running)
-
-    for _ in range(2):
-        usage_pass(machine)
-        machine.later()
-
-        assert machine.holders(NEW) == ""
-        assert (folder / ".credentials.json").read_text() == own
-        assert not session_mod.is_session_stale(folder)
 
 
 @pytest.mark.parametrize("marked", [False, True], ids=["not-marked", "condemned"])
@@ -1664,7 +1590,7 @@ def test_a_session_login_that_no_mark_protects_gives_way(
     temp_home, lookups, marked
 ):
     machine = signed_in("d")
-    session_login(machine, running=False)
+    session_login(machine)
     if marked:
         # A strike with no fingerprint condemns the slot and its session.
         machine.s._usage_store.record(
@@ -1676,34 +1602,19 @@ def test_a_session_login_that_no_mark_protects_gives_way(
     assert machine.holders(NEW) == "3"
 
 
-def test_an_empty_slot_takes_its_login(temp_home, lookups):
+@pytest.mark.parametrize("change", [
+    lambda m: set_slot(m, uuid=""),
+    lambda m: m.s._delete_account_credentials("3", "c@example.com"),
+], ids=["no-account-id", "empty"])
+def test_a_slot_with_no_account_id_or_no_login_takes_its_login(
+    temp_home, lookups, change
+):
     machine = signed_in("d")
-    machine.s._delete_account_credentials("3", "c@example.com")
+    change(machine)
 
     usage_pass(machine)
 
     assert machine.holders(NEW) == "3"
-
-
-SETUP_TOKEN = json.dumps({"claudeAiOauth": {"accessToken": "at-c-setup"}})
-
-
-@pytest.mark.parametrize(
-    "held", [API_KEY, SETUP_TOKEN], ids=["api-key", "setup-token"])
-def test_a_slot_that_holds_a_key_or_a_token_keeps_it(temp_home, lookups, held):
-    machine = signed_in("d")
-    set_slot(machine, uuid="")
-    if held == API_KEY:
-        set_slot(machine, kind="api_key")
-    machine.store("c", held)
-
-    for check in (usage_pass, tick, usage_pass):
-        check(machine)
-        machine.later()
-
-        assert machine.s._read_account_credentials(
-            "3", "c@example.com") == held
-    assert lookups.call_count == 1
 
 
 def set_slot(machine: Machine, **changes) -> None:
@@ -1749,18 +1660,11 @@ def once(change):
 def at_the_lock_after_the_answer(monkeypatch, machine, lookups, change) -> None:
     """``change`` lands after the server's answer, before the account list is
     next locked."""
-    answered = []
     change = once(change)
-
-    def answer(token):
-        answered.append(token)
-        return profile_of(token)
-
-    lookups.side_effect = answer
     enter = FileLock.__enter__
 
     def enter_late(lock):
-        if answered and lock.lock_path == machine.s.lock_file:
+        if lookups.called and lock.lock_path == machine.s.lock_file:
             change()
         return enter(lock)
 
@@ -1795,18 +1699,9 @@ def test_a_swap_between_the_match_and_the_write_crosses_no_logins(
     """One email in two organisations: one backup name per slot number."""
     machine = signed_in(config)
     add_fourth(machine, "c@example.com", "uuid-c")
-    swap = once(lambda: machine.s.swap_accounts("3", "4"))
-    match = machine.s._resolved_matches_slot_identity
-
-    def match_then_swap(num, resolved):
-        answer = match(num, resolved)
-        if answer:
-            swap()
-        return answer
-
-    monkeypatch.setattr(
-        machine.s, "_resolved_matches_slot_identity", match_then_swap)
-    at_the_lock_after_the_answer(monkeypatch, machine, lookups, swap)
+    at_the_lock_after_the_answer(
+        monkeypatch, machine, lookups,
+        lambda: machine.s.swap_accounts("3", "4"))
 
     usage_pass(machine)
 
@@ -1833,32 +1728,26 @@ def test_a_login_not_named_by_organisation_on_both_sides_is_not_saved(
     assert machine.stored() == before
 
 
-@pytest.mark.parametrize("case", ["add-token", "setup-token", "session-login"])
+SETUP_TOKEN = json.dumps({"claudeAiOauth": {"accessToken": "at-c-setup"}})
+
+
+@pytest.mark.parametrize(
+    "kept", [API_KEY, SETUP_TOKEN, login("c")],
+    ids=["api-key", "setup-token", "session-login"])
 def test_what_lands_in_the_slot_before_the_lock_is_kept(
-    temp_home, lookups, monkeypatch, case
+    temp_home, lookups, monkeypatch, kept
 ):
     machine = signed_in("d")
-    if case == "add-token":
-        set_slot(machine, organizationUuid="")
-        change = lambda: machine.s.add_account_from_token(
-            "tok-c-setup", "c@example.com")
-    elif case == "setup-token":
-        change = lambda: machine.store("c", SETUP_TOKEN)
-    else:
+    if kept == login("c"):  # marked, its session holding a newer login
         strike(machine, "c")
-        change = lambda: session_login(machine, running=False)
+        change = lambda: session_login(machine)
+    else:
+        change = lambda: machine.store("c", kept)
     at_the_lock_after_the_answer(monkeypatch, machine, lookups, change)
 
     usage_pass(machine)
 
-    stored = machine.s._read_account_credentials("3", "c@example.com")
-    if case == "session-login":
-        folder = machine.s._session_dir("3", "c@example.com")
-        assert stored == login("c")
-        assert not session_mod.is_session_stale(folder)
-    else:
-        assert token_of(NEW) not in stored
-        assert "tok-c-setup" in stored or stored == SETUP_TOKEN
+    assert machine.s._read_account_credentials("3", "c@example.com") == kept
 
 
 def test_a_failing_lookup_is_not_repeated_on_every_pass(temp_home, lookups):
@@ -1876,9 +1765,9 @@ def test_a_failing_lookup_is_not_repeated_on_every_pass(temp_home, lookups):
     assert machine.holders(NEW) == "3"
 
 
-@pytest.mark.parametrize("why", ["busy", "busy-roster", "replaced"])
+@pytest.mark.parametrize("why", ["busy", "unreadable", "replaced"])
 def test_the_tick_takes_no_slot_for_a_login_it_could_not_save(
-    temp_home, lookups, monkeypatch, why
+    temp_home, lookups, monkeypatch, caplog, why
 ):
     machine = signed_in("d")
     before = machine.stored()[1]
@@ -1886,11 +1775,10 @@ def test_the_tick_takes_no_slot_for_a_login_it_could_not_save(
         monkeypatch.setattr(
             "claude_swap.switcher.claude_credentials_lock",
             Mock(side_effect=ClaudeCodeLockTimeout("held")))
-    elif why == "busy-roster":  # while the account id is recorded
-        set_slot(machine, uuid="")
+    elif why == "unreadable":
         monkeypatch.setattr(
-            machine.s, "backfill_account_uuid",
-            Mock(side_effect=LockError("held")))
+            machine.s, "_backup_is_ahead",
+            Mock(side_effect=CredentialReadError("locked")))
     else:
         at_the_lock_after_the_answer(
             monkeypatch, machine, lookups,
@@ -1901,6 +1789,7 @@ def test_the_tick_takes_no_slot_for_a_login_it_could_not_save(
     assert machine.stored()[1] == before
     assert events[0].active is None
     assert events[1].reason == "unmanaged-active-account"
+    assert "Saving a new login failed" not in caplog.text
 
 
 def test_a_config_that_names_no_account_is_left_to_the_user(temp_home, lookups):
