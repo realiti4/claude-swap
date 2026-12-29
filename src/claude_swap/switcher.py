@@ -7452,7 +7452,8 @@ class ClaudeAccountSwitcher:
         organisation ``profile`` names, asking nothing.
 
         Returns the slot that holds the login afterwards, else None. Raises
-        :class:`LockError` while a lock is held elsewhere.
+        :class:`LockError` while a lock is held elsewhere. A failed safety copy
+        of the stored login raises too and leaves the slot as it was.
         """
         uuid, org = profile["uuid"], profile.get("organizationUuid")
         if not org:

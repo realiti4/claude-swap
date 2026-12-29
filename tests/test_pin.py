@@ -1462,18 +1462,44 @@ def test_a_dry_run_saves_no_login(temp_home, lookups):
     lookups.assert_not_called()
 
 
-def test_a_later_dated_login_the_save_replaces_is_copied(temp_home, lookups):
-    """The stored login is dated later and ends sooner, so it may be the one of
-    a later sign-in."""
-    machine = signed_in("a")
+def signed_in_over_a_later_dated_login(config: str) -> tuple[Machine, str]:
+    """NEW live, and slot 3 storing a login dated later that ends sooner, so it
+    may be the one of a later sign-in."""
+    machine = signed_in(config)
     stored = json.loads(login("c", stamp="c"))
     stored["claudeAiOauth"]["refreshTokenExpiresAt"] += 60_000
     machine.store("c", json.dumps(stored))
+    return machine, json.dumps(stored)
+
+
+def test_a_later_dated_login_the_save_replaces_is_copied(temp_home, lookups):
+    machine, stored = signed_in_over_a_later_dated_login("a")
 
     usage_pass(machine)
 
     assert machine.holders(NEW) == "3"
-    assert token_of(json.dumps(stored)) in machine.set_aside()
+    assert token_of(stored) in machine.set_aside()
+
+
+@pytest.mark.parametrize("config", ["d", "a"], ids=["unmanaged-name", "managed"])
+def test_a_save_whose_safety_copy_fails_leaves_the_stored_login(
+    temp_home, lookups, monkeypatch, config
+):
+    machine, stored = signed_in_over_a_later_dated_login(config)
+
+    with monkeypatch.context() as broken:
+        broken.setattr(
+            machine.s._store, "_write_unclaimed_credential",
+            Mock(side_effect=OSError))
+        usage_pass(machine)
+
+    assert machine.holders(stored) == "3"
+
+    machine.later()
+    usage_pass(machine)
+
+    assert machine.holders(NEW) == "3"
+    assert machine.set_aside().count(token_of(stored)) == 1
 
 
 @pytest.mark.parametrize("config", ["d", "a"], ids=["unmanaged-name", "managed"])
