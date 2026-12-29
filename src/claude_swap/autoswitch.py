@@ -1776,8 +1776,9 @@ class AutoSwitchEngine:
                 t22  1->2   account 2 still 2.0 pts, still 400h out
 
             Every return won because the ACTIVE burned down, never because the
-            target recovered. So the release asks the one question the ranking
-            cannot: is the account we left better than when we left it?
+            target recovered. So the release asks what the ranking cannot: is
+            the account we left better than when we left it? Or has the active
+            reached its line while that account has room for the work?
 
             ON BOTH AXES AN ACCOUNT CAN IMPROVE ON, each with its own margin —
             ``SPENT_HEADROOM_PCT`` of headroom (below that an edge is under two
@@ -2213,12 +2214,12 @@ class AutoSwitchEngine:
         RELEASED when the account we left now beats us by the margin the
         all-above ranking uses (`_all_above_margin_met`): that is not the flip
         this bars, it is a move the outbound leg would have made on its own
-        merits — BUT ONLY IF IT HAS ACTUALLY RECOVERED. The ratio compares
-        against the ACTIVE, and the active burns, so ungated it comes true on
-        a target that has done nothing. Measured on the cited walk, the barred
-        account held 4.0 pts at departure and 4.0 pts at every return; the
-        ratio fired purely because the active fell to 2.0, which is the flap
-        arriving through the release instead of through the ranking.
+        merits. BUT ONLY IF `_left_account_recovered` SAYS SO. The ratio
+        compares against the ACTIVE, and the active burns, so ungated it comes
+        true on a target that has done nothing. Measured on the cited walk, the
+        barred account held 4.0 pts at departure and 4.0 pts at every return;
+        the ratio fired purely because the active fell to 2.0, which is the
+        flap arriving through the release instead of through the ranking.
         `recovered` is that gate, computed once per snapshot by
         `_left_account_recovered` and shared with the leaves-nothing retry in
         `_rank` so the two cannot disagree.
@@ -2246,9 +2247,8 @@ class AutoSwitchEngine:
         EMPTINESS ALONE IS NOT THE RELEASE, though — see `_rank`. At n=2 the
         barred ranking is always empty, so an emptiness-only retry is a no-op
         at exactly the fleet size the flap was reported on. Both the retry and
-        the ratio above are gated on `recovered`, which is the one question the
-        ranking cannot answer: is this a different account from the one we
-        left, or only a different active?
+        the ratio above are gated on `recovered`, which answers what the
+        ranking cannot (`_left_account_recovered`).
         """
         if thresholds is None:
             thresholds = ThresholdMap({}, settings.threshold)
@@ -2307,13 +2307,13 @@ class AutoSwitchEngine:
         # than a decision value (`active-stale`, below).
         entries: Mapping[str, UsageEntry] | None = None,
     ) -> bool:
-        """Is the account we left a better proposition than when we left it?
+        """Is the account we left worth taking again?
 
         This is the release the bar needs and the ranking cannot supply. A bar
         that leaves nothing is a stall, but "leaves nothing" is also what every
         flap looks like on two accounts, so lifting on emptiness alone lifts
-        always. The distinction is not in the present state — it is between the
-        present and the moment of departure, which is why `_perform` records
+        always. For the headroom and recovery legs the distinction is between
+        the present and the moment of departure, which is why `_perform` records
         that moment (`leftHeadroom` / `leftRecoveryAt`) alongside
         `lastSwitchFrom`.
 
@@ -2365,13 +2365,18 @@ class AutoSwitchEngine:
         its own schedule, without the active ever needing to burn down to it.
 
         THE ORDINARY PATH HAS A REAL BASELINE (`leftHeadroom` is a number,
-        not null), so it gets three legs, checked in this order, each with
-        the margin its axis already uses. Burn cannot manufacture any of
-        them: headroom rises only when a window rolls over, the ratio needs
-        the active to lose more than half its remaining headroom AND clear
-        an extra `SPENT_HEADROOM_PCT` on top, and the binding reset moves
-        nearer only when a nearer window starts binding.
+        not null), so it gets four legs, checked in this order, each with
+        the margin its axis already uses. The first is for the active
+        reaching its line. Burn cannot manufacture the other three: headroom
+        rises only when a window rolls over, the ratio needs the active to
+        lose more than half its remaining headroom AND clear an extra
+        `SPENT_HEADROOM_PCT` on top, and the binding reset moves nearer only
+        when a nearer window starts binding.
 
+          at line     the active is at its line and the account left has at
+                      least `hysteresis_pct` points of room under each of
+                      its own. With a margin above 0 this cannot flap: an
+                      account left at its line has no room under it.
           dominance   `> active x HORIZON_HEADROOM_RATIO + SPENT_HEADROOM_PCT`
                       against the ACTIVE. A peer moved AWAY from for a reason
                       other than headroom (e.g. consume-first's reset
@@ -2523,6 +2528,17 @@ class AutoSwitchEngine:
                 )
                 and peer_recovery_ts < active_recovery_ts - RECOVERY_HYSTERESIS_S
             )
+        # The active is at its line and the account left has room for the work.
+        if current is not None:
+            active = self._binding(usage.get(current), settings, thresholds[current])
+            room = self._room(usage.get(barred), settings, thresholds[barred])
+            if (
+                active is not None
+                and active.over
+                and room is not None
+                and room >= settings.hysteresis_pct
+            ):
+                return True
         # Dominance over the ACTIVE, only reached once a real baseline is
         # confirmed to exist above -- a peer that was already miles ahead of
         # the active at departure (moved for a DIFFERENT reason -- e.g.
