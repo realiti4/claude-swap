@@ -80,6 +80,7 @@ from claude_swap.credentials import approve_api_key, looks_like_api_key
 from claude_swap.exceptions import (
     AccountNotFoundError,
     ClaudeCodeLockTimeout,
+    ClaudeSwitchError,
     CredentialReadError,
     LockError,
     SessionError,
@@ -150,10 +151,9 @@ SHARE_MANIFEST = ".cswap-shared.json"
 # session, not a duplicate.
 QUARANTINE_DIRNAME = "history-conflicts"
 
-# Deferred-invalidation marker: the backup moved to a login the profile does
-# not hold while a session was live (we never pull credentials out from under
-# a running claude), so the profile must be re-bootstrapped on the next
-# non-live `cswap run` even if it still passes the local reuse check.
+# Deferred-invalidation marker: the profile may still hold a superseded login,
+# so it must be re-bootstrapped on the next non-live `cswap run` even if it
+# still passes the local reuse check.
 STALE_MARKER = ".cswap-stale-credentials"
 
 # The user-scope MCP key mirrored from the default profile's .claude.json.
@@ -195,7 +195,7 @@ _STAGED_CLEANUP_LOCK_TIMEOUT = 5.0
 def stale_marker_for(session_dir: Path) -> Path:
     """Where a profile's stale marker is WRITTEN: a SIBLING of the profile dir.
 
-    Not a child. One of the two writers is the fallback for a session-dir
+    Not a child. One of the writers is the fallback for a session-dir
     invalidation that just failed, and the faults it exists for — EACCES on
     the session dir, a read-only mount — are faults on that same directory.
     A child marker therefore asks the very directory that denied the unlink
@@ -250,7 +250,8 @@ def clear_session_stale(session_dir: Path) -> bool:
 
 
 def mark_session_stale(session_dir: Path) -> bool:
-    """Flag a live session profile for re-bootstrap once it exits.
+    """Flag a profile that may still hold a superseded login for re-bootstrap;
+    a live one is re-bootstrapped once it exits.
 
     Returns whether the marker landed. It can still fail — a read-only mount
     denies the sibling as surely as the child — and the caller that reaches
@@ -548,6 +549,31 @@ def read_config_dir_credentials(
         # ValueError covers UnicodeDecodeError: a byte-corrupt file is "no
         # readable credential material", not an error to propagate.
         return None
+
+
+def _holds_login(session_dir: Path) -> bool:
+    """Whether a profile holds a login that seeding it would overwrite.
+
+    A login whose tokens are both empty is not one: Claude Code empties them
+    when a refresh is refused. An unreadable Keychain item may hold one, and so
+    may a credentials file that cannot be read or is not JSON.
+    """
+    from claude_swap import oauth as _oauth
+
+    try:
+        creds = read_config_dir_credentials(str(session_dir), strict_keychain=True)
+        if creds is None:
+            # None is also the answer for a file that could not be read.
+            creds = (session_dir / ".credentials.json").read_text(encoding="utf-8")
+        if not creds.strip():
+            return False
+        json.loads(creds)
+    except FileNotFoundError:
+        return False
+    except (CredentialReadError, OSError, ValueError):
+        return True
+    data = _oauth.extract_oauth_data(creds)
+    return bool(data and (data.get("accessToken") or data.get("refreshToken")))
 
 
 def read_session_identity(session_dir: Path) -> tuple[str, str] | None:
@@ -1330,9 +1356,9 @@ class SessionManager:
         self._ensure_not_api_key(account_num, email)
         session_dir = session_dir_for(self.switcher.backup_dir, account_num, email)
 
-        # Deferred invalidation: backup credentials changed while this profile
-        # was live, so its credentials are presumed stale even if they still
-        # pass the local reuse check. Honored only when no session is live —
+        # Deferred invalidation: this profile may still hold a superseded login,
+        # so it is presumed stale even if it still passes the local reuse check.
+        # Honored only when no session is live:
         # a second `cswap run` joining a live session must not invalidate
         # under the running claude (the marker survives for later).
         stale = is_session_stale(session_dir) and profile_is_quiescent(session_dir)
@@ -1350,6 +1376,11 @@ class SessionManager:
             self._sync_sharing(session_dir, share, share_history)
             return session_dir, account_num, email
 
+        # A running session may still hold the backup's refresh token, so a
+        # launch that must leave its profile alone is refused before the POST.
+        self._refuse_to_reseed_under_a_session(
+            session_dir, account_num, email, org_uuid
+        )
         # One refresh so the profile starts with a fresh access token —
         # BEFORE the bootstrap lock (the gate takes the same non-reentrant
         # FileLock and POSTs over the network, which must never run under a
@@ -1469,9 +1500,10 @@ class SessionManager:
             self._resolve_expecting(account_num, identity)
             # Re-evaluate the marker under the lock, then re-check validity:
             # another `cswap run` may have bootstrapped while we waited.
+            dropped = False
             if is_session_stale(session_dir) and profile_is_quiescent(session_dir):
                 self.switcher._invalidate_session_credentials(account_num, email)
-                clear_session_stale(session_dir)
+                dropped = True
             if self._is_session_valid(session_dir, email, org_uuid):
                 # Valid, but possibly not on the generation WE just paid for.
                 # The consume above runs outside this lock (it POSTs), so a
@@ -1493,36 +1525,22 @@ class SessionManager:
                 # guard most and had it least. Deferring costs the peer a
                 # generation it can still refresh from; rewriting costs it the
                 # session.
-                if not self._profile_matches_backup(
-                    session_dir, account_num, email
+                # A login dropped above is always written again: with its
+                # Keychain item left behind, the probe can still say "valid".
+                if (
+                    dropped
+                    or not self._profile_matches_backup(
+                        session_dir, account_num, email
+                    )
                 ) and profile_is_quiescent(session_dir):
                     self._bootstrap(session_dir, account_num, email, org_uuid)
                 self._sync_sharing(session_dir, share, share_history)
                 return session_dir, account_num, email
 
-            # Seeding would overwrite another account's login a session is using.
-            # A record that cannot be read may be that session's.
-            if session_identity_drifted(session_dir, email, org_uuid):
-                live, unreadable = scan_live_sessions(session_dir)
-                if live:
-                    raise SessionError(
-                        f"Account-{account_num} ({email}): a Claude session signed "
-                        "in to another account runs in its session profile (PID "
-                        f"{', '.join(str(s.pid) for s in live)}), so nothing in the "
-                        "profile was changed. Exit it and run this again to sign "
-                        f"the profile in as Account-{account_num}. cswap does not "
-                        "copy the other account's login out: to store that account, "
-                        f"sign in to it with cswap login.{session_details(live)}"
-                    )
-                if unreadable:
-                    raise SessionError(
-                        f"Account-{account_num} ({email}): its session profile is "
-                        f"signed in to another account, and {unreadable} session "
-                        "record(s) in it could not be read, so whether a Claude "
-                        "session still runs there cannot be determined. Nothing in "
-                        f"the profile was changed. Inspect {session_dir / 'sessions'} "
-                        "and remove or repair them, then run this again."
-                    )
+            # A session may have started there since the check above.
+            self._refuse_to_reseed_under_a_session(
+                session_dir, account_num, email, org_uuid
+            )
             self._bootstrap(session_dir, account_num, email, org_uuid)
             self._sync_sharing(session_dir, share, share_history)
 
@@ -1561,6 +1579,54 @@ class SessionManager:
 
         return session_dir, account_num, email
 
+    def _refuse_to_reseed_under_a_session(
+        self, session_dir: Path, account_num: str, email: str, org_uuid: str
+    ) -> None:
+        """Raise when seeding would replace a login a session may be using.
+
+        That login is another account's, or the profile's own when the probe
+        did not confirm it. A session record that cannot be read may be a
+        running session's.
+        """
+        live, unreadable = scan_live_sessions(session_dir)
+        if not live and not unreadable:
+            return
+        drifted = session_identity_drifted(session_dir, email, org_uuid)
+        if not drifted and not _holds_login(session_dir):
+            return
+        unconfirmed = "could not be confirmed with `claude auth status`"
+        pids = ", ".join(str(s.pid) for s in live)
+        if not live:
+            state = (
+                "its session profile is signed in to another account"
+                if drifted
+                else f"the login in its session profile {unconfirmed}"
+            )
+            why = (
+                f"{state}, and {unreadable} session record(s) in it could not be "
+                "read, so whether a Claude session still runs there cannot be "
+                "determined. Nothing in the profile was changed. Inspect "
+                f"{session_dir / 'sessions'} and remove or repair them, then run "
+                "this again."
+            )
+        elif drifted:
+            why = (
+                "a Claude session signed in to another account runs in its "
+                f"session profile (PID {pids}), so nothing in the profile was "
+                "changed. Exit it and run this again to sign the profile in as "
+                f"Account-{account_num}. cswap does not copy the other account's "
+                "login out: to store that account, sign in to it with cswap "
+                f"login.{session_details(live)}"
+            )
+        else:
+            why = (
+                f"a Claude session runs in its session profile (PID {pids}), and "
+                f"its login {unconfirmed}, so nothing in the profile was changed. "
+                "Run this again. Close that instance first if this repeats."
+                f"{session_details(live)}"
+            )
+        raise SessionError(f"Account-{account_num} ({email}): {why}")
+
     def _profile_matches_backup(
         self, session_dir: Path, account_num: str, email: str
     ) -> bool:
@@ -1588,6 +1654,49 @@ class SessionManager:
         self, session_dir: Path, account_num: str, email: str, org_uuid: str
     ) -> None:
         """Seed the session profile from backup storage. Caller holds the lock."""
+        # The seed replaces the profile's login, so a newer one is saved to the
+        # slot first and seeded from there. Both reads are strict: a lenient one
+        # answers the older seed file for a Keychain item it cannot read. A
+        # profile marked stale is due to be replaced, readable or not.
+        try:
+            ahead = self.switcher._session_profile_ahead(
+                account_num, email, org_uuid, strict=True
+            )
+        except CredentialReadError as e:
+            raise self._unreadable_profile_error(account_num) from e
+        if ahead:
+            held = (
+                f"Account-{account_num}: the session profile holds a newer "
+                "login than the stored one"
+            )
+            try:
+                adopted = self.switcher._adopt_session_credential_locked(
+                    account_num, email, org_uuid, strict=True
+                )
+            except CredentialReadError as e:
+                raise self._unreadable_profile_error(account_num) from e
+            except (ClaudeSwitchError, OSError) as e:
+                raise SessionError(
+                    f"{held}, and saving it to the slot failed ({e}). The "
+                    "profile is left as it is. Fix that and run this again."
+                ) from e
+            if adopted is None:
+                raise SessionError(
+                    f"{held}. It is not saved to the slot while a Claude "
+                    "instance runs in the profile, while a session record in "
+                    f"{session_dir / 'sessions'} cannot be read, or while "
+                    f"{session_dir / '.claude.json'} names no account, so the "
+                    "profile is left as it is. Close that instance and run this "
+                    "again; if it stops here again, run "
+                    f"{self._sign_in_remedy(account_num, email)}."
+                    f"{session_details(scan_live_sessions(session_dir)[0])}"
+                )
+            if not adopted:
+                raise SessionError(
+                    f"{held}, and it could not be read again to save it to the "
+                    "slot. The profile is left as it is. Run this again."
+                )
+
         # Checked here, on the login about to be copied, and before anything
         # of the profile is touched. The consume gate's own check does not
         # cover every way in: it reports success without reaching it when the
@@ -1604,13 +1713,7 @@ class SessionManager:
         )
         if not creds:
             if unreadable:
-                # Third copy of the switch path's message; same reason not to
-                # send the user to a re-add over a locked Keychain.
-                raise SessionError(
-                    f"Account-{account_num}'s backup is in the macOS Keychain "
-                    f"but it is unreadable right now (locked or no GUI "
-                    f"session). Retry from a GUI terminal; do not re-add."
-                )
+                raise self._unreadable_backup_error(account_num)
             raise SessionError(
                 f"Account-{account_num} has no stored credentials. "
                 f"Re-add with: cswap --add-account --slot {account_num}"
@@ -1684,7 +1787,36 @@ class SessionManager:
 
         # Claude reads the keychain before the plaintext file, so a stale hashed
         # entry from an earlier profile at this path would shadow the seed.
-        delete_macos_keychain_entry(session_dir)
+        if not delete_macos_keychain_entry(session_dir):
+            from claude_swap import oauth as _oauth
+
+            service = keychain_service_name(session_dir)
+            try:
+                item = _keychain_entry(service, strict=True)
+            except macos_keychain.KEYCHAIN_ERRORS:
+                item = None  # cannot tell
+            # A setup token's fingerprint covers the whole text, which Claude
+            # may have added keys to, so the access token is compared too.
+            token = _oauth.access_token_fingerprint(creds)
+            if (
+                item
+                and _oauth.credential_fingerprint(item)
+                != _oauth.credential_fingerprint(creds)
+                and not (token and _oauth.access_token_fingerprint(item) == token)
+            ):
+                # Unmarked, the next run would reuse the profile on that login.
+                if not mark_session_stale(session_dir):
+                    self._logger.error(
+                        "Account %s's session profile kept a Keychain item and "
+                        "could not be marked stale.", account_num,
+                    )
+                raise SessionError(
+                    f"Account-{account_num} ({email}): the session profile's "
+                    "Keychain item still holds another login than the stored "
+                    "one and could not be deleted. Claude would use that one, "
+                    "so nothing was started. Delete the item named "
+                    f'"{service}" in Keychain Access, then run this again.'
+                )
 
         creds_path = session_dir / ".credentials.json"
         atomic_write_text(creds_path, creds)
@@ -1693,9 +1825,44 @@ class SessionManager:
         existing["hasCompletedOnboarding"] = True
         existing.setdefault("theme", config_data.get("theme") or "dark")
         atomic_write_text(config_path, json.dumps(existing, indent=2))
+        # Seeded: a mark left now would drop what the session rotates next.
+        clear_session_stale(session_dir)
 
         self._logger.info(
             f"Bootstrapped session profile for account {account_num} at {session_dir}"
+        )
+
+    @staticmethod
+    def _sign_in_remedy(account_num: str, email: str) -> str:
+        """The command that stores a new login for the slot. `cswap login`
+        refuses a slot under the token placeholder address."""
+        from claude_swap.switcher import TOKEN_PLACEHOLDER_DOMAIN
+
+        if email.endswith(TOKEN_PLACEHOLDER_DOMAIN):
+            return (
+                f"'cswap add-token --slot {account_num} --email {email}' "
+                "with a new token"
+            )
+        return f"'cswap login {account_num}'"
+
+    @staticmethod
+    def _unreadable_backup_error(account_num: str) -> SessionError:
+        # An unreadable login is not a missing one: never send the user to a
+        # re-add over it.
+        return SessionError(
+            f"Account-{account_num}'s stored login cannot be read right now. "
+            "On macOS, if the Keychain is locked or there is no GUI session, "
+            "retry from a GUI terminal. If its credential file cannot be read, "
+            "fix access to the file and retry. Do not re-add."
+        )
+
+    @staticmethod
+    def _unreadable_profile_error(account_num: str) -> SessionError:
+        return SessionError(
+            f"Account-{account_num}: the session profile's Keychain item "
+            "cannot be read right now (locked or no GUI session), and it may "
+            "hold a newer login than the stored one. Retry from a GUI "
+            "terminal; do not re-add."
         )
 
     @staticmethod
