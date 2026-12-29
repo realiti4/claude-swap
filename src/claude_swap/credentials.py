@@ -335,12 +335,16 @@ def merge_shared_credential_fields(
     ``keychainOverflow`` pointer on either side that carries more than
     ``slot`` and ``key`` (or is not a dict): the target's own pointer, or
     none, is kept as stored. All other target fields pass
-    through untouched. Returns ``target_credentials`` unchanged when it is
-    not a JSON credential object carrying a Claude login (managed API keys
-    and opaque legacy shapes stay activatable verbatim).
+    through untouched. A target holding only shared keys, which is how a slot
+    whose login lives outside this store backs up, is composed the same way.
+    Returns ``target_credentials`` unchanged when it is neither that nor a
+    JSON credential object carrying a Claude login (managed API keys and
+    opaque legacy shapes stay activatable verbatim).
     """
     target = _credential_object(target_credentials)
-    if target is None or "claudeAiOauth" not in target:
+    if target is None or not (
+        "claudeAiOauth" in target or target.keys() <= SHARED_CREDENTIAL_KEYS
+    ):
         return target_credentials
 
     composed = {
