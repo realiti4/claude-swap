@@ -18804,7 +18804,7 @@ class TestStrikeUnderAReadThatCannotTell:
     ):
         s = self._struck(sample_sequence_data, struck="old", backup="new")
         monkeypatch.setattr(s, "current_account_number", lambda: "2")
-        assert s._store._read_active_credentials() == ("", False, False)
+        assert s._store._read_active_credentials() == ("", False, False, None)
 
         assert s._slot_token_dead("2", self.EMAIL) is False
 
