@@ -14752,6 +14752,7 @@ class TestSwitchRemoveGatesAcceptAlias:
             switcher.switch_to("dev")
         perform.assert_called_once_with(
             "2", emit_output=True, force_activate=False, provenance=None,
+            proceed_if=None,
         )
 
     def test_switch_to_unknown_alias_raises_account_not_found_not_validation(
@@ -15047,6 +15048,96 @@ class TestDisableEnableAccount:
         with pytest.raises(AccountNotFoundError):
             s.set_account_disabled("99", True)
 
+    # -- the mark for an account disabled while in use ----------------------
+
+    def _on_1(self, temp_home: Path) -> ClaudeAccountSwitcher:
+        """Two accounts, the live login being slot 1's stored one."""
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com")
+        self._make_live(temp_home, "a@example.com", 1)
+        (temp_home / ".claude" / ".credentials.json").write_text(
+            s._read_account_credentials("1", "a@example.com"))
+        return s
+
+    def _marked(self, s: ClaudeAccountSwitcher) -> list[str]:
+        accounts = s._get_sequence_data()["accounts"]
+        return [n for n, a in accounts.items() if a.get("disabledInUse")]
+
+    def test_only_the_account_in_use_is_marked(self, temp_home, capsys):
+        s = self._on_1(temp_home)
+        s.set_account_disabled("2", True)
+        assert self._marked(s) == []
+        assert "cswap switch" not in capsys.readouterr().out
+
+        s.set_account_disabled("1", True)
+        assert self._marked(s) == ["1"] and s.was_disabled_in_use("1")
+        assert "cswap switch 1" in capsys.readouterr().out
+
+        s.set_account_disabled("1", False)
+        assert self._marked(s) == [] and not s.was_disabled_in_use("1")
+
+    def test_disabling_again_marks_the_account_the_login_is_on(
+        self, temp_home, capsys
+    ):
+        s = self._on_1(temp_home)
+        s.set_account_disabled("2", True)
+        # A login made outside cswap: the record still names account 1.
+        self._make_live(temp_home, "b@example.com", 2)
+        capsys.readouterr()
+
+        s.set_account_disabled("2", True)
+
+        assert self._marked(s) == ["2"]
+        out = capsys.readouterr().out
+        assert "already disabled" in out and "cswap switch 2" in out
+
+    @pytest.mark.parametrize("force", [False, True])
+    def test_a_switch_drops_the_mark_and_a_failed_one_keeps_it(
+        self, temp_home, force
+    ):
+        s = self._on_1(temp_home)
+        s.set_account_disabled("1", True)
+        with patch.object(
+            s, "_read_target_credentials", side_effect=SwitchError("no")
+        ), pytest.raises(SwitchError):
+            s.switch_to("2", json_output=True, force=force)
+        assert self._marked(s) == ["1"]
+
+        s.switch_to("2", json_output=True, force=force)
+        assert self._marked(s) == []
+
+    @pytest.mark.parametrize("json_output", [False, True])
+    def test_switching_to_the_account_in_use_drops_the_mark(
+        self, temp_home, json_output
+    ):
+        s = self._on_1(temp_home)
+        s.set_account_disabled("1", True)
+
+        s.switch_to("1", json_output=json_output)
+
+        assert self._marked(s) == []
+        assert s.is_account_disabled("1")
+
+    def test_already_on_with_no_mark_takes_no_lock(self, temp_home):
+        s = self._on_1(temp_home)
+
+        # Another holder has the lock for the whole call.
+        with FileLock(s.lock_file):
+            result = s.switch_to("1", json_output=True)
+
+        assert result["reason"] == "already-active"
+
+    def test_swap_move_and_adding_again_keep_the_mark(self, temp_home):
+        s = self._on_1(temp_home)
+        s.set_account_disabled("1", True)
+        s.swap_accounts("1", "2")
+        assert self._marked(s) == ["2"]
+        s.move_account("2", "7")
+        assert self._marked(s) == ["7"]
+        s.add_account(slot=5, assume_yes=True)
+        assert self._marked(s) == ["5"] and s.was_disabled_in_use("5")
+
     # -- effect on rotation / strategies -----------------------------------
 
     def test_rotation_skips_disabled_slot(self, temp_home, capsys):
@@ -15154,17 +15245,6 @@ class TestDisableEnableAccount:
         assert s.is_account_disabled("2") is False
 
     # -- warnings ----------------------------------------------------------
-
-    def test_disable_active_account_warns_but_sets_flag(self, temp_home, capsys):
-        s = self._setup(temp_home)
-        self._seed(s, 1, "a@example.com")  # becomes active
-        self._seed(s, 2, "b@example.com")
-
-        s.set_account_disabled("1", True)
-
-        out = capsys.readouterr().out
-        assert "active account" in out
-        assert s.is_account_disabled("1") is True
 
     def test_disable_last_rotation_account_warns(self, temp_home, capsys):
         s = self._setup(temp_home)
