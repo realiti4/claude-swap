@@ -1442,8 +1442,8 @@ Defaults live in settings.json in the backup root; flags override them.
             "'consume-first' (proactively use the account whose weekly window "
             "resets soonest), 'priority-consume-first' (highest account "
             "priority, then soonest weekly reset; only targets below all switch lines), "
-            "or 'dynamic' (consume-first at a fixed 99%% line, moving early only "
-            "when weekly quota could otherwise lapse)"
+            "or 'dynamic' (consume-first, moving early only when weekly quota "
+            "could otherwise lapse)"
         ),
     )
     parser.add_argument(
@@ -1468,7 +1468,6 @@ Defaults live in settings.json in the backup root; flags override them.
     from claude_swap.printer import accent, yellowed
     from claude_swap.settings import (
         account_dialog_hint_due,
-        engine_settings,
         load_settings,
         merged_with_cli,
     )
@@ -1510,8 +1509,7 @@ Defaults live in settings.json in the backup root; flags override them.
                 error("Error: Do not run this script as root (unless running in a container)")
                 sys.exit(1)
 
-        # As the engine decides on them, so the banner below shows the same.
-        settings = engine_settings(merged_with_cli(load_settings(switcher.backup_dir), args))
+        settings = merged_with_cli(load_settings(switcher.backup_dir), args)
         engine = AutoSwitchEngine(
             switcher,
             settings,

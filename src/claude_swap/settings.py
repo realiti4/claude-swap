@@ -70,7 +70,7 @@ class AutoSwitchSettings:
     account is always taken. Under the ``consume-first`` and ``dynamic``
     strategies ``hysteresis_pct`` is instead the room a landing needs: that
     many points left under each of the target's own lines
-    (``lines.line_room``). ``dynamic`` has fixed lines (``engine_settings``).
+    (``lines.line_room``).
     """
 
     threshold: float = 90.0
@@ -90,21 +90,6 @@ class AutoSwitchSettings:
     # 5h/7d windows still have headroom. None = account-wide 5h/7d only
     # (default).
     model: str | None = None
-
-
-def engine_settings(settings: AutoSwitchSettings) -> AutoSwitchSettings:
-    """The settings the engine decides on.
-
-    ``dynamic`` spends every window up to 99% (an account's own threshold
-    replaces that) and lands an early move 2 points under it, whatever the
-    stored lines and margin say. Applied by whoever uses the settings, not on
-    load, so ``--strategy`` over a stored ``dynamic`` keeps the stored lines.
-    """
-    if settings.strategy != "dynamic":
-        return settings
-    return dataclasses.replace(
-        settings, threshold=99.0, weekly_threshold=None, hysteresis_pct=2.0
-    )
 
 
 @dataclass(frozen=True)

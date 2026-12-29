@@ -66,10 +66,10 @@ from claude_swap.poll_policy import (
 from claude_swap.settings import (
     AutoSwitchSettings,
     atomic_write_json,
-    engine_settings,
     log_unrecognized_keys,
     parse_model_names,
 )
+from claude_swap.subscription import identity_key
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.usage_store import (
     STALE_OK_S,
@@ -639,12 +639,13 @@ def _unread_since_blind_departure(
 def _observe_burn(
     raw: object, levels: Mapping[str, float], now: float
 ) -> tuple[dict, float]:
-    """Add this tick's weekly percents (by account number) to the burn record
-    ``raw``. Returns the new record and the burn: weekly points per second, all
-    accounts together, from the rises over the last ``BURN_WINDOW_S``, or 0
-    while the record covers less than ``BURN_MIN_SPAN_S``. A record that is
-    malformed, from the future or older than the window starts afresh, and so
-    does an account whose level was last seen by a tick longer ago than that.
+    """Add this tick's weekly percents to the burn record ``raw``, each under
+    its account's ``identity_key``: ``swap``/``move`` renumber slots. Returns
+    the new record and the burn: weekly points per second, all accounts
+    together, from the rises over the last ``BURN_WINDOW_S``, or 0 while the
+    record covers less than ``BURN_MIN_SPAN_S``. A record that is malformed,
+    from the future or older than the window starts afresh, and an account not
+    seen within the window leaves it.
 
     Two limits: points are counted alike on every plan, so plans of different
     sizes are judged roughly (``LAPSE_MARGIN`` allows a factor of two), and
@@ -652,22 +653,24 @@ def _observe_burn(
     """
     try:
         since, at = float(raw["since"]), float(raw["at"])
-        seen = {str(n): [float(v), float(t)] for n, (v, t) in raw["levels"].items()}
+        seen = {
+            str(key): [float(v), float(t)]
+            for key, (v, t) in raw["levels"].items()
+            if now - float(t) <= BURN_WINDOW_S
+        }
         rises = [[float(t), float(p)] for t, p in raw["rises"]]
     except (AttributeError, KeyError, TypeError, ValueError):
         at = -math.inf
     if not 0 <= now - at <= BURN_WINDOW_S:
         since, seen, rises = now, {}, []
-    for num, pct in levels.items():
-        last, read_at = seen.get(num, (None, now))
-        if now - read_at > BURN_WINDOW_S:
-            last = None
+    for key, pct in levels.items():
+        last = seen.get(key, (None,))[0]
         if last is not None and pct > last:
             rises.append([now, pct - last])
         # A fall of up to a point is jitter; a larger one is a window reset.
         if last is None or pct > last or pct < last - 1:
             last = pct
-        seen[num] = [last, now]
+        seen[key] = [last, now]
     rises = [[t, p] for t, p in rises if now - t <= BURN_WINDOW_S]
     record = {"since": since, "at": now, "levels": seen, "rises": rises}
     covered = now - since
@@ -678,19 +681,22 @@ def _observe_burn(
 
 def _quota_would_lapse(
     current: str, resets: Mapping[str, float], targets: Sequence[str],
-    usage: dict, thresholds: Mapping[str, float], burn: float, now: float,
+    usage: dict, thresholds: Mapping[str, float], weekly_threshold: float | None,
+    burn: float, now: float,
 ) -> bool:
     """Whether staying on ``current`` could leave weekly quota unspent.
 
     ``resets`` holds each account's weekly reset, ``targets`` the sooner ones
     that can be landed on now. Staying spends ``current`` first: its quota plus
     all due by a target's reset is compared with ``LAPSE_MARGIN`` of the burn.
+    Quota counts up to the line that stops the account on its weekly window.
     """
 
     def unspent(num: str) -> float:
         value = usage.get(num)
         pcts = _window_pcts(value if isinstance(value, dict) else None)
-        return thresholds[num] - pcts.get("7d", 0.0)
+        line = window_line("7d", thresholds[num], weekly_threshold)
+        return line - pcts.get("7d", 0.0)
 
     return any(
         unspent(current)
@@ -886,8 +892,6 @@ class AutoSwitchEngine:
         clock: Callable[[], float] = time.time,
     ):
         self.switcher = switcher
-        # ``dynamic`` decides on lines of its own, whoever built the settings.
-        settings = engine_settings(settings)
         self.settings = settings
         # Model(s) whose per-model weekly limit also binds the switch decision
         # (empty = account-wide 5h/7d only). ``settings.model`` is a comma-
@@ -1524,14 +1528,18 @@ class AutoSwitchEngine:
             return
         self._mutate_state(store)
 
-    def _measure_burn(self, usage: dict[str, dict | str | None]) -> float:
+    def _measure_burn(self, entries: Mapping[str, UsageEntry]) -> float:
         """This tick's burn (``_observe_burn``), kept in the state file so that
         a new engine per tick measures too. A dry run writes nothing: it keeps
-        its own record, seeded once from the file."""
+        its own record, seeded once from the file.
+
+        Each reading goes to the account it was collected for, not to whoever
+        has its slot by now."""
         levels = {
-            num: pct
-            for num, value in usage.items()
-            if isinstance(value, dict)
+            identity_key(*entry.identity): pct
+            for entry in entries.values()
+            if entry.identity
+            and isinstance(value := entry.decision_value(), dict)
             and (pct := _window_pcts(value).get("7d")) is not None
         }
         record = self._dry_burn if self.dry_run else None
@@ -1651,7 +1659,7 @@ class AutoSwitchEngine:
         )
 
         # Measured on every such tick, whatever it goes on to decide.
-        burn = self._measure_burn(usage) if dynamic else 0.0
+        burn = self._measure_burn(entries) if dynamic else 0.0
 
         if not self._model_check_done:
             self._check_model_names(quarantined, usage)
@@ -2038,7 +2046,8 @@ class AutoSwitchEngine:
                 if (reset := _seven_day_reset_ts(usage.get(num), decided_now))
             }
             if _quota_would_lapse(
-                current, resets, ordered, usage, thresholds, burn, decided_now
+                current, resets, ordered, usage, thresholds,
+                settings.weekly_threshold, burn, decided_now,
             ):
                 return False
             self._emit(NoSwitchEvent(

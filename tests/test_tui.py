@@ -1990,31 +1990,6 @@ class TestAutoScreen:
             assert app.threshold_pct == 90.0
             assert fake._poll_inputs_override is None
 
-    async def test_dynamic_shows_its_own_line_and_has_no_adjust(
-        self, tmp_path, fake_engine
-    ):
-        (tmp_path / "settings.json").write_text(json.dumps({
-            "schemaVersion": 1, "autoswitch": {
-                "strategy": "dynamic", "threshold": 85, "weeklyThreshold": 97,
-            },
-        }))
-        fake = FakeSwitcher(
-            [make_account(1, active=True), make_account(2)], tmp_path
-        )
-        app = make_app(fake)
-        assert (app.threshold_pct, app.weekly_threshold_pct) == (99.0, None)
-        async with app.run_test(size=(100, 40)) as pilot:
-            await self._open(pilot)
-            from textual.widgets import Static
-
-            assert "t" not in app.screen.active_bindings
-            await pilot.press("t", "right")
-            await pilot.pause()
-            summary = app.screen.query_one("#auto-summary", Static).render().plain
-            assert "threshold 99%" in summary
-            assert "session" not in summary and "weekly" not in summary
-            assert fake_engine.instances[0].applied_thresholds == []
-
     async def test_threshold_adjust_escape_exits_mode_not_screen(
         self, tmp_path, fake_engine
     ):

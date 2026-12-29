@@ -105,7 +105,6 @@ from claude_swap.process_detection import ClaudeSession, get_running_instances
 from claude_swap import poll_policy
 from claude_swap.settings import (
     UsageSettings,
-    engine_settings,
     load_settings,
     load_ui_settings,
     load_usage_settings,
@@ -2567,7 +2566,7 @@ class ClaudeAccountSwitcher:
         mtime = settings_stamp(self.backup_dir)
         if self._poll_inputs_cache is not None and self._poll_inputs_cache[0] == mtime:
             return self._poll_inputs_cache[1]
-        loaded = engine_settings(load_settings(self.backup_dir))
+        loaded = load_settings(self.backup_dir)
         inputs = (
             loaded.threshold,
             loaded.weekly_threshold,

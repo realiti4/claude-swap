@@ -329,6 +329,9 @@ class UsageEntry:
     # import-usage``) keeps every collector off this slot. Appended for the
     # same positional compatibility as ``claim_until``.
     held_until: float | None = None
+    # The account this reading was matched to at collect time. Its slot can be
+    # another account's by the time the reading is used.
+    identity: Identity | None = None
 
     def fresh(self, now: float, ttl: float = SERVE_TTL_S) -> bool:
         return self.fetched_at is not None and (now - self.fetched_at) <= ttl
@@ -1040,6 +1043,7 @@ class UsageStore:
                 claim_until=claim_until,
                 attempts_in_window=len(_pruned_attempts(row, now)),
                 held_until=held_until,
+                identity=identity,
             )
         return out
 
