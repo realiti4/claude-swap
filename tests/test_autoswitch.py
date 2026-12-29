@@ -10531,7 +10531,7 @@ class TestReturnAfterLogin:
         saved = case != "not-saved-at-first"
         h = self._harness(temp_home, strategy, saved=saved)
         stays = case in ("stays", "before-start")
-        fleet = self._fleet(h, (95 if stays else 50, 50, 50), (50, 100, 10))
+        fleet = self._fleet(h, (95 if stays else 50, 50, 100), (50, 100, 10))
         if case == "not-saved-at-first":
             assert h.tick_with_usage(fleet) is TickOutcome.NO_ACTION
             assert self._reasons(h)[-1] == "login-not-saved"
@@ -10542,10 +10542,10 @@ class TestReturnAfterLogin:
         elif case == "before-start":
             h.engine.stop()
             h.engine = h._make_engine()
-        if not stays:
-            h.tick_with_usage(fleet)
-            assert [e.to_ref["number"] for e in self._returns(h)] == [1]
-            assert h.switcher.current_account_number() == "1"
+        h.tick_with_usage(fleet)
+        assert [e.to_ref["number"] for e in self._returns(h)] == ([] if stays else [1])
+        assert h.switcher.current_account_number() == ("2" if stays else "1")
+        fleet["3"] = self._fleet(h, hours=(50, 100, 10))["3"]  # now 3 is free
         assert h.tick_with_usage(fleet) is TickOutcome.SWITCHED
         assert h.switcher.current_account_number() == "3"
 
