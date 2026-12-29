@@ -949,10 +949,18 @@ class AutoSwitchEngine:
         fingerprint = fingerprint or _refresh_fingerprint(
             self.switcher.read_account_credentials(number, email)
         )
+        # Migrated: a pre-org row has no organizationUuid, and a later backfill
+        # would make the account read as moved. Read before the state lock,
+        # because the backfill writes the roster.
+        row = ((self.switcher._get_sequence_data_migrated() or {})
+               .get("accounts", {}).get(number) or {})
 
         def add(state: dict) -> None:
             state.setdefault("quarantine", {})[number] = {
                 "email": email,
+                # An address is not an account: a personal and an organization
+                # slot can share one. A record on disk may lack this key.
+                "organizationUuid": row.get("organizationUuid") or "",
                 "reason": reason,
                 "at": _now_iso(),
                 "refreshTokenFingerprint": fingerprint,
@@ -971,19 +979,56 @@ class AutoSwitchEngine:
         is gone, so it re-enters rotation. An identity conflict needs more:
         that login works, so a renewal changes the fingerprint too, and the
         slot comes back only with a login of its own account.
+
+        A bar whose account moved to another slot (``swap``, ``move``) is
+        moved there with it.
         """
         quarantine = state.get("quarantine")
         if not isinstance(quarantine, dict) or not quarantine:
             return state
         to_release: list[tuple[str, dict, str, str]] = []
+        to_rekey: list[tuple[str, dict, str]] = []
         refused: list[tuple[str, dict, str]] = []
+        roster = (
+            self.switcher._get_sequence_data_migrated() or {}
+        ).get("accounts", {})
+
+        def _identity(num: str) -> tuple[str, str] | None:
+            row = roster.get(num)
+            if not isinstance(row, dict):
+                return None
+            return (row.get("email") or "", row.get("organizationUuid") or "")
+
+        def _recorded(e: dict) -> tuple[str, str | None]:
+            org = e.get("organizationUuid")
+            return (e.get("email", ""), org if isinstance(org, str) else None)
+
+        def _is(now: tuple[str, str] | None, rec: tuple[str, str | None]) -> bool:
+            if now is None or not rec[0]:
+                return False
+            # A record with no organization can only match on the address.
+            return now[0] == rec[0] if rec[1] is None else now == (rec[0], rec[1])
+
         for number, entry in quarantine.items():
-            email_now = self.switcher.account_email(number)
-            if not email_now or email_now != entry.get("email"):
+            account = _recorded(entry)
+            barred_email = account[0]
+            if not _is(_identity(number), account):
+                # swap and move take the login to another slot, so a release
+                # here would put a refused login back in rotation unchecked.
+                # Carry only to the one slot that holds the account: two is a
+                # guess. A record with no organization names an address, not
+                # an account, so it is never carried.
+                elsewhere = [] if account[1] is None else [
+                    n for n in roster if _is(_identity(n), account)
+                ]
+                if barred_email and len(elsewhere) == 1:
+                    to_rekey.append((number, entry, elsewhere[0]))
+                    continue
                 to_release.append(
-                    (number, entry, entry.get("email", ""), "account-replaced")
+                    (number, entry, barred_email, "account-replaced")
                 )
                 continue
+            email_now = barred_email  # the slot holds the recorded account
             # A failed read gives "", which is not a new login: judge nothing
             # from it.
             creds, unreadable = self.switcher._read_account_credentials_ex(
@@ -1006,7 +1051,7 @@ class AutoSwitchEngine:
                 if not own:
                     continue
             to_release.append((number, entry, email_now, "credentials-replaced"))
-        if not to_release and not refused:
+        if not to_release and not to_rekey and not refused:
             return state
 
         released: list[tuple[str, str, str]] = []
@@ -1014,11 +1059,22 @@ class AutoSwitchEngine:
         def settle(s: dict) -> None:
             q = s.get("quarantine")
             if isinstance(q, dict):
-                # Only an entry still the one judged: judging can make a request.
+                # Only an entry still the one judged: judging can make a
+                # request, and another engine may act meanwhile.
+                # Releases first: a released slot can be a carry target.
                 for number, entry, email, reason in to_release:
                     if q.get(number) == entry:
                         del q[number]
                         released.append((number, email, reason))
+                # Pop every source before writing a target: two slots that
+                # exchanged are each other's target.
+                carried: dict[str, dict] = {}
+                for number, entry, target in to_rekey:
+                    if q.get(number) == entry:
+                        carried[target] = q.pop(number)
+                # A slot's own record wins over a carried one.
+                for target, record in carried.items():
+                    q.setdefault(target, record)
                 for number, entry, fingerprint in refused:
                     if q.get(number) == entry:
                         q[number] = {
