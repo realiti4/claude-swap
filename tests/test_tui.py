@@ -27,8 +27,9 @@ from claude_swap.poll_policy import NO_PLAN_ERROR
 from claude_swap.settings import set_setting
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.tui import data as tui_data
+from claude_swap.tui.autoview import _full_candidates
 from claude_swap.tui.theme import Palette
-from claude_swap.tui.widgets import _full_marks
+from claude_swap.tui.widgets import _full_marks, full_minis
 from claude_swap.usage_store import UsageEntry
 from tests.test_switcher import _TWO_ORGS, _managing
 
@@ -2785,12 +2786,9 @@ def _row_accounts(scoped: bool = True) -> list[AccountSnapshot]:
         "api-key-account@example.com": UsageEntry(sentinel=USAGE_API_KEY),
         "long.name.of.a.team@example.net": UsageEntry(),
     }
-    accounts = [
-        make_account(n, active=n == 1, email=email, entry=usage)
-        for n, (email, usage) in enumerate(rows.items(), 1)
-    ]
-    due = time.time() + (132 * 60 + 10) * 60  # 5d 12h
-    accounts[4] = dataclasses.replace(accounts[4], login_expires_at=due)
+    accounts = [make_account(n, active=n == 1, email=email, entry=usage)
+                for n, (email, usage) in enumerate(rows.items(), 1)]
+    accounts[4] = dataclasses.replace(accounts[4], login_expires_at=time.time() + (132 * 60 + 10) * 60)  # 5d 12h
     return accounts
 
 
@@ -2811,10 +2809,8 @@ def _mark_accounts() -> list[AccountSnapshot]:
         ("idle@example.com", _entry(five_hour=ended, seven_day=_window(9, 3180),
                                     scoped=[{"name": "Sonnet", **ended}, {"name": "Fable", **ended}])),
     ]
-    accounts = [
-        make_account(n, active=n == 1, email=email, entry=usage)
-        for n, (email, usage) in enumerate(rows, 1)
-    ]
+    accounts = [make_account(n, active=n == 1, email=email, entry=usage)
+                for n, (email, usage) in enumerate(rows, 1)]
     accounts[1] = dataclasses.replace(
         accounts[1], alias="work", org_name="Acme", policy=AccountPolicy(threshold=75.0),
         subscription_plan={"plan": {"organizationType": "claude_team"}, "fetchedAt": time.time()},
@@ -2824,8 +2820,7 @@ def _mark_accounts() -> list[AccountSnapshot]:
 
 
 def _rows_app(tmp_path, rows: str = "short", scoped: bool = True, accounts=None, **autoswitch):
-    settings = {"ui": {"rows": rows}, "autoswitch": autoswitch}
-    (tmp_path / "settings.json").write_text(json.dumps(settings))
+    (tmp_path / "settings.json").write_text(json.dumps({"ui": {"rows": rows}, "autoswitch": autoswitch}))
     return make_app(FakeSwitcher(accounts or _row_accounts(scoped), tmp_path))
 
 
@@ -2878,11 +2873,11 @@ class TestRowForms:
     async def test_full_rows_do_not_wrap_at_80(self, tmp_path, fake_engine, scoped):
         short = await _both_lists(_rows_app(tmp_path, "short", scoped), 80)
         full = await _both_lists(_rows_app(tmp_path, "full", scoped), 80)
-        for (rows, height, box), (_, short_height, _) in zip(full, short):
+        for (rows, height, box), (short_rows, short_height, _) in zip(full, short):
             assert all(cell_len(row) <= box for row in rows), rows
             assert height == short_height
-        # With a third window the dashboard has no room and draws the short rows.
-        assert full[0][0] == short[0][0] if scoped else "7d(⟳" in full[0][0][0]
+            # With a full third window neither list has room: both draw the short rows.
+            assert rows == short_rows if scoped else "7d(⟳" in rows[0]
 
     async def test_full_rows_at_120(self, tmp_path, fake_engine):
         app = _rows_app(tmp_path, "full", model="Fable", weeklyThreshold=97)
@@ -2937,6 +2932,11 @@ class TestRowForms:
         assert rows[0].endswith("refresh token dead; run: cswap login 4")
         cloud = _full_marks(accounts[2], False, Palette.DARK).spans
         assert {span.style for span in cloud} == {Palette.DARK.muted}
+        ended, now = [accounts[3]], time.time()  # its note: muted in "Next best", as its short row
+        drawn = (full_minis(ended, now, 170, palette=Palette.DARK, tag_shown=bool, models=()),
+                 _full_candidates(ended, {}, (), now, 170, Palette.DARK))
+        styles = [{s.style for s in row.spans if "re-login" in row.plain[s.start:s.end]} for (row,) in drawn]
+        assert styles == [{Palette.DARK.sev_warn}, {Palette.DARK.muted}]
 
     async def test_ctrl_s_changes_both_lists_and_keeps_the_choice(self, tmp_path, fake_engine, monkeypatch):
         def full() -> bool:

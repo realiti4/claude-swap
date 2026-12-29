@@ -82,11 +82,11 @@ def _full_candidates(
     usage = [_full_usage(acc, now, palette, models)[:2] for acc in accs]
     bodies = full_bodies(usage, Text(" · ", style=palette.muted))
     rows = [FullRow(acc, Text(acc.number, style=palette.foreground),
-                    Text(acc.email, style=palette.foreground), body,
+                    Text(acc.email, style=palette.foreground),
+                    body if note is None else Text(note.plain, style=palette.muted),  # muted, as when short
                     marks.get(acc.number, Text()), free=note is not None)
             for acc, body, (_chips, note) in zip(accs, bodies, usage)]
-    return full_rows(rows, width, now=now, palette=palette,
-                     login_sep=Text("  "), indent="  ")
+    return full_rows(rows, width, now=now, palette=palette, login_sep=Text("  "), indent="  ")
 
 
 class AutoScreen(Screen):
