@@ -15,6 +15,7 @@ snapshot poller runs store-only: the engine is the only fetcher.
 
 from __future__ import annotations
 
+import time
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -33,14 +34,21 @@ from claude_swap.autoswitch import (
 )
 from claude_swap.lines import binding_window
 from claude_swap.models import AccountSnapshot, AccountsSnapshot
+from claude_swap.oauth import FIVE_HOUR_LABEL, REJECTED_LABEL
 from claude_swap.settings import SETTING_SPECS, load_settings, parse_model_names
 from claude_swap.tui import data
 from claude_swap.tui.modals import ConfirmModal
 from claude_swap.tui.theme import Palette
 from claude_swap.tui.widgets import (
+    SPEND_LABEL,
     AccountsPanel,
+    Chip,
+    FullRow,
     fit_login,
+    full_bodies,
+    full_rows,
     login_segment,
+    spend_chip,
     spend_mini,
 )
 
@@ -67,6 +75,70 @@ def event_text(event: AutoSwitchEvent, *, palette: Palette = Palette.DARK) -> Te
     text.append(f"{data.clock_stamp()}  ", style=palette.muted)
     text.append(event.human(), style=style)
     return text
+
+
+def _candidate_chips(
+    acc: AccountSnapshot, configured: set[str], now: float, palette: Palette
+) -> dict[str, Chip]:
+    """5h, 7d, watched and full models; all windows before an empty row."""
+    last_good = acc.usage.last_good
+    if acc.usage.sentinel is not None or not isinstance(last_good, dict):
+        return {}
+
+    def passed(window: tuple) -> bool:
+        return window[0] != REJECTED_LABEL and oauth.window_reset_passed(
+            {"resets_at": window[2]}, now
+        )
+
+    # Without its ``source``: a header reading short of a window is not fit to
+    # rank, but its figures are still figures.
+    windows = oauth.relevant_windows({**last_good, "source": None}, ("all",))
+    spend = spend_chip(acc, now, palette)
+    kept = [
+        window for window in windows
+        if window[0] in (FIVE_HOUR_LABEL, "7d", REJECTED_LABEL)
+        or window[0].lower() in configured or "all" in configured
+        or (window[1] >= 100 and not passed(window))
+    ]
+    chips = {}
+    for window in kept or ([] if spend else windows):
+        label, pct, resets_at = window
+        if passed(window):
+            chips[label] = Chip(Text(f"{label} ?", style=palette.muted))  # ended
+            continue
+        reset = data.reset_text({"resets_at": resets_at}, now)
+        chips[label] = Chip(
+            Text(data.chip_label(label, reset, pct), style=palette.muted),
+            Text(f"{pct:.0f}%", style=palette.severity(pct)),
+        )
+    if spend:
+        chips[SPEND_LABEL] = spend
+    return chips
+
+
+def _full_candidates(
+    accs: list[AccountSnapshot], marks: dict[str, Text], configured: set[str],
+    now: float, width: int, palette: Palette,
+) -> list[Text] | None:
+    """The full "Next best" rows, None where ``width`` has no room for them."""
+    usage = []
+    for acc in accs:
+        chips = _candidate_chips(acc, configured, now, palette)
+        words = None if chips else "usage unknown"
+        if acc.usage.sentinel is not None:
+            words = data.sentinel_label(acc.usage.sentinel, acc.number)
+        usage.append((chips, Text(words, style=palette.muted) if words else None))
+    bodies = full_bodies(usage, Text(" · ", style=palette.muted))
+    rows = [
+        FullRow(
+            acc, Text(acc.number, style=palette.foreground),
+            Text(acc.email, style=palette.foreground), body,
+            marks.get(acc.number, Text()), free=note is not None,
+        )
+        for acc, body, (_chips, note) in zip(accs, bodies, usage)
+    ]
+    return full_rows(rows, width, now=now, palette=palette,
+                     login_sep=Text("  "), indent="  ")
 
 
 class AutoScreen(Screen):
@@ -123,6 +195,8 @@ class AutoScreen(Screen):
         self.watch(self.app, "snapshot", self._on_snapshot)
         self.watch(self.app, "refresh_status", self._on_refresh_status)
         self.watch(self.app, "theme", self._on_theme_change)
+        redraw = lambda _form: self._on_snapshot(self.app.snapshot)
+        self.watch(self.app, "rows_form", redraw, init=False)
         # LIVE only for `cswap tui --auto`: the flag is the consent, for that
         # launch alone. No saved setting does this, since one confirmed "Go
         # live" would then make every later menu visit switch accounts unasked.
@@ -144,6 +218,13 @@ class AutoScreen(Screen):
         snap = self.app.snapshot
         if snap is not None:
             self._on_snapshot(snap)
+
+    def on_resize(self) -> None:
+        # The list is padded to the box's width, known once the layout is. The
+        # screen may have been left by then, its widgets gone with it.
+        self.call_after_refresh(
+            lambda: self.is_running and self._on_snapshot(self.app.snapshot)
+        )
 
     def _on_refresh_status(self, _status: str) -> None:
         self._update_summary()
@@ -354,6 +435,7 @@ class AutoScreen(Screen):
         ]
         ranked: list[tuple[float, str]] = []  # (sort key: -policy headroom, number)
         lines: dict[str, tuple[AccountSnapshot, Text, Text]] = {}  # (acc, name, the rest)
+        marks: dict[str, Text] = {}  # the line a row names, for the full form
         for acc in candidates:
             line = (
                 acc.policy.threshold if acc.policy.threshold is not None else threshold
@@ -389,9 +471,9 @@ class AutoScreen(Screen):
                     style=palette.severity(binding.pct),
                 )
                 if weekly is not None or acc.policy.threshold is not None:
-                    entry.append(
-                        f" (line {pct_label(binding.line)}%)", style=palette.muted
-                    )
+                    note = f"(line {pct_label(binding.line)}%)"
+                    entry.append(f" {note}", style=palette.muted)
+                    marks[acc.number] = Text(note, style=palette.muted)
                 ranked.append((-binding.line_headroom, acc.number))
             lines[acc.number] = (acc, head, entry)
 
@@ -403,6 +485,11 @@ class AutoScreen(Screen):
         order = [lines[number] for _pct, number in sorted(ranked)]
         # The box has no width before its first layout; its CSS padding is 2 a side.
         budget = self.query_one("#candidates", Static).size.width or self.app.size.width - 4
+        if self.app.rows_form == "full" and (full := _full_candidates(
+            [acc for acc, _head, _tail in order], marks,
+            {name.lower() for name in models}, time.time(), budget, palette,
+        )):
+            return Text("\n").join([text, *full])
         for row in fit_login(
             lambda login: [
                 Text.assemble(head, tail, Text(login_segment(acc, login), style=palette.muted))

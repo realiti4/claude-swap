@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import re
 import sys
 import time
 from dataclasses import dataclass
@@ -124,6 +125,23 @@ def reset_text(window: dict | None, now: float) -> str | None:
     return f"resets {format_duration(remaining)}"
 
 
+def chip_label(label: str, reset: str | None, pct: float | None = None) -> str:
+    """``7d(⟳3d04h):`` from ``reset_text``'s answer, in one width. ``?`` is an
+    unknown reset, but an unused 5h window has its whole length left."""
+    if not reset:
+        return "5h(⟳5h00m):" if label == "5h" and pct == 0 else f"{label}(⟳?):"
+    countdown = reset.removeprefix("resets ")
+    if countdown != "now":
+        units = {unit: int(n) for n, unit in re.findall(r"(\d+)([dhms])", countdown)}
+        days, hours = units.get("d", 0), units.get("h", 0)
+        countdown = (
+            f"{days}d{hours:02d}h"
+            if days or hours >= 10
+            else f"{hours}h{units.get('m', 0):02d}m"
+        )
+    return f"{label}(⟳{countdown}):"
+
+
 def reset_clock(window: dict | None, now: float) -> str | None:
     """Absolute local reset time ("20:39" / "Jul 14 09:00"), if known.
 
@@ -181,6 +199,7 @@ def clock_stamp() -> str:
 __all__ = [
     "ActionResult",
     "SnapshotSource",
+    "chip_label",
     "format_age",
     "format_duration",
     "last_seen_note",

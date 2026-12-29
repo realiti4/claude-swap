@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import time
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, NamedTuple
 
 from rich.cells import cell_len
 from rich.text import Text
@@ -18,6 +18,7 @@ from claude_swap import oauth, pace, subscription
 from claude_swap.json_output import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED
 from claude_swap.models import AccountSnapshot
 from claude_swap.oauth import FIVE_HOUR_LABEL
+from claude_swap.poll_policy import NO_PLAN_ERROR
 from claude_swap.printer import format_age
 from claude_swap.switcher import ERROR_NOTES
 from claude_swap.usage_store import STALE_OK_S
@@ -452,6 +453,269 @@ def mini_account_text(
     return _end_mini(text, acc, login, now, palette)
 
 
+# -- the full form of the one-line rows (``ui.rows``) ---------------------------
+
+NAME_FLOOR = 12  # the narrowest the address column is cut to
+NOTE_CAP = 30  # the widest free-text note that widens the figures' column
+SPEND_LABEL = "$$"
+
+
+class Chip(NamedTuple):
+    """``7d(⟳3d04h):``, its figure and ``tail``; a one-word reading has no figure."""
+
+    reading: Text
+    figure: Text | None = None
+    tail: Text | None = None
+
+
+class FullRow(NamedTuple):
+    acc: AccountSnapshot
+    number: Text
+    name: Text
+    body: Text  # the figures, or what stands in for them
+    marks: Text
+    free: bool = False  # ``body`` is free text, cut where its row has no room
+    tag: Text | None = None
+
+
+def _padded(text: Text, width: int) -> Text:
+    text = text.copy()
+    if text.cell_len < width:
+        text.pad_right(width - text.cell_len)
+    return text
+
+
+def _chip_cells(rows: list[dict[str, Chip]], sep: Text) -> list[Text]:
+    """Each row's chips as one cell, every window in a column of its own across
+    the rows and blank where a row lacks it: 5h, 7d, the others, ``$$`` last."""
+    rank = {FIVE_HOUR_LABEL: 0, "7d": 1, SPEND_LABEL: 3}
+    labels = sorted(
+        dict.fromkeys(label for row in rows for label in row),
+        key=lambda label: rank.get(label, 2),
+    )
+    columns: dict[str, tuple[int, list[Text]]] = {}
+    for label in labels:
+        figured = [row[label] for row in rows if label in row and row[label].figure]
+        reading_w = max((chip.reading.cell_len for chip in figured), default=0)
+        figure_w = max((chip.figure.cell_len for chip in figured), default=0)
+        cells = []
+        for row in rows:
+            chip = row.get(label)
+            cell = Text()
+            if chip is not None and chip.figure is None:
+                cell.append_text(chip.reading)
+            elif chip is not None:
+                cell.append_text(_padded(chip.reading, reading_w))
+                cell.append(" " * (figure_w - chip.figure.cell_len))
+                cell.append_text(chip.figure)
+                if chip.tail:
+                    cell.append_text(chip.tail)
+            cells.append(cell)
+        columns[label] = (max(cell.cell_len for cell in cells), cells)
+    out = []
+    for i, row in enumerate(rows):
+        line, shown = Text(), False
+        for column, (label, (width, cells)) in enumerate(columns.items()):
+            if column:
+                if shown and label in row:
+                    line.append_text(sep)
+                else:
+                    line.append(" " * sep.cell_len)
+            line.append_text(_padded(cells[i], width))
+            shown = shown or label in row
+        out.append(line)
+    return out
+
+
+def full_bodies(rows: list[tuple[dict[str, Chip], Text | None]], sep: Text) -> list[Text]:
+    """Each row's figures cell; a note, or spend alone, stands in its place."""
+    alone = [set(chips) == {SPEND_LABEL} for chips, _note in rows]
+    cells = _chip_cells(
+        [{} if note or only else chips for (chips, note), only in zip(rows, alone)],
+        sep,
+    )
+    return [
+        note or (chips[SPEND_LABEL].reading if only else cell)
+        for (chips, note), only, cell in zip(rows, alone, cells)
+    ]
+
+
+def full_rows(
+    rows: list[FullRow], width: int, *, now: float, palette: Palette,
+    login_sep: Text, indent: str = "", cut_notes: bool = False,
+) -> list[Text] | None:
+    """``rows`` as one grid, the login note and then the address cut until it
+    fits ``width``, else None. A free-text body never widens the grid: it is cut
+    to its row's room, or with ``cut_notes`` to the figures' column."""
+    number_w = max([2, *(row.number.cell_len for row in rows)])
+    name_w = max((row.name.cell_len for row in rows), default=0)
+    tag_w = max((row.tag.cell_len for row in rows if row.tag), default=0)
+    body_w = max(
+        (row.body.cell_len for row in rows if not row.free or row.body.cell_len <= NOTE_CAP),
+        default=0,
+    )
+    marks_w = max((row.marks.cell_len for row in rows), default=0)
+
+    def line(row: FullRow, form: str | None, name_width: int) -> Text:
+        text = Text(indent + " " * (number_w - row.number.cell_len))
+        text.append_text(row.number)
+        text.append("  ")
+        name = row.name.copy()
+        name.truncate(name_width, overflow="ellipsis")
+        text.append_text(_padded(name, name_width))
+        if tag_w:
+            text.append("  ")
+            text.append_text(_padded(row.tag or Text(), tag_w))
+        text.append("  ")
+        tail = Text()
+        if marks_w:
+            tail.append("  ")
+            tail.append_text(_padded(row.marks, marks_w))
+        if note := login_segment(row.acc, form, now, gap=""):
+            tail.append_text(login_sep)
+            tail.append(note, style=palette.muted)
+        else:
+            tail.rstrip()
+        body = row.body.copy()
+        if row.free:
+            limit = width - text.cell_len - tail.cell_len
+            if cut_notes:
+                limit = min(limit, max(body_w, NOTE_CAP))
+            body.truncate(max(limit, body_w, NAME_FLOOR), overflow="ellipsis")
+        text.append_text(_padded(body, body_w))
+        text.append_text(tail)
+        text.rstrip()
+        return text
+
+    def over(lines: list[Text]) -> int:
+        return max((text.cell_len for text in lines), default=0) - width
+
+    for form, cut in (("full", False), ("short", False), ("short", True), (None, True)):
+        lines = [line(row, form, name_w) for row in rows]
+        if cut and (excess := over(lines)) > 0:
+            narrow = max(min(name_w, NAME_FLOOR), name_w - excess)
+            lines = [line(row, form, narrow) for row in rows]
+        if over(lines) <= 0:
+            return lines
+    return None
+
+
+def spend_chip(acc: AccountSnapshot, now: float, palette: Palette) -> Chip | None:
+    """``$$ 95% · resets 9d  $19.00 / $20.00``, or None without spend."""
+    text = spend_mini(acc, palette)
+    if text is None:
+        return None
+    # ``usage_rows`` lists spend first.
+    text.append(f" · {usage_rows(acc.usage.last_good, now)[0][2]}", style=palette.muted)
+    return Chip(text)
+
+
+def _full_usage(
+    acc: AccountSnapshot, now: float, palette: Palette
+) -> tuple[dict[str, Chip], Text | None, bool]:
+    """A dashboard row's ``(chips, note, ahead of pace and not yet full)``."""
+    sentinel = acc.usage.sentinel
+    if sentinel is not None:
+        style = palette.muted if sentinel == USAGE_API_KEY else palette.sev_warn
+        return {}, Text(data.sentinel_label(sentinel, acc.number), style=style), False
+    if acc.usage.last_error == NO_PLAN_ERROR:
+        return {}, Text("no plan", style=palette.sev_warn), False
+    last_good = acc.usage.last_good if isinstance(acc.usage.last_good, dict) else {}
+    stale = acc.usage.age_s is not None and acc.usage.age_s > STALE_OK_S
+
+    def unknown(label: str) -> Chip:
+        return Chip(Text(f"{label}    ?", style=palette.muted))
+
+    def figured(label: str, window: dict, pct: float) -> Chip:
+        reading = data.chip_label(label, data.reset_text(window, now), pct)
+        color = palette.severity(pct)
+        return Chip(
+            Text(reading, style=palette.muted),
+            Text(f"{pct:3.0f}%", style=f"{color} dim" if stale else color),
+        )
+
+    chips: dict[str, Chip] = {}
+    ahead = False
+    for key, label in (("five_hour", FIVE_HOUR_LABEL), ("seven_day", "7d")):
+        window = last_good.get(key)
+        if not window:
+            continue
+        pct = window.get("pct")
+        if not isinstance(pct, (int, float)) or oauth.window_reset_passed(window, now):
+            # No figure, or one for a window that has ended: unknown, not 0%.
+            chips[label] = unknown(label)
+            continue
+        chips[label] = figured(label, window, float(pct))
+        if key == "seven_day":
+            result = pace.compute_pace(window, fetched_at=acc.usage.fetched_at)
+            ahead = pct < 100 and bool(result and result.ahead)
+    for window in last_good.get("scoped") or []:
+        name = window["name"]
+        if oauth.window_reset_passed(window, now):
+            chips[name] = unknown(name)
+            continue
+        chips[name] = figured(name, window, float(window["pct"]))
+        if float(window["pct"]) >= 100:
+            chips[name] = chips[name]._replace(tail=Text(" (!)", style=palette.sev_crit))
+    rejected = last_good.get("rejected")
+    if isinstance(rejected, dict):  # a refused setup-token probe
+        reading = data.chip_label("rejected", data.reset_text(rejected, now))
+        chips["rejected"] = Chip(
+            Text(f"{reading.removesuffix(':')} (!)", style=palette.sev_crit)
+        )
+    if spend := spend_chip(acc, now, palette):
+        chips[SPEND_LABEL] = spend
+    if not chips:
+        return {}, Text("usage unknown", style=palette.muted), False
+    return chips, None, ahead
+
+
+def _full_marks(acc: AccountSnapshot, ahead: bool, palette: Palette) -> Text:
+    """A dashboard row's marks: ``(ahead) ○ cloud (disabled) th 75% · Ultra``."""
+    marks = [Text("(ahead)", style=palette.sev_warn)] if ahead else []
+    if acc.cloud_pinned:
+        marks.append(Text("○ cloud", style=f"bold {palette.sev_warn}"))
+    if acc.disabled:
+        marks.append(Text("(disabled)", style=palette.muted))
+    if acc.policy.threshold is not None:
+        marks.append(Text(f"th {acc.policy.threshold:g}%", style=palette.muted))
+    plan = Text()
+    _append_plan(plan, acc, "", palette)
+    if plan:
+        marks.append(plan)
+    return Text(" ").join(marks)
+
+
+def full_minis(
+    accs: list[AccountSnapshot], now: float, width: int, *,
+    palette: Palette, tag_shown: Callable[[AccountSnapshot], bool],
+) -> list[Text] | None:
+    """The dashboard's rows in the full form, None where ``width`` has no room."""
+    usage = [_full_usage(acc, now, palette) for acc in accs]
+    bodies = full_bodies([(chips, note) for chips, note, _ahead in usage], Text("  "))
+    rows = []
+    for acc, body, (_chips, note, ahead) in zip(accs, bodies, usage):
+        name = Text()
+        if acc.alias:
+            name.append(acc.alias, style=f"bold {palette.accent}")
+            name.append(f" ({acc.email})", style=palette.foreground)
+        else:
+            name.append(acc.email, style=palette.foreground)
+        tag = None
+        if tag_shown(acc):
+            org = Text(acc.display_tag)
+            org.truncate(22, overflow="ellipsis")
+            tag = Text.assemble("[", org, "]", style=palette.muted)
+        rows.append(FullRow(
+            acc, Text(acc.number, style=f"bold {palette.muted}"), name, body,
+            _full_marks(acc, ahead, palette), free=note is not None, tag=tag,
+        ))
+    return full_rows(
+        rows, width, now=now, palette=palette,
+        login_sep=Text(" · ", style=palette.track), cut_notes=True,
+    )
+
+
 class AccountsPanel(Static):
     """Static account overview: the active account full-size, others as
     one-line minis (in slot order, expanded in place). The dashboard's — and
@@ -464,6 +728,7 @@ class AccountsPanel(Static):
     def on_mount(self) -> None:
         self.watch(self.app, "snapshot", lambda _snap: self.refresh(layout=True))
         self.watch(self.app, "theme", lambda _t: self.refresh(layout=True))
+        self.watch(self.app, "rows_form", lambda _form: self.refresh(layout=True))
 
     def render(self) -> Text:
         app: "CswapApp" = self.app  # type: ignore[assignment]
@@ -485,8 +750,12 @@ class AccountsPanel(Static):
         # read alike; the card's header also carries the plan and age, so it
         # fits its own.
         inactive = [acc for acc in snap.accounts if not acc.is_active and self._show_minis]
+        full = app.rows_form == "full" and full_minis(
+            inactive, now, panel_width, palette=palette, tag_shown=app.tag_shown
+        )
         minis = iter(
-            fit_login(
+            full
+            or fit_login(
                 lambda login: [
                     mini_account_text(
                         acc, now, palette=palette, login=login,

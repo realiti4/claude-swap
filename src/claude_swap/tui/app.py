@@ -37,7 +37,10 @@ class CswapApp(App):
     # No command palette: actions live in the dashboard's nested menu, in
     # their own context — not in a global searchable list.
     ENABLE_COMMAND_PALETTE = False
-    BINDINGS = [Binding("ctrl+t", "toggle_theme", "Theme")]
+    BINDINGS = [
+        Binding("ctrl+t", "toggle_theme", "Theme"),
+        Binding("ctrl+s", "toggle_rows", "Details"),
+    ]
 
     POLL_INTERVAL_S = 3.0  # matches the old watch view's recapture cadence
     # Snapshot age stays hidden while polling is healthy (age never exceeds
@@ -49,6 +52,7 @@ class CswapApp(App):
     snapshot: reactive[AccountsSnapshot | None] = reactive(None)
     refresh_status: reactive[str] = reactive("")
     busy: reactive[bool] = reactive(False)
+    rows_form: reactive[str] = reactive("short")  # ``ui.rows``
 
     def __init__(
         self,
@@ -85,6 +89,7 @@ class CswapApp(App):
         try:
             ui = load_ui_settings(switcher.backup_dir)
             self._theme_name, self.org_tag = ui.theme, ui.org_tag
+            self.set_reactive(CswapApp.rows_form, ui.rows)
         except Exception:
             self._theme_name, self.org_tag = "auto", "auto"
 
@@ -506,6 +511,20 @@ class CswapApp(App):
             set_setting(self.switcher.backup_dir, "ui.theme", name)
         except Exception as exc:  # persistence is best-effort; never crash the UI
             self.notify(f"Could not save theme: {exc}", severity="warning")
+
+    def action_toggle_rows(self) -> None:
+        """Swap the account lists between short and full rows, and save it."""
+        self.rows_form = "full" if self.rows_form == "short" else "short"
+        try:
+            set_setting(self.switcher.backup_dir, "ui.rows", self.rows_form)
+        except Exception as exc:  # persistence is best-effort; never crash the UI
+            self.notify(f"Could not save the row form: {exc}", severity="warning")
+        self.notify(f"Account rows: {self.rows_form}")
+
+    def check_action(self, action: str, parameters: tuple) -> bool | None:
+        if action == "toggle_rows":  # only these screens draw the one-line rows
+            return isinstance(self.screen, (DashboardScreen, AutoScreen))
+        return True
 
     def action_toggle_theme(self) -> None:
         order = ("dark", "light", "auto")
