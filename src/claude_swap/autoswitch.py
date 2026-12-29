@@ -616,10 +616,12 @@ def _binding_recovery_ts(
     return ts if ts is not None and ts > now else float("inf")
 
 
-# ``dynamic`` moves early once the account in use has not risen for this long: a
-# prompt cache lives an hour, so by then the move throws none away.
+# ``dynamic`` moves early once the account in use has shown no use for this long:
+# a prompt cache lives an hour (Claude Code 2.1.358 logs its cache writes on a
+# subscription login as 1-hour ones, ``ephemeral_1h_input_tokens``), so by then
+# the move throws none away.
 PAUSE_S = 3600.0
-# The load ``_may_lapse`` counts on: half of what all accounts together hold.
+# The load ``_may_lapse`` counts on: half of what all accounts in rotation hold.
 FLEET_LOAD = 0.5
 # ``resets_at`` is not stable to the second between reads: to ``dynamic``, two
 # resets this close are one.
@@ -641,14 +643,15 @@ def _observe_use(
     raw: object, account: str, pcts: Mapping[str, float], now: float
 ) -> dict:
     """The record of the account in use after a look at it: its percents by
-    window, and ``since`` when none of them has risen. Without a usable record
-    of this account nothing shows a pause, so one starts now."""
+    window, and ``since`` when one of them last showed use: it rose, or fell to
+    above 0, which is use since a reset. Without a usable record of this account
+    nothing shows a pause, so one starts now."""
     try:
         since, last = float(raw["since"]), raw["levels"]
         if (
             raw["account"] == account
             and since <= now
-            and all(pct <= last.get(window, 0.0) for window, pct in pcts.items())
+            and all(pct in (0, last.get(window, 0.0)) for window, pct in pcts.items())
         ):
             return {"account": account, "levels": dict(pcts), "since": since}
     except (AttributeError, KeyError, TypeError, ValueError):
@@ -1547,17 +1550,19 @@ class AutoSwitchEngine:
         self._mutate_state(store)
 
     def _pause(self, entry: UsageEntry | None) -> float:
-        """Seconds since a reading of the account in use was last seen to rise
-        (``_observe_use``). Kept in the state file, so that a restarted engine
-        knows it too; a dry run writes nothing and keeps its own record, seeded
-        once from the file."""
+        """Seconds from when the account in use last showed use (``_observe_use``)
+        to when this reading was taken: an old reading says nothing of the time
+        since. Kept in the state file, so that a restarted engine knows it too; a
+        dry run writes nothing and keeps its own record, seeded once from the
+        file."""
         pcts = _window_pcts(entry.decision_value()) if (
             entry and entry.identity and isinstance(entry.decision_value(), dict)
         ) else {}
         if not pcts:
             return 0.0
         now = self.clock()
-        stored = self._dry_use or self._read_state().get("use")
+        # A standby that was promoted is no longer a dry run: the file again.
+        stored = (self.dry_run and self._dry_use) or self._read_state().get("use")
         use = _observe_use(stored, identity_key(*entry.identity), pcts, now)
         if self.dry_run:
             self._dry_use = use
@@ -1566,7 +1571,7 @@ class AutoSwitchEngine:
                 self._mutate_state(lambda state: state.update(use=use))
             except (OSError, LockError) as exc:
                 _logger.warning("Could not record the account in use: %s", exc)
-        return now - use["since"]
+        return entry.fetched_at - use["since"]
 
     def _tick_inner(self) -> TickOutcome:
         self._sleep_until_ts = None
@@ -2068,7 +2073,8 @@ class AutoSwitchEngine:
                 reason="soonest-can-wait",
                 detail=(
                     f"account {ordered[0]} resets sooner, and there is time to spend "
-                    "it; moving once the account in use is idle for an hour"
+                    "it; moving once the account in use is idle for an hour, or "
+                    "that reset gets near"
                 ),
             ))
             return True

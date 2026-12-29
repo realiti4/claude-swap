@@ -5696,20 +5696,22 @@ class TestDynamicStrategy:
 
     @pytest.mark.parametrize("record, since", [
         ({}, -7200),
-        ({"levels": {"5h": 11, "7d": 20}}, -7200),  # a fall: a window's reset
+        ({"levels": {"5h": 11, "7d": 20}}, 0),  # fell, not to 0: use since a reset
+        ({"levels": {"5h": 10, "7d": 60}}, 0),  # the same on the weekly window
         ({"levels": {"5h": 9, "7d": 20}}, 0),
         ({"levels": {"5h": 10, "7d": 19}}, 0),
         ({"levels": {"7d": 20}}, 0),  # a 5h window that was not there
         ({"account": "b"}, 0),
         ({"since": 1}, 0),  # from the future
         ({"since": "?"}, 0), ({"levels": []}, 0), ({"levels": {"5h": "x"}}, 0),
+        ({"pct5": 0}, -7200),  # fell to 0: a reset with no use since
     ])
     def test_the_record_of_the_account_in_use(self, record, since):
         now = 100_000.0
         if isinstance(at := record.get("since", -7200), int):
             at += now
         old = {"account": "a", "levels": {"5h": 10, "7d": 20}, **record, "since": at}
-        levels = {"5h": 10, "7d": 20}
+        levels = {"5h": record.get("pct5", 10), "7d": 20}
         assert _observe_use(old, "a", levels, now) == {
             "account": "a", "levels": levels, "since": now + since,
         }
@@ -5750,6 +5752,34 @@ class TestDynamicStrategy:
         })
         assert self._switch(h).trigger == "consume-first"
         assert h.state() == stored
+
+    def test_a_promoted_standby_reads_the_stored_record(self, temp_home):
+        h = self._harness(temp_home)
+        standby = h._make_engine()
+        holder, h.engine = h.engine, standby
+        for advance, used in ((60, 10), (60, 11), (3600, 11), (0, 11)):
+            h.tick_with_usage({
+                "1": self._week(h, 50, 100, used), "2": self._week(h, 50, 90),
+            })
+            h.clock.advance(advance)
+            holder.stop()  # after the standby's first tick
+        assert not standby.dry_run
+        assert h.active_number() == 2
+
+    @pytest.mark.parametrize("age, moves", [(0, True), (3300, False)])
+    def test_the_pause_ends_at_the_reading_not_at_now(self, temp_home, age, moves):
+        """A trusted reading of the account in use, kept over a failed fetch."""
+        h = self._harness(temp_home)
+        self._still(h, 3600)
+        now = h.clock.now
+        kept = replace(
+            _entry_for(self._week(h, 50, 100), now - age), age_s=age,
+            consecutive_failures=1, trust_extended=True,
+        )
+        h.tick_with_entries({
+            "1": kept, "2": _entry_for(self._week(h, 50, 90), now),
+        })
+        assert (h.active_number() == 2) is moves
 
     def test_a_pause_survives_a_swap_of_slots(self, temp_home):
         h = self._harness(temp_home)
