@@ -2606,7 +2606,9 @@ class AutoSwitchEngine:
         self, value: dict | str | None, headroom: float | None,
         settings: AutoSwitchSettings, threshold: float,
     ) -> bool:
-        """Priority rotation never lands at or above any configured line."""
+        """Known to be below every configured line: priority rotation lands only on
+        such an account, and under every strategy an API key is left only for one.
+        """
         binding = self._binding(value, settings, threshold)
         return (
             headroom is not None and headroom > 0
