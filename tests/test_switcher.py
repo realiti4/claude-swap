@@ -15,12 +15,13 @@ import time
 import urllib.error
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import pytest
 
 from claude_swap import macos_keychain
 from claude_swap import oauth
+from claude_swap.autoswitch import AutoSwitchEngine
 from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
 from claude_swap.exceptions import (
     AccountNotFoundError,
@@ -43,7 +44,7 @@ from claude_swap.paths import (
     get_global_config_path,
 )
 from claude_swap.session import mark_session_stale
-from claude_swap.settings import set_setting, settings_path
+from claude_swap.settings import AutoSwitchSettings, set_setting, settings_path
 from claude_swap.credentials import ActiveCredentials
 from claude_swap.process_detection import ClaudeSession
 from claude_swap.switcher import (
@@ -20849,3 +20850,245 @@ class TestSwitchSkipsRejectedLogins:
 
         with pytest.raises(ConfigError, match="Sign in to a slot again"):
             s.switch(json_output=True)
+
+
+def _timed_login(who: str, generation: int, hours: float, signed: int = 0) -> str:
+    """A login of account ``who`` whose access token ends ``hours`` from now,
+    and whose sign-in ends ``signed`` days from now: by default a date of the
+    account's own, since each signed in at its own moment."""
+    now = int(time.time() * 1000)
+    signed = signed or 9 + int(who)
+    return json.dumps({"claudeAiOauth": {
+        "accessToken": f"at-{who}-{generation}", "refreshToken": f"rt-{who}-{generation}",
+        "expiresAt": now + int(hours * 3_600_000),
+        "refreshTokenExpiresAt": now + signed * 86_400_000}})
+
+
+# What Claude Code leaves in the Keychain item after a refused refresh.
+_EMPTIED_ITEM = json.dumps(
+    {"claudeAiOauth": {"accessToken": "", "refreshToken": "", "expiresAt": 0}})
+
+
+class TestLoginOnlyTheCredentialsFileHolds:
+    """macOS: a ``/login`` made while the Keychain is locked writes
+    ``.credentials.json`` alone, and the item keeps the older login."""
+
+    ITEM = ("Claude Code-credentials", macos_keychain.keychain_account_name())
+
+    @pytest.fixture
+    def mac(self, temp_home, block_real_keychain, monkeypatch):
+        """Three accounts, account 1 in use, and no ``.credentials.json``."""
+        self.kc, self.home, self.asked = block_real_keychain, temp_home, []
+        self.file = temp_home / ".claude" / ".credentials.json"
+        monkeypatch.setattr(oauth, "fetch_oauth_profile", lambda token: (
+            self.asked.append(token)
+            or _owner(f"{token[3]}@example.com", f"org-{token[3]}")))
+        monkeypatch.setattr(oauth, "try_fetch_usage_for_account", lambda *a, **k: (
+            oauth.UsageOutcome({"five_hour": {"pct": 1}, "seven_day": {"pct": 1}})))
+        monkeypatch.setattr(oauth, "try_refresh_oauth_credentials", lambda *a, **k: (
+            oauth.RefreshOutcome(None, "transient")))
+        _managing({n: (f"{n}-1", f"{n}@example.com", f"org-{n}") for n in "123"})
+        for num in "123":
+            self.store(num, _timed_login(num, 1, 1))
+        self.kc.data[self.ITEM] = self.stored("1")
+        self.signed_in_as("1")
+
+    def signed_in_as(self, who: str) -> None:
+        (self.home / ".claude.json").write_text(
+            _login_config(f"{who}@example.com", f"org-{who}"))
+
+    @staticmethod
+    def switcher(platform=Platform.MACOS) -> ClaudeAccountSwitcher:
+        s = ClaudeAccountSwitcher()
+        s.platform = platform
+        return s
+
+    def store(self, num: str, login: str) -> None:
+        self.switcher()._write_account_credentials(num, f"{num}@example.com", login)
+
+    def stored(self, num: str) -> str:
+        return self.switcher()._read_account_credentials(num, f"{num}@example.com")
+
+    def strike(self, num: str) -> None:
+        fp = oauth.credential_fingerprint(self.stored(num))
+        self.switcher()._usage_store.record(
+            {num: FetchRecord(error="invalid_grant", struck_fp=fp)},
+            {num: (f"{num}@example.com", f"org-{num}")})
+
+    @pytest.mark.parametrize("path", ["check", "switch"])
+    @pytest.mark.parametrize(
+        "case", ["active", "other", "empty-slot", "unnamed", "emptied-item",
+                 "item-of-another", "item-of-another-signed-later"])
+    def test_it_is_saved_in_its_accounts_slot(self, mac, case, path):
+        who = "2" if case == "other" else "1"
+        new = _timed_login(who, 2, 8, signed=30)
+        self.file.write_text(new)
+        self.signed_in_as(who)
+        if case == "unnamed":
+            (self.home / ".claude.json").write_text("{}")
+        if case == "active":
+            self.strike("1")
+        if case == "other":  # the item ends later than the new login
+            self.store("1", _timed_login("1", 1, 9))
+            self.kc.data[self.ITEM] = self.stored("1")
+        if case == "empty-slot":
+            self.switcher()._delete_account_credentials("1", "1@example.com")
+        if case == "emptied-item":
+            self.strike("1")
+            self.kc.data[self.ITEM] = _EMPTIED_ITEM
+        if case.startswith("item-of-another"):
+            # Account 2's login, renewed since it was stored, ends later.
+            signed = 40 if case.endswith("later") else 0
+            self.store("2", _timed_login("2", 1, 1, signed))
+            self.kc.data[self.ITEM] = _timed_login("2", 2, 9, signed)
+        item = self.kc.data[self.ITEM]
+
+        if path == "check":
+            self.switcher().usage_entries_by_account()
+            assert self.kc.data[self.ITEM] == item
+            assert self.switcher()._get_sequence_data()["activeAccountNumber"] == 1
+        else:  # to the account signed in to, or away from the one in use
+            target = (
+                who if case == "other" or case.startswith("item-of") else "3")
+            self.switcher().switch_to(target, json_output=True)
+            assert self.kc.data[self.ITEM] == (
+                new if target == who else self.stored("3"))
+
+        assert self.stored(who) == new
+
+    @pytest.mark.parametrize("target", [None, "2", "3"], ids=[
+        "check", "switch-to-it", "switch-to-another"])
+    def test_the_items_unplaced_login_is_not_the_one_just_signed_in_to(
+        self, mac, target
+    ):
+        new = _timed_login("2", 2, 8, signed=30)
+        self.file.write_text(new)
+        self.signed_in_as("2")
+        # Account 1's login, renewed, its sign-in date moved: no slot has it.
+        self.kc.data[self.ITEM] = _timed_login("1", 2, 9, signed=40)
+
+        if target is None:
+            self.switcher().usage_entries_by_account()
+        else:
+            self.switcher().switch_to(target, json_output=True)
+
+        assert self.stored("2") == new
+
+    @pytest.mark.parametrize("login, slots, item, refused", [
+        # A switch wrote the file, and the item alone was renewed since.
+        (("1", 2, 4), {"1": ("1", 3, 8)}, ("1", 3, 8), ""),
+        (("1", 2, 4), {"1": ("1", 3, 8)}, ("1", 3, 8), "1"),
+        (("1", 2, 4), {}, ("1", 3, 8), ""),
+        (("2", 2, 8, 30), {"2": ("2", 1, 1, 40)}, None, ""),
+        (("2", 2, 8, 30), {"2": ("2", 1, 9, 30)}, None, "2"),
+        (("1", 2, -1), {"1": ("1", 1, -2)}, ("1", 1, -2), ""),
+        (("4", 2, 8), {}, None, ""),
+        (("1", 2, 4), {"1": ("1", 3, 8)}, _EMPTIED_ITEM, "1"),
+        # The renewal also moved the sign-in date, so no slot has the item.
+        (("1", 2, 4), {}, ("1", 3, 8, 40), ""),
+    ], ids=["renewed", "renewed-then-refused", "item-later", "later-sign-in",
+            "refused-but-later", "ended", "no-account", "renewed-item-emptied",
+            "item-unplaced"])
+    @pytest.mark.parametrize("named", ["1", "2", ""], ids=[
+        "config-1", "config-2", "config-nobody"])
+    def test_an_older_or_unplaced_login_takes_no_slot(
+        self, mac, login, slots, item, refused, named
+    ):
+        if named:
+            self.signed_in_as(named)
+        else:
+            (self.home / ".claude.json").write_text("{}")
+        self.file.write_text(_timed_login(*login))
+        for num, held in slots.items():
+            self.store(num, _timed_login(*held))
+        if item:
+            self.kc.data[self.ITEM] = (
+                item if item == _EMPTIED_ITEM else _timed_login(*item))
+        if refused:
+            self.strike(refused)
+        before = [self.stored(n) for n in "123"]
+
+        self.switcher()._save_file_login()
+
+        assert [self.stored(n) for n in "123"] == before
+
+    @pytest.mark.parametrize(
+        "case", ["no-answer", "locked", "linux", "degraded", "unavailable"])
+    def test_nothing_is_saved_without_an_answer_and_a_sure_read(
+        self, mac, monkeypatch, case
+    ):
+        # Of an idle account, so only its stored login is compared.
+        self.file.write_text(_timed_login("2", 2, 8))
+        s = self.switcher(Platform.LINUX if case == "linux" else Platform.MACOS)
+        older, before = self.stored("1"), [self.stored(n) for n in "123"]
+        live = Mock(return_value=ActiveCredentials(
+            older, case == "unavailable", case == "degraded"))
+        with monkeypatch.context() as fault:
+            if case == "no-answer":
+                fault.setattr(oauth, "fetch_oauth_profile", lambda token: None)
+            elif case == "locked":
+                for name in ("get_password", "set_password", "item_exists"):
+                    fault.setattr(macos_keychain, name, _raise_locked)
+            else:  # a live read that serves another login than the file holds
+                fault.setattr(s, "_read_active_credentials", live)
+            s._save_file_login()
+
+        assert [self.stored(n) for n in "123"] == before
+        if case == "linux":  # no read that was not made before
+            assert not live.called
+
+    @pytest.mark.parametrize(
+        "case", ["no-token-pair", "ended", "undated", "live-one"])
+    def test_a_file_with_no_other_login_is_not_asked_about(self, mac, case):
+        new = _timed_login("1", 2, 8)  # no slot stores it
+        self.kc.data[self.ITEM] = new
+        self.file.write_text({
+            "no-token-pair": '{"mcpOAuth": {}}',
+            "ended": _timed_login("1", 3, -1),
+            "undated": json.dumps({"claudeAiOauth": {
+                "accessToken": "at-1-3", "refreshToken": "rt-1-3"}}),
+            "live-one": new,
+        }[case])
+        with patch.object(macos_keychain, "get_password",
+                          wraps=self.kc.get_password) as read:
+            self.switcher()._save_file_login()
+
+        # The Keychain is read only for a file that holds a current login.
+        assert (self.asked, read.called) == ([], case == "live-one")
+
+    def test_the_server_is_asked_once_for_a_login(self, mac):
+        self.file.write_text(_timed_login("4", 2, 8))  # an account with no slot
+        s, now = self.switcher(), [time.time()]
+        s._usage_store.clock = lambda: now[0]
+        s.usage_entries_by_account(fetch=set())  # reads no usage, asks nobody
+        assert self.asked == []
+        for _ in range(3):
+            s.usage_entries_by_account()
+            now[0] += 3600
+        self.file.write_text(_timed_login("2", 2, 8))
+        self.switcher().usage_entries_by_account()
+        self.switcher().usage_entries_by_account()  # a slot stores it by now
+
+        assert (self.asked.count("at-4-2"), self.asked.count("at-2-2")) == (1, 1)
+
+    @pytest.mark.parametrize("dry_run", [False, True], ids=["tick", "dry-run"])
+    def test_a_tick_saves_it_while_the_items_login_fits_no_slot(
+        self, mac, dry_run
+    ):
+        new = _timed_login("1", 2, 8, signed=30)
+        self.file.write_text(new)
+        self.kc.data[self.ITEM] = _timed_login("4", 2, 4)  # has no slot
+        self.signed_in_as("4")
+
+        AutoSwitchEngine(
+            self.switcher(), AutoSwitchSettings(), lambda event: None,
+            dry_run=dry_run,
+        ).tick()
+
+        assert (self.stored("1") == new) is not dry_run
+
+    def test_a_file_that_cannot_be_read_fails_nothing(self, mac):
+        self.file.write_bytes(b"\xff")
+
+        assert self.switcher().usage_entries_by_account()
+        assert self.switcher().switch_to("3", json_output=True)["switched"]
