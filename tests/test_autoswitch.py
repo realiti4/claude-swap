@@ -2994,15 +2994,40 @@ class TestApiKeyAccounts:
         assert outcome is TickOutcome.BLOCKED
         assert h.active_number() == 1
 
+    def test_not_used_when_the_second_read_shows_the_active_account_recovered(
+        self, temp_home
+    ):
+        h = self._beside_a_session(temp_home, strategy="priority-consume-first")
+        now = h.clock.now
+        read = TestActiveStaleLanding._read
+        before = {
+            "1": read(_usage7(50, 100, _R_SOON), now),
+            "2": read(_usage7(50, 50, _R_LATER), now),
+            "3": UsageEntry(sentinel="api key"),
+        }
+        after = {**before, "1": read(_usage7(40, 40, _R_SOON), now)}
+        # The collection reads three times; the fourth read precedes the switch.
+        with patch.object(
+            h.switcher, "usage_entries_by_account",
+            side_effect=[before, before, before, after],
+        ):
+            outcome = h.engine.tick()
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+        assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)] == [
+            "already-consuming-priority"
+        ]
+
     @pytest.mark.parametrize(
         "error, expected, active",
         [
             ("transient", TickOutcome.ERROR, 1),
             ("consume-busy", TickOutcome.ERROR, 1),
+            ("live-login", TickOutcome.BLOCKED, 1),
             ("invalid_grant", TickOutcome.SWITCHED, 3),
         ],
     )
-    def test_waits_for_an_account_that_could_only_not_be_checked(
+    def test_waits_for_an_account_that_could_not_be_checked_or_refreshed(
         self, temp_home, error, expected, active
     ):
         h = self._beside_a_session(temp_home)
@@ -3033,6 +3058,20 @@ class TestApiKeyAccounts:
         assert "stale-usage" in [
             e.reason for e in h.events if isinstance(e, NoSwitchEvent)
         ]
+
+    def test_an_old_reading_of_an_account_in_a_session_does_not_hold_the_key_back(
+        self, temp_home
+    ):
+        h = self._beside_a_session(temp_home, strategy="priority-consume-first")
+        now = h.clock.now
+        read = TestActiveStaleLanding._read
+        outcome = h.tick_with_entries({
+            "1": read(_usage7(50, 100, _R_SOON), now),
+            "2": read(_usage7(50, 50, _R_LATER), now, 200.0),
+            "3": UsageEntry(sentinel="api key"),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 3
 
 
 class TestFreshening:

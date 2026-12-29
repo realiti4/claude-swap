@@ -1957,11 +1957,12 @@ class AutoSwitchEngine:
         elif (
             trigger in ("at-limit", "failover")
             and self.switcher.account_kind_for(current) != "api_key"
+            and not priority_active_ready
         ):
-            # Also behind the ranked accounts, for when live `cswap run`
-            # sessions hold every one of them. Only for an account that must be
-            # left (a `proactive` one still has quota), and never from one
-            # API-key account to another.
+            # Also behind the ranked accounts, for when none of them can be
+            # switched to (a live `cswap run` session, say). Only for an account
+            # that must be left (a `proactive` one still has quota), and never
+            # from one API-key account to another.
             ordered = [*ordered, *api_key_candidates]
 
         if not ordered:
@@ -2071,11 +2072,12 @@ class AutoSwitchEngine:
         )
         transient_failure = False
         systemic = ""
-        stale = False
+        unsure = False  # an old reading, or a live login already on the account
         for num in ordered:
-            if (transient_failure or systemic or stale) and num in api_key_candidates:
-                # A ranked account could only not be checked and may serve at
-                # the next check: no metered API key in its place.
+            if (transient_failure or systemic or unsure) and num in api_key_candidates:
+                # A ranked account that could not be checked or refreshed keeps
+                # the metered key out, also when only a person can fix the cause
+                # (that one is reported as an error below).
                 break
             if self._stop.is_set():
                 # Between candidates: each freshen can take a refresh POST.
@@ -2106,7 +2108,8 @@ class AutoSwitchEngine:
                         )
                     )
                     if priority_mode and not priority_active_ready:
-                        stale = True
+                        # A session holds it back however fresh its reading is.
+                        unsure = unsure or not self._session_blocks_switch(num, email)
                         continue
                     return TickOutcome.NO_ACTION
             if self.dry_run:
@@ -2155,7 +2158,12 @@ class AutoSwitchEngine:
                 ) < _SYSTEMIC_STATUSES.index(systemic):
                     systemic = status
                 continue
-            if status in ("skip-live-session", "skip-live-login"):
+            if status == "skip-live-session":
+                continue
+            if status == "skip-live-login":
+                # A switch may have landed during this check; the API key
+                # would undo it.
+                unsure = True
                 continue
             try:
                 return self._perform(num, email, trigger, left_snapshot)
