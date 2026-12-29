@@ -9777,19 +9777,22 @@ class ClaudeAccountSwitcher:
                     # Asking for the live account is a choice too: a `/login`
                     # as it must not read as one to undo.
                     recorded_now = self.recorded_account_number()
+                    unrecorded = []
                     if recorded_now != target_account:
                         try:
                             self.record_live_account(target_account, recorded_now)
                         except (LockError, OSError) as e:
-                            self._logger.warning(
+                            unrecorded.append(
                                 f"Account-{target_account} could not be recorded "
-                                f"as active, so a running auto-switch may go back: {e}"
+                                f"as active ({e}); run the command again"
                             )
                     ref = account_ref(int(target_account), email)
                     if not json_output:
                         print(
                             f"{accent('Already on')} Account-{target_account} ({email})"
                         )
+                        for note in unrecorded:
+                            warning(note)
                         print(dimmed(
                             "To rewrite the live login from the stored backup "
                             "(e.g. after --import), run: "
@@ -9802,6 +9805,7 @@ class ClaudeAccountSwitcher:
                         from_ref=ref,
                         to_ref=ref,
                         message=f"Already on Account-{target_account} ({email})",
+                        warnings=unrecorded,
                     )
 
         op = self._perform_switch(

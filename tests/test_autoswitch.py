@@ -46,11 +46,7 @@ from claude_swap.menubar import should_surface_engine_error
 from claude_swap.usage_store import BACKOFF_CAP_S, FetchRecord, UsageEntry
 from claude_swap.models import Platform
 from claude_swap.process_detection import ClaudeSession
-from claude_swap.settings import (
-    AUTOSWITCH_STRATEGIES,
-    AutoSwitchSettings,
-    settings_path,
-)
+from claude_swap.settings import AUTOSWITCH_STRATEGIES, AutoSwitchSettings, settings_path
 from claude_swap.switcher import ClaudeAccountSwitcher
 
 
@@ -10323,8 +10319,7 @@ class TestReturnAfterLogin:
     FAR = 99_999_999_999_000
 
     def _harness(self, temp_home, strategy="best", on=True) -> EngineHarness:
-        kwargs = {"return_after_login": True} if on else {}
-        h = EngineHarness(temp_home, strategy=strategy, **kwargs)
+        h = EngineHarness(temp_home, strategy=strategy, return_after_login=on)
         for num in (1, 2, 3):
             h.seed(num, f"{num}@example.com", expires_at=self.FAR)
         h.make_live("1@example.com", 1)
@@ -10394,9 +10389,7 @@ class TestReturnAfterLogin:
         if not on:
             # Only the soonest-reset strategies move, and by their own rule.
             moved = strategy.endswith("consume-first")
-            assert outcome is (
-                TickOutcome.SWITCHED if moved else TickOutcome.NO_ACTION
-            )
+            assert outcome is (TickOutcome.SWITCHED if moved else TickOutcome.NO_ACTION)
             assert h.switcher.current_account_number() == ("1" if moved else "2")
             assert h.active_number() == 1
             assert not self._returns(h)
@@ -10411,8 +10404,7 @@ class TestReturnAfterLogin:
         assert "lastSwitchFrom" not in h.state()
 
     @pytest.mark.parametrize(
-        "why",
-        ["at-line", "disabled", "quarantined", "unread", "api-key", "session"],
+        "why", ["at-line", "disabled", "quarantined", "unread", "api-key", "session"]
     )
     @pytest.mark.parametrize("strategy", AUTOSWITCH_STRATEGIES)
     def test_an_unusable_former_account_leaves_the_new_login_recorded(
@@ -10476,16 +10468,21 @@ class TestReturnAfterLogin:
         h.tick_with_usage(self._fleet(h))
         data = h.switcher._get_sequence_data() | {"activeAccountNumber": 3}
         h.switcher._write_json(h.switcher.sequence_file, data)
-
+        h.tick_with_usage(self._fleet(h))
+        assert h.active_number() == 3
+        # Back on 1, unseen agreeing since: a `/login` now is not undone.
+        data["activeAccountNumber"] = 1
+        h.switcher._write_json(h.switcher.sequence_file, data)
+        self._login(h, 2)
         h.tick_with_usage(self._fleet(h))
 
         assert not [e for e in h.events if isinstance(e, SwitchEvent)]
         assert "login-not-saved" not in self._reasons(h)
-        assert h.active_number() == 3
+        assert h.active_number() == 1
 
     @pytest.mark.parametrize("why", ["session-shell", LockError, OSError])
     def test_asking_for_the_live_account_answers_without_recording_it(
-        self, temp_home, monkeypatch, why
+        self, temp_home, capsys, monkeypatch, why
     ):
         h = self._harness(temp_home, on=False)
         login = self._login(h, 2)
@@ -10499,14 +10496,15 @@ class TestReturnAfterLogin:
         else:
             lock = patch("claude_swap.switcher.FileLock", side_effect=why("busy"))
 
-        with lock, patch.object(h.switcher._logger, "warning") as warning:
+        with lock:
             result = h.switcher.switch_to("2", json_output=True)
+            h.switcher.switch_to("2")
 
         assert result["reason"] == "already-active"
         assert h.active_number() == 1
-        assert ("may go back" in str(warning.call_args_list)) == (
-            why != "session-shell"
-        )
+        told, failed = "(busy); run the command again", why != "session-shell"
+        assert [told in w for w in result["warnings"]] == [True] * failed
+        assert (told in capsys.readouterr().out) == failed
 
     def test_an_api_key_login_is_a_choice(self, temp_home):
         h = self._harness(temp_home)
@@ -10697,11 +10695,9 @@ class TestReturnAfterLogin:
         assert self._reasons(h)[-1] == "active-changed"
         assert h.active_number() == (2 if still_writing else 3)
 
-    @pytest.mark.parametrize("live, previous", [(2, "3"), (3, "1")])
-    def test_only_an_unmoved_record_and_login_are_recorded(
-        self, temp_home, live, previous
-    ):
+    def test_only_an_unmoved_record_and_login_are_recorded(self, temp_home):
         h = self._harness(temp_home)
-        self._login(h, live)
-        h.switcher.record_live_account("2", previous)
+        self._login(h, 2)
+        h.switcher.record_live_account("2", "3")  # the record has moved
+        h.switcher.record_live_account("3", "1")  # the login is another slot's
         assert h.active_number() == 1
