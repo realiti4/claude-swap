@@ -2475,11 +2475,18 @@ class TestAutoScreen:
         assert lines[3] == "   4  user4@example.com  5h 100% used"
 
     @pytest.mark.parametrize(
-        "strategy",
-        ["best", "weekly-first", "consume-first", "priority-consume-first"],
+        ("strategy", "order"),
+        [
+            ("best", (5, 2, 3)),
+            # Who would follow first: "5" has more room than "2", and its
+            # weekly window resets later. "3" is spent.
+            ("weekly-first", (2, 5, 3)),
+            ("consume-first", (2, 5, 3)),
+            ("priority-consume-first", (2, 5, 3)),
+        ],
     )
     async def test_candidates_below_the_line_say_the_engine_stays(
-        self, tmp_path, fake_engine, strategy
+        self, tmp_path, fake_engine, strategy, order
     ):
         lines = await self._panel(
             tmp_path, strategy,
@@ -2488,15 +2495,34 @@ class TestAutoScreen:
                 make_account(2, entry=self._weekly(60.0, 3)),
                 make_account(3, entry=self._weekly(10.0, 0.5, 100.0)),  # spent
                 make_account(4, entry=self._weekly(10.0, 1), disabled=True),
+                make_account(5, entry=self._weekly(10.0, 4)),
             ],
         )
 
         assert lines[1] == "  active account below its line: staying"
-        # By headroom, however soon a weekly window resets; the disabled
-        # account last, under its reason.
         assert [line.split()[1] if "@" in line else line for line in lines[2:]] == [
-            "user2@example.com", "user3@example.com",
+            *(f"user{n}@example.com" for n in order),
             "  disabled:", "user4@example.com",
+        ]
+
+    async def test_candidates_go_by_headroom_when_nobody_would_follow(
+        self, tmp_path, fake_engine
+    ):
+        lines = await self._panel(
+            tmp_path, "weekly-first",
+            [
+                make_account(1, active=True, entry=self._weekly(20.0, 2)),
+                make_account(2, entry=self._weekly(100.0, 1)),
+                make_account(3, entry=self._weekly(10.0, 3), disabled=True),
+                make_account(4, entry=self._weekly(10.0, 0.5, 100.0)),
+            ],
+        )
+
+        assert lines[1] == "  active account below its line: staying"
+        # However soon a weekly window resets.
+        assert [line.split()[1] if "@" in line else line for line in lines[2:]] == [
+            "user2@example.com", "user4@example.com",
+            "  disabled:", "user3@example.com",
         ]
 
     async def test_candidates_out_of_rotation_stand_last_under_their_reason(
