@@ -1554,12 +1554,10 @@ class AutoSwitchEngine:
         changed, up to when this one was taken; 0 on an old one. Kept in the
         state file, so that a restarted engine knows it too; a dry run writes
         nothing and keeps its own record, seeded once from the file."""
-        pcts = _window_pcts(entry.decision_value()) if (
-            entry and entry.identity and isinstance(entry.decision_value(), dict)
-        ) else {}
-        if not pcts:
+        value = entry.decision_value() if entry and entry.identity else None
+        if not isinstance(value, dict):
             return 0.0
-        now = self.clock()
+        now, pcts = self.clock(), _window_pcts(value)
         # A standby that was promoted is no longer a dry run: the file again.
         stored = (self.dry_run and self._dry_use) or self._read_state().get("use")
         use = _observe_use(stored, identity_key(*entry.identity), pcts, now)

@@ -5727,6 +5727,14 @@ class TestDynamicStrategy:
             "account": "a", "levels": {"7d": 5}, "since": 10.0,
         }
 
+    def test_a_reading_with_neither_window_is_a_change(self, temp_home):
+        h = self._harness(temp_home)
+        self._still(h, 3600)
+        h.engine._pause(self._read("1", {}, h.clock.now))
+        assert h.state()["use"] == {
+            "account": "1@example.com\n", "levels": {}, "since": h.clock.now,
+        }
+
     @pytest.mark.parametrize("dry_run", [False, True])
     @pytest.mark.parametrize("pct5, moves", [(10, True), (11, False)])
     def test_the_pause_is_seen_across_ticks(
