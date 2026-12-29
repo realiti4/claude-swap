@@ -43,7 +43,7 @@ SETTINGS_FILENAME = "settings.json"
 LOCAL_SETTINGS_FILENAME = "settings.local.json"
 CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
 AUTOSWITCH_STRATEGIES = (
-    "best", "weekly-first", "consume-first", "priority-consume-first",
+    "best", "weekly-first", "consume-first", "priority-consume-first", "dynamic",
 )
 
 _logger = logging.getLogger("claude-swap")
@@ -67,9 +67,10 @@ class AutoSwitchSettings:
     re-triggers next tick) and beat the active account by at least
     ``hysteresis_pct`` points of headroom measured against those lines, so two
     accounts hovering at the line never ping-pong while a strictly better
-    account is always taken. Under the ``consume-first`` strategy
-    ``hysteresis_pct`` is instead the room a landing needs: that many points
-    left under each of the target's own lines (``lines.line_room``).
+    account is always taken. Under the ``consume-first`` and ``dynamic``
+    strategies ``hysteresis_pct`` is instead the room a landing needs: that
+    many points left under each of the target's own lines
+    (``lines.line_room``).
     """
 
     threshold: float = 90.0

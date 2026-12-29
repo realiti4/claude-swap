@@ -58,6 +58,7 @@ from claude_swap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
 from claude_swap.lines import BindingWindow, binding_window, line_room, window_line
 from claude_swap.locking import FileLock
 from claude_swap.models import AccountPolicy
+from claude_swap.pace import WEEKLY_PERIOD_S
 from claude_swap.poll_policy import (
     ESCALATION_MARGIN_PCT,
     RESET_SLACK_S,
@@ -69,6 +70,7 @@ from claude_swap.settings import (
     log_unrecognized_keys,
     parse_model_names,
 )
+from claude_swap.subscription import identity_key
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.usage_store import (
     STALE_OK_S,
@@ -614,6 +616,62 @@ def _binding_recovery_ts(
     return ts if ts is not None and ts > now else float("inf")
 
 
+# ``dynamic`` moves early once the account in use has shown no use for this long:
+# a prompt cache lives an hour (Claude Code 2.1.358 logs its cache writes on a
+# subscription login as 1-hour ones, ``ephemeral_1h_input_tokens``), so by then
+# the move throws none away.
+PAUSE_S = 3600.0
+# The load ``_may_lapse`` counts on: half of what all accounts in rotation hold.
+FLEET_LOAD = 0.5
+# ``resets_at`` is not stable to the second between reads: to ``dynamic``, two
+# resets this close are one.
+RESET_JITTER_S = 5.0
+
+
+def _unread_since_blind_departure(
+    state: dict, entries: Mapping[str, UsageEntry] | None
+) -> bool:
+    """Whether the account last left was left because a 429 kept it from being
+    read, and it has not been read since."""
+    if state.get("leftTrigger") != "active-stale" or entries is None:
+        return False
+    left = entries.get(str(state.get("lastSwitchFrom")))
+    return left is None or left.consecutive_failures > 0
+
+
+def _observe_use(
+    raw: object, account: str, pcts: Mapping[str, float], now: float
+) -> dict:
+    """The record of the account in use after a look at it: its percents by
+    window, and ``since`` when one of them last changed (a window that is not
+    there reads as 0). Without a usable record of this account nothing shows a
+    pause, so one starts now."""
+    try:
+        since, last = float(raw["since"]), raw["levels"]
+        if (
+            raw["account"] == account
+            and since <= now
+            and all(pcts.get(w, 0) == last.get(w, 0) for w in {*pcts, *last})
+        ):
+            return {"account": account, "levels": dict(pcts), "since": since}
+    except (AttributeError, KeyError, TypeError, ValueError):
+        pass
+    return {"account": account, "levels": dict(pcts), "since": now}
+
+
+def _may_lapse(
+    value: dict | str | None, line: float, accounts: int, now: float
+) -> bool:
+    """Whether an account that waits longer could lose weekly quota: its reset
+    is nearer than the time its quota up to ``line`` takes when the work fills
+    ``FLEET_LOAD`` of all ``accounts``. Plans are counted alike."""
+    reset = _seven_day_reset_ts(value, now)
+    pcts = _window_pcts(value if isinstance(value, dict) else None)
+    left = (line - pcts.get("7d", 0.0)) / 100.0
+    need = left * WEEKLY_PERIOD_S / (FLEET_LOAD * accounts)
+    return reset is not None and reset - now < need
+
+
 class ThresholdMap(dict):
     """Effective switch threshold per account number — total by construction.
 
@@ -856,6 +914,8 @@ class AutoSwitchEngine:
         # interrupt the thread that holds it.
         self._stop_lock = threading.RLock()
         self._unhealthy_ticks = 0
+        # A dry run's own record of the account in use (`_pause`).
+        self._dry_use: dict | None = None
         # Set once the network cause of an expired active token is logged;
         # cleared when the outage ends so the next one is logged again.
         self._network_outage_logged = False
@@ -1489,6 +1549,29 @@ class AutoSwitchEngine:
             return
         self._mutate_state(store)
 
+    def _pause(self, entry: UsageEntry | None) -> float:
+        """Seconds for which no 5-hour or 7-day reading of the account in use has
+        changed, up to when this one was taken; 0 on an old one. Kept in the
+        state file, so that a restarted engine knows it too; a dry run writes
+        nothing and keeps its own record, seeded once from the file."""
+        value = entry.decision_value() if entry and entry.identity else None
+        if not isinstance(value, dict):
+            return 0.0
+        now, pcts = self.clock(), _window_pcts(value)
+        # A standby that was promoted is no longer a dry run: the file again.
+        stored = (self.dry_run and self._dry_use) or self._read_state().get("use")
+        use = _observe_use(stored, identity_key(*entry.identity), pcts, now)
+        if self.dry_run:
+            self._dry_use = use
+        elif use != stored:
+            try:
+                self._mutate_state(lambda state: state.update(use=use))
+            except (OSError, LockError) as exc:
+                _logger.warning("Could not record the account in use: %s", exc)
+        if entry.age_s > STALE_OK_S:
+            return 0.0
+        return entry.fetched_at - use["since"]
+
     def _tick_inner(self) -> TickOutcome:
         self._sleep_until_ts = None
         self._blocked_wait_long = False
@@ -1498,6 +1581,7 @@ class AutoSwitchEngine:
             raise _EngineStopped()
         settings = self.settings
         priority_mode = settings.strategy == "priority-consume-first"
+        dynamic = settings.strategy == "dynamic"
         state = self._read_state()
         if not self.dry_run:
             # Dry-run must not write anything, so recovered quarantines are
@@ -1591,6 +1675,10 @@ class AutoSwitchEngine:
             )
         )
 
+        # Looked at on every such tick, whatever it goes on to decide.
+        if dynamic:
+            self._pause(entries.get(current))
+
         if not self._model_check_done:
             self._check_model_names(quarantined, usage)
 
@@ -1647,7 +1735,7 @@ class AutoSwitchEngine:
             self._idle_hold_since = None
             self._network_outage_logged = False
             if below:
-                if settings.strategy != "consume-first" and not priority_mode:
+                if not (dynamic or priority_mode or settings.strategy == "consume-first"):
                     self._emit(
                         NoSwitchEvent(
                             reason="below-threshold",
@@ -1661,7 +1749,7 @@ class AutoSwitchEngine:
                         )
                     )
                     return TickOutcome.NO_ACTION
-                # consume-first: below the threshold we still proactively move to
+                # consume-first and dynamic: below the threshold we still move to
                 # whichever account's weekly window resets soonest, to burn the
                 # most-perishable quota first. Candidate selection decides whether
                 # a sooner-resetting account with room actually exists.
@@ -1806,7 +1894,7 @@ class AutoSwitchEngine:
             self._emit(NoSwitchEvent(reason="no-candidates"))
             return TickOutcome.BLOCKED
 
-        consume_first = settings.strategy == "consume-first"
+        consume_first = dynamic or settings.strategy == "consume-first"
 
         def _rank(**kw):
             """Rank with the no-return bar, and WITHOUT it if that empties AND
@@ -1903,6 +1991,7 @@ class AutoSwitchEngine:
                 kw["current"],
                 thresholds=kw["thresholds"],
                 usage=kw["usage"],
+                entries=entries,
             )
             ranked = self._rank_candidates(no_return=no_return, **kw)
             if no_return is not None and not ranked[0] and recovered:
@@ -1960,6 +2049,38 @@ class AutoSwitchEngine:
         if trigger == "active-stale" and not ordered:
             return self._stay_blind(active_binding, active_entry)
 
+        def _can_wait() -> bool:
+            """``dynamic`` only: hold an early move while work goes on, since it
+            throws away a warm prompt cache, unless a sooner account could lose
+            quota by it. An active account that reached a line by the refetch does
+            not wait."""
+            if not (dynamic and trigger == "consume-first" and ordered):
+                return False
+            binding = self._binding(usage.get(current), settings, thresholds[current])
+            if binding is not None and binding.over:
+                return False
+            if self._pause(entries.get(current)) >= PAUSE_S or any(
+                _may_lapse(
+                    usage.get(num),
+                    window_line("7d", thresholds[num], settings.weekly_threshold),
+                    len(oauth_candidates) + 1, decided_now,
+                )
+                for num in ordered
+            ):
+                return False
+            self._emit(NoSwitchEvent(
+                reason="soonest-can-wait",
+                detail=(
+                    f"account {ordered[0]} resets sooner, and there is time to spend "
+                    "it; moving once the account in use is idle for an hour, or "
+                    "that reset gets near"
+                ),
+            ))
+            return True
+
+        if _can_wait():
+            return TickOutcome.NO_ACTION
+
         if (
             trigger != "active-stale"
             and (trigger == "consume-first" or priority_mode)
@@ -1997,6 +2118,8 @@ class AutoSwitchEngine:
                 now=decided_now,
                 thresholds=thresholds,
             )
+            if _can_wait():
+                return TickOutcome.NO_ACTION
 
         priority_active_ready = priority_mode and current in switchable and self._priority_ready(
             usage.get(current), headroom.get(current), settings, thresholds[current]
@@ -2048,8 +2171,8 @@ class AutoSwitchEngine:
                             reason="reset-unknown",
                             detail=(
                                 "active account's weekly reset time is "
-                                "unknown; consume-first is idle until it "
-                                "is reported"
+                                f"unknown; {settings.strategy} is idle until "
+                                "it is reported"
                             ),
                         )
                     )
@@ -2236,6 +2359,7 @@ class AutoSwitchEngine:
         # today's exact semantics: one global line for every account. The
         # engine's own tick always passes the resolved map explicitly.
         thresholds: Mapping[str, float] | None = None,
+        entries: Mapping[str, UsageEntry] | None = None,
     ) -> str | None:
         """The account this engine most recently left, while it is still barred.
 
@@ -2310,6 +2434,15 @@ class AutoSwitchEngine:
             thresholds = ThresholdMap({}, settings.threshold)
         came_from = state.get("lastSwitchFrom")
         if trigger not in ("proactive", "consume-first") or came_from is None:
+            return None
+        # ``dynamic``'s early move needs a strictly sooner weekly reset, so burn
+        # cannot flip it back, and an account left early must be taken back once
+        # it is the soonest. One left blind stays barred until it is read.
+        if (
+            trigger == "consume-first"
+            and settings.strategy == "dynamic"
+            and not _unread_since_blind_departure(state, entries)
+        ):
             return None
         # Only while we are still standing where that switch put us. A manual
         # switch away already undid the move, so there is nothing left to
@@ -2492,13 +2625,10 @@ class AutoSwitchEngine:
         # two-null inference for it (unchanged behaviour for pre-upgrade
         # state).
         left_trigger = state.get("leftTrigger")
-        if left_trigger == "active-stale" and entries is not None:
-            # Left because a 429 kept it from being read. Until a refresh of
-            # it succeeds, the number it shows is the one that was not
-            # trusted, however good it looks beside the active's.
-            left = entries.get(barred)
-            if left is None or left.consecutive_failures > 0:
-                return False
+        # Left blind: until a refresh of it succeeds, the number it shows is the
+        # one that was not trusted, however good it looks beside the active's.
+        if _unread_since_blind_departure(state, entries):
+            return False
         is_failover_snapshot = (
             # `active-stale` left with no baseline it trusted, like failover.
             left_trigger in ("failover", "active-stale")
@@ -2722,10 +2852,10 @@ class AutoSwitchEngine:
 
         Ordered as the strategy orders a forced move: by tier then soonest
         weekly reset under ``priority-consume-first``, soonest weekly reset
-        under ``consume-first`` and ``weekly-first``, else most headroom
-        against the account's own lines.
+        under ``consume-first``, ``dynamic`` and ``weekly-first``, else most
+        headroom against the account's own lines.
         """
-        by_reset = settings.strategy in ("consume-first", "weekly-first")
+        by_reset = settings.strategy in ("consume-first", "dynamic", "weekly-first")
         by_tier = settings.strategy == "priority-consume-first"
         ranked: list[tuple[tuple, str]] = []
         for num in oauth_candidates:
@@ -2789,6 +2919,7 @@ class AutoSwitchEngine:
         active_reset_ts = (
             _seven_day_reset_ts(usage.get(current), now) if consume_first else None
         )
+        jitter = RESET_JITTER_S if settings.strategy == "dynamic" else 0.0
         # One binding window per account under THIS snapshot's lines — the
         # consume-first phase-2 refetch hands in fresh `usage`, so nothing the
         # trigger computed is reused here.
@@ -2923,7 +3054,7 @@ class AutoSwitchEngine:
                     if trigger == "consume-first" and (
                         reset_ts is None
                         or active_reset_ts is None
-                        or reset_ts >= active_reset_ts
+                        or reset_ts >= active_reset_ts - jitter
                     ):
                         continue
                     # ...and only with room to spend it: at least the hysteresis
