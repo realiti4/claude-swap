@@ -18,7 +18,6 @@ from claude_swap import oauth, pace, subscription
 from claude_swap.json_output import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED
 from claude_swap.models import AccountSnapshot
 from claude_swap.oauth import FIVE_HOUR_LABEL
-from claude_swap.poll_policy import NO_PLAN_ERROR
 from claude_swap.printer import format_age
 from claude_swap.switcher import ERROR_NOTES
 from claude_swap.usage_store import STALE_OK_S
@@ -489,10 +488,8 @@ def _chip_cells(rows: list[dict[str, Chip]], sep: Text) -> list[Text]:
     """Each row's chips as one cell, every window in a column of its own across
     the rows and blank where a row lacks it: 5h, 7d, the others, ``$$`` last."""
     rank = {FIVE_HOUR_LABEL: 0, "7d": 1, SPEND_LABEL: 3}
-    labels = sorted(
-        dict.fromkeys(label for row in rows for label in row),
-        key=lambda label: rank.get(label, 2),
-    )
+    labels = sorted(dict.fromkeys(label for row in rows for label in row),
+                    key=lambda label: rank.get(label, 2))
     columns: dict[str, tuple[int, list[Text]]] = {}
     for label in labels:
         figured = [row[label] for row in rows if label in row and row[label].figure]
@@ -530,10 +527,7 @@ def _chip_cells(rows: list[dict[str, Chip]], sep: Text) -> list[Text]:
 def full_bodies(rows: list[tuple[dict[str, Chip], Text | None]], sep: Text) -> list[Text]:
     """Each row's figures cell; a note, or spend alone, stands in its place."""
     alone = [set(chips) == {SPEND_LABEL} for chips, _note in rows]
-    cells = _chip_cells(
-        [{} if note or only else chips for (chips, note), only in zip(rows, alone)],
-        sep,
-    )
+    cells = _chip_cells([{} if note or only else chips for (chips, note), only in zip(rows, alone)], sep)
     return [
         note or (chips[SPEND_LABEL].reading if only else cell)
         for (chips, note), only, cell in zip(rows, alone, cells)
@@ -542,18 +536,16 @@ def full_bodies(rows: list[tuple[dict[str, Chip], Text | None]], sep: Text) -> l
 
 def full_rows(
     rows: list[FullRow], width: int, *, now: float, palette: Palette,
-    login_sep: Text, indent: str = "", cut_notes: bool = False,
+    login_sep: Text, indent: str = "",
 ) -> list[Text] | None:
     """``rows`` as one grid, the login note and then the address cut until it
     fits ``width``, else None. A free-text body never widens the grid: it is cut
-    to its row's room, or with ``cut_notes`` to the figures' column."""
+    to its own row's room."""
     number_w = max([2, *(row.number.cell_len for row in rows)])
     name_w = max((row.name.cell_len for row in rows), default=0)
     tag_w = max((row.tag.cell_len for row in rows if row.tag), default=0)
-    body_w = max(
-        (row.body.cell_len for row in rows if not row.free or row.body.cell_len <= NOTE_CAP),
-        default=0,
-    )
+    body_w = max((row.body.cell_len for row in rows
+                  if not row.free or row.body.cell_len <= NOTE_CAP), default=0)
     marks_w = max((row.marks.cell_len for row in rows), default=0)
 
     def line(row: FullRow, form: str | None, name_width: int) -> Text:
@@ -579,8 +571,6 @@ def full_rows(
         body = row.body.copy()
         if row.free:
             limit = width - text.cell_len - tail.cell_len
-            if cut_notes:
-                limit = min(limit, max(body_w, NOTE_CAP))
             body.truncate(max(limit, body_w, NAME_FLOOR), overflow="ellipsis")
         text.append_text(_padded(body, body_w))
         text.append_text(tail)
@@ -611,15 +601,14 @@ def spend_chip(acc: AccountSnapshot, now: float, palette: Palette) -> Chip | Non
 
 
 def _full_usage(
-    acc: AccountSnapshot, now: float, palette: Palette
+    acc: AccountSnapshot, now: float, palette: Palette, models: tuple[str, ...]
 ) -> tuple[dict[str, Chip], Text | None, bool]:
-    """A dashboard row's ``(chips, note, ahead of pace and not yet full)``."""
+    """A full row's ``(chips, note, ahead of pace and not yet full)``. A
+    per-model window shows where ``models`` watches it or it is at its limit."""
     sentinel = acc.usage.sentinel
     if sentinel is not None:
         style = palette.muted if sentinel == USAGE_API_KEY else palette.sev_warn
         return {}, Text(data.sentinel_label(sentinel, acc.number), style=style), False
-    if acc.usage.last_error == NO_PLAN_ERROR:
-        return {}, Text("no plan", style=palette.sev_warn), False
     last_good = acc.usage.last_good if isinstance(acc.usage.last_good, dict) else {}
     stale = acc.usage.age_s is not None and acc.usage.age_s > STALE_OK_S
 
@@ -629,10 +618,8 @@ def _full_usage(
     def figured(label: str, window: dict, pct: float) -> Chip:
         reading = data.chip_label(label, data.reset_text(window, now), pct)
         color = palette.severity(pct)
-        return Chip(
-            Text(reading, style=palette.muted),
-            Text(f"{pct:3.0f}%", style=f"{color} dim" if stale else color),
-        )
+        return Chip(Text(reading, style=palette.muted),
+                    Text(f"{pct:3.0f}%", style=f"{color} dim" if stale else color))
 
     chips: dict[str, Chip] = {}
     ahead = False
@@ -649,20 +636,17 @@ def _full_usage(
         if key == "seven_day":
             result = pace.compute_pace(window, fetched_at=acc.usage.fetched_at)
             ahead = pct < 100 and bool(result and result.ahead)
+    watched = {name.lower() for name in models}
     for window in last_good.get("scoped") or []:
-        name = window["name"]
-        if oauth.window_reset_passed(window, now):
-            chips[name] = unknown(name)
-            continue
-        chips[name] = figured(name, window, float(window["pct"]))
-        if float(window["pct"]) >= 100:
-            chips[name] = chips[name]._replace(tail=Text(" (!)", style=palette.sev_crit))
+        name, pct = window["name"], float(window["pct"])
+        ended = oauth.window_reset_passed(window, now)
+        if "all" in watched or name.lower() in watched or (pct >= 100 and not ended):
+            tail = Text(" (!)", style=palette.sev_crit) if pct >= 100 else None
+            chips[name] = unknown(name) if ended else figured(name, window, pct)._replace(tail=tail)
     rejected = last_good.get("rejected")
     if isinstance(rejected, dict):  # a refused setup-token probe
         reading = data.chip_label("rejected", data.reset_text(rejected, now))
-        chips["rejected"] = Chip(
-            Text(f"{reading.removesuffix(':')} (!)", style=palette.sev_crit)
-        )
+        chips["rejected"] = Chip(Text(f"{reading.removesuffix(':')} (!)", style=palette.sev_crit))
     if spend := spend_chip(acc, now, palette):
         chips[SPEND_LABEL] = spend
     if not chips:
@@ -674,7 +658,7 @@ def _full_marks(acc: AccountSnapshot, ahead: bool, palette: Palette) -> Text:
     """A dashboard row's marks: ``(ahead) ○ cloud (disabled) th 75% · Ultra``."""
     marks = [Text("(ahead)", style=palette.sev_warn)] if ahead else []
     if acc.cloud_pinned:
-        marks.append(Text("○ cloud", style=f"bold {palette.sev_warn}"))
+        marks.append(Text("○ cloud", style=palette.muted))
     if acc.disabled:
         marks.append(Text("(disabled)", style=palette.muted))
     if acc.policy.threshold is not None:
@@ -687,11 +671,11 @@ def _full_marks(acc: AccountSnapshot, ahead: bool, palette: Palette) -> Text:
 
 
 def full_minis(
-    accs: list[AccountSnapshot], now: float, width: int, *,
-    palette: Palette, tag_shown: Callable[[AccountSnapshot], bool],
+    accs: list[AccountSnapshot], now: float, width: int, *, palette: Palette,
+    tag_shown: Callable[[AccountSnapshot], bool], models: tuple[str, ...],
 ) -> list[Text] | None:
     """The dashboard's rows in the full form, None where ``width`` has no room."""
-    usage = [_full_usage(acc, now, palette) for acc in accs]
+    usage = [_full_usage(acc, now, palette, models) for acc in accs]
     bodies = full_bodies([(chips, note) for chips, note, _ahead in usage], Text("  "))
     rows = []
     for acc, body, (_chips, note, ahead) in zip(accs, bodies, usage):
@@ -710,10 +694,8 @@ def full_minis(
             acc, Text(acc.number, style=f"bold {palette.muted}"), name, body,
             _full_marks(acc, ahead, palette), free=note is not None, tag=tag,
         ))
-    return full_rows(
-        rows, width, now=now, palette=palette,
-        login_sep=Text(" · ", style=palette.track), cut_notes=True,
-    )
+    return full_rows(rows, width, now=now, palette=palette,
+                     login_sep=Text(" · ", style=palette.track))
 
 
 class AccountsPanel(Static):
@@ -751,7 +733,7 @@ class AccountsPanel(Static):
         # fits its own.
         inactive = [acc for acc in snap.accounts if not acc.is_active and self._show_minis]
         full = app.rows_form == "full" and full_minis(
-            inactive, now, panel_width, palette=palette, tag_shown=app.tag_shown
+            inactive, now, panel_width, palette=palette, tag_shown=app.tag_shown, models=app.watched_models
         )
         minis = iter(
             full

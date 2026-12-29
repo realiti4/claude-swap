@@ -258,7 +258,8 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         ),
         SettingSpec(
             "ui", "rows", "rows", "choice", choices=("short", "full"),
-            help="TUI account rows: short, or full with every window and its reset time",
+            help="TUI account rows: short, or full with every 5h, 7d and watched "
+            "per-model window with the time to its reset",
         ),
         SettingSpec(
             "run", "shareHistory", "share_history", "bool",

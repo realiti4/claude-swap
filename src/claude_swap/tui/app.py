@@ -20,7 +20,7 @@ from textual.worker import WorkerState
 from claude_swap import printer
 from claude_swap.models import AccountSnapshot, AccountsSnapshot, org_tag_shown
 from claude_swap.snapshot_source import account_identity
-from claude_swap.settings import load_settings, load_ui_settings, set_setting
+from claude_swap.settings import load_settings, load_ui_settings, parse_model_names, set_setting
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.tui.autoview import AutoScreen
 from claude_swap.tui.dashboard import DashboardScreen, WatchScreen
@@ -83,9 +83,11 @@ class CswapApp(App):
             loaded = load_settings(switcher.backup_dir)
             self.threshold_pct: float | None = loaded.threshold
             self.weekly_threshold_pct: float | None = loaded.weekly_threshold
+            self.watched_models = parse_model_names(loaded.model)
         except Exception:
             self.threshold_pct = None
             self.weekly_threshold_pct = None
+            self.watched_models = ()
         try:
             ui = load_ui_settings(switcher.backup_dir)
             self._theme_name, self.org_tag = ui.theme, ui.org_tag
@@ -519,7 +521,7 @@ class CswapApp(App):
             set_setting(self.switcher.backup_dir, "ui.rows", self.rows_form)
         except Exception as exc:  # persistence is best-effort; never crash the UI
             self.notify(f"Could not save the row form: {exc}", severity="warning")
-        self.notify(f"Account rows: {self.rows_form}")
+        self.notify("Account rows: " + ("short" if self.rows_form == "short" else "full, where they fit"))
 
     def check_action(self, action: str, parameters: tuple) -> bool | None:
         if action == "toggle_rows":  # only these screens draw the one-line rows

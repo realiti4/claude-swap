@@ -197,7 +197,7 @@ Subfolders inherit the nearest mapped ancestor. In an unmapped directory, `cswap
 
 ### Interactive dashboard (TUI)
 
-Run `cswap` on its own (or `cswap tui`) for the full-screen dashboard: live usage for every account, switching, and the auto-switcher, all keyboard-driven. `cswap watch` opens it straight to the live monitor. Works on macOS, Linux, and Windows. `Ctrl+S` on the dashboard or the auto view switches the account rows between short and full (every window with the time to its reset, where the terminal is wide enough) and saves the choice as `ui.rows`.
+Run `cswap` on its own (or `cswap tui`) for the full-screen dashboard: live usage for every account, switching, and the auto-switcher, all keyboard-driven. `cswap watch` opens it straight to the live monitor. Works on macOS, Linux, and Windows. `Ctrl+S` on the dashboard or the auto view switches the account rows between short and full (every 5h, 7d and watched per-model window with the time to its reset, where the terminal is wide enough) and saves the choice as `ui.rows`.
 
 `cswap tui --auto` opens the auto-switch view **live**, so a TUI restarted unattended (after a reboot, or by a terminal multiplexer) resumes switching. Without the flag nothing switches on its own until you choose "Go live". Leaving the view stops the engine. Only one engine per machine is live: while another one is, the view is on standby, says so, and goes live once that one stops.
 
@@ -349,7 +349,7 @@ cswap config set autoswitch.weeklyThreshold 97  # own switch line for the 7-day/
 cswap config set autoswitch.model Fable   # per-model switching (see "auto"); Fable,Opus for several
 cswap config set claude.disableAccountDialog true  # open Claude Code sessions carry on after a switch (see "auto")
 cswap config set run.shareHistory false   # each account keeps its own chat history (see "run")
-cswap config set ui.rows full             # TUI account rows show every window's reset time (short by default)
+cswap config set ui.rows full             # TUI account rows with reset times (short by default)
 cswap config set updates.check false      # no daily PyPI lookup for the "newer version" hint
 cswap config set usage.headerProbe true   # opt in: setup-token usage via a 1-token request (see "add-token")
 cswap config set usage.fableProbe true    # opt in: also their Fable weekly limit, via a 1-token Fable request
