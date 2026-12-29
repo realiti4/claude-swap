@@ -35,7 +35,7 @@ One threshold compared against the busiest window forces the same number on wind
 
 To hold an account out of rotation yourself — a work account you don't want touched, one you're resting — run `cswap disable <num|email>`; `cswap enable <num|email>` puts it back. Disabled accounts are skipped by auto-switch, bare `cswap switch`, and the `best` / `next-available` strategies, but stay fully managed and remain a valid explicit `cswap switch <num|email>` target. They show a `(disabled)` marker in `cswap list`, in the [TUI](../README.md#interactive-dashboard-tui), and in the [menu bar](../README.md#menu-bar-macos) — both of which also let you toggle the state in place (TUI: menu → *Disable / enable account…*; menu bar: *Disable / enable account*).
 
-Disabling the account you are on also makes a running auto-switch leave it, without waiting for the cooldown, at its next check that finds another account to go to. `cswap switch <num|email>` afterwards keeps you on it. The usual rules still apply: `priority-consume-first` leaves any disabled account.
+Disabling the account you are on also makes a running auto-switch leave it, without waiting for the cooldown, at its next check that finds another account to go to. `cswap switch <num|email>` afterwards keeps you on it. The usual rules of the strategy still apply.
 
 Automatic selection also skips an account whose stored login has passed the end date recorded with it, until you sign in again with `cswap login <num>`; the account you are on is not dropped for this.
 

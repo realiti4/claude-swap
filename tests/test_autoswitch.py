@@ -10363,6 +10363,32 @@ class TestDisabledWhileInUse:
         assert harness.active_number() == int(num)
         assert self._reasons(harness) == ["below-threshold"] * 2
 
+    @pytest.mark.parametrize("strategy", ["consume-first", "priority-consume-first"])
+    def test_an_account_switched_to_by_hand_is_left_once_disabled(
+        self, temp_home, strategy
+    ):
+        h = EngineHarness(temp_home, strategy=strategy, cooldown_seconds=0)
+        for num in (1, 2, 3):
+            h.seed(num, f"{num}@example.com")
+        h.make_live("1@example.com", 1)
+
+        def usage(one: float, two: float, three: float = 10) -> dict:
+            return {
+                "1": _usage7(one, 10, _R_LATER),
+                "2": _usage7(two, 10, _R_SOON),
+                "3": _usage7(three, 10, _R_LATEST),
+            }
+
+        h.tick_with_usage(usage(10, 100, 100))
+        h.switcher.switch_to("3", json_output=True)
+        h.tick_with_usage(usage(100, 100))  # a check sees the switch, nowhere to go
+        assert h.active_number() == 3
+        h.switcher.set_account_disabled("3", True)
+
+        assert h.tick_with_usage(usage(10, 10)) is TickOutcome.SWITCHED
+        assert [e.trigger for e in h.events if e.kind == "switch"] == [
+            "disabled-active"]
+
     @pytest.mark.parametrize(
         "act, stays_on",
         [("enable", 1), ("switch-to-it", 1), ("switch-elsewhere", 2),
