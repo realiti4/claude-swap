@@ -2972,8 +2972,22 @@ class TestApiKeyAccounts:
             h.switcher, "usage_entries_by_account",
             side_effect=[ready, ready, ready, spent],
         ):
-            h.engine.tick()
+            assert h.engine.tick() is TickOutcome.NO_ACTION
         assert h.active_number() == 1
+        assert h.events[-1].reason == "active-api-key"
+
+    def test_api_keys_alone_never_trade_places(self, temp_home):
+        h = EngineHarness(temp_home, include_api_key_accounts=True)
+        for num in (1, 2):
+            h.seed(num, f"{num}@example.com")
+            self._mark_api_key(h, num)
+        h.make_live("1@example.com", 1)
+        for _ in range(5):
+            h.clock.advance(60)
+            outcome = h.tick_with_usage({"1": "api key", "2": "api key"})
+            assert h.active_number() == 1
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.events[-1].reason == "active-api-key"
 
 
 class TestFreshening:

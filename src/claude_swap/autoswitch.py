@@ -1709,14 +1709,9 @@ class AutoSwitchEngine:
         # about the CHOICE, so it belongs where the choice is made rather than
         # in this census of what exists. See `_no_return_account` for the
         # incident, the scoping, and the release.
-
-        # An API-key account has no quota that runs out, so an active one is
-        # never left for another API-key account: the two would trade places
-        # for ever.
-        on_api_key = self.switcher.account_kind_for(current) == "api_key"
         api_key_candidates = (
             [n for n in candidates if self.switcher.account_kind_for(n) == "api_key"]
-            if settings.include_api_key_accounts and not on_api_key
+            if settings.include_api_key_accounts
             else []
         )
         if trigger == "active-stale" and not oauth_candidates:
@@ -1909,25 +1904,6 @@ class AutoSwitchEngine:
         if trigger == "active-stale" and not ordered:
             return self._stay_blind(active_binding, active_entry)
 
-        if on_api_key:
-            # An API key's unreadable usage is no fault to escape from, and an
-            # account at or over a switch line would be left for the key again
-            # at once.
-            ordered = [
-                n for n in ordered
-                if self._priority_ready(
-                    usage.get(n), headroom.get(n), settings, thresholds[n]
-                )
-            ]
-            if not ordered:
-                self._emit(
-                    NoSwitchEvent(
-                        reason="active-api-key",
-                        detail="staying: no account is known to be below its switch lines",
-                    )
-                )
-                return TickOutcome.NO_ACTION
-
         if (
             trigger != "active-stale"
             and (trigger == "consume-first" or priority_mode)
@@ -1965,6 +1941,25 @@ class AutoSwitchEngine:
                 now=decided_now,
                 thresholds=thresholds,
             )
+
+        if self.switcher.account_kind_for(current) == "api_key":
+            # An API key's unreadable usage is no fault to escape from, so it is
+            # never left for another API key; an account at or over a switch
+            # line would be left for the key again at once.
+            ordered = [
+                n for n in ordered
+                if self._priority_ready(
+                    usage.get(n), headroom.get(n), settings, thresholds[n]
+                )
+            ]
+            if not ordered:
+                self._emit(
+                    NoSwitchEvent(
+                        reason="active-api-key",
+                        detail="staying: no account is known to be below its switch lines",
+                    )
+                )
+                return TickOutcome.NO_ACTION
 
         priority_active_ready = priority_mode and current in switchable and self._priority_ready(
             usage.get(current), headroom.get(current), settings, thresholds[current]
