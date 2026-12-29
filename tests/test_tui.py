@@ -1952,6 +1952,9 @@ class _FakeEngine:
         self.settings = dataclasses.replace(self.settings, threshold=threshold)
         self.applied_thresholds.append(threshold)
 
+    def apply_strategy(self, strategy: str) -> None:
+        self.settings = dataclasses.replace(self.settings, strategy=strategy)
+
     def wake(self) -> None:
         self.wakes += 1
 
@@ -2164,6 +2167,80 @@ class TestAutoScreen:
             screen.action_threshold_step(-60.0)
             await pilot.pause()
             assert screen._settings.threshold == 40.0  # spec's lower bound
+
+    async def test_strategy_key_is_session_only(
+        self, tmp_path, fake_engine, monkeypatch
+    ):
+        import json as _json
+
+        from textual.widgets import RichLog, Static
+
+        from claude_swap.settings import AUTOSWITCH_STRATEGIES
+        from claude_swap.tui import autoview
+
+        def settle_after(seconds: float) -> None:
+            monkeypatch.setattr(autoview, "STRATEGY_SETTLE_S", seconds)
+
+        settle_after(60.0)  # no timer fires unless the test asks for it
+        # The last of the tuple, so the first press has to wrap.
+        configured = AUTOSWITCH_STRATEGIES[-1]
+        saved = _json.dumps({
+            "schemaVersion": 1, "autoswitch": {"strategy": configured},
+        })
+        (tmp_path / "settings.json").write_text(saved)
+        fake = FakeSwitcher(
+            [make_account(1, active=True), make_account(2)], tmp_path
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            summary = app.screen.query_one("#auto-summary", Static)
+            engine = fake_engine.instances[0]
+            assert f"90% · {configured} · poll" in summary.render().plain
+            screen = app.screen
+            for strategy in AUTOSWITCH_STRATEGIES:  # a full round
+                await pilot.press("s")
+                await pilot.pause()
+                mark = "" if strategy == configured else " (session)"
+                assert f"90% · {strategy}{mark} · poll" in summary.render().plain
+                assert engine.wakes == 0
+                assert engine.settings.strategy == configured
+            screen._apply_strategy()
+            assert engine.wakes == 0  # back where it was: nothing to decide
+
+            # A press restarts the wait, so the first one's timer never fires.
+            settle_after(0.01)
+            screen.action_cycle_strategy()
+            settle_after(60.0)
+            screen.action_cycle_strategy()
+            await pilot.pause(0.1)
+            assert engine.wakes == 0
+
+            settle_after(0.01)
+            await pilot.press("s")
+            for _ in range(100):
+                if engine.wakes:
+                    break
+                await pilot.pause(0.01)
+            assert engine.wakes == 1
+            assert engine.settings.strategy == AUTOSWITCH_STRATEGIES[2]
+            log = screen.query_one("#event-log", RichLog)
+            assert [
+                line.text.strip()
+                for line in log.lines
+                if "strategy set to" in line.text
+            ] == [f"— strategy set to {AUTOSWITCH_STRATEGIES[2]} for this session —"]
+
+            # A restart before the wait ends is built with the chosen one.
+            settle_after(60.0)
+            # From the third entry round to the first, not the configured one.
+            await pilot.press(*["s"] * (len(AUTOSWITCH_STRATEGIES) - 2))
+            await pilot.press("l")
+            await pilot.pause()
+            await pilot.press("y")
+            await settle(pilot)
+            assert fake_engine.instances[1].settings.strategy == AUTOSWITCH_STRATEGIES[0]
+            assert (tmp_path / "settings.json").read_text() == saved
 
     async def test_candidates_ranked_by_headroom(self, tmp_path, fake_engine):
         fake = FakeSwitcher(

@@ -3450,6 +3450,11 @@ class AutoSwitchEngine:
             self._models,
         )
 
+    def apply_strategy(self, strategy: str) -> None:
+        """Session override from the TUI: the strategy the next tick picks by.
+        No re-pin: the poll cadence does not depend on it."""
+        self.settings = replace(self.settings, strategy=strategy)
+
     def _next_delay(self, outcome: TickOutcome) -> float:
         interval = self.settings.interval_seconds
         if outcome is TickOutcome.BLOCKED:

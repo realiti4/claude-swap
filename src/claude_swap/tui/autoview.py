@@ -23,6 +23,7 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
+from textual.timer import Timer
 from textual.widgets import Footer, RichLog, Static
 
 from claude_swap import oauth
@@ -33,7 +34,12 @@ from claude_swap.autoswitch import (
 )
 from claude_swap.lines import binding_window
 from claude_swap.models import AccountSnapshot, AccountsSnapshot
-from claude_swap.settings import SETTING_SPECS, load_settings, parse_model_names
+from claude_swap.settings import (
+    AUTOSWITCH_STRATEGIES,
+    SETTING_SPECS,
+    load_settings,
+    parse_model_names,
+)
 from claude_swap.tui import data
 from claude_swap.tui.modals import ConfirmModal
 from claude_swap.tui.theme import Palette
@@ -54,6 +60,8 @@ _EVENT_ROLES = {
     "all-exhausted": "sev_crit",
 }
 _QUIET_KINDS = {"poll", "no-switch", "sleep", "account-unquarantined"}
+# The wait after the last `s`: a strategy only passed through must not switch accounts.
+STRATEGY_SETTLE_S = 1.0
 
 
 def event_text(event: AutoSwitchEvent, *, palette: Palette = Palette.DARK) -> Text:
@@ -73,6 +81,7 @@ class AutoScreen(Screen):
     BINDINGS = [
         Binding("l", "toggle_live", "Go live / dry-run"),
         Binding("t", "adjust_threshold", "Threshold"),
+        Binding("s", "cycle_strategy", "Strategy"),
         Binding("left", "threshold_step(-1)", "-1%"),
         Binding("right", "threshold_step(1)", "+1%"),
         Binding("enter", "adjust_done", "Done"),
@@ -86,14 +95,17 @@ class AutoScreen(Screen):
         self._engine: AutoSwitchEngine | None = None
         self._settings = None
         self._start_live = start_live
-        # Session-only threshold adjustment (t, then arrows). Never written
-        # to settings.json — same memory-only precedent as the dry-run
-        # toggle. ``_configured_threshold`` is the mount-time file value the
-        # screen reverts to on exit; ``_entry_threshold`` is the value when
-        # adjust mode was entered (wake/log only on a net change).
+        # Session-only adjustments: threshold (t, then arrows) and strategy
+        # (s). Never written to settings.json, same memory-only precedent as
+        # the dry-run toggle. ``_configured_*`` are the mount-time file values
+        # (the screen reverts to the threshold on exit); ``_entry_threshold``
+        # is the value when adjust mode was entered (wake/log only on a net
+        # change).
         self._adjusting = False
         self._configured_threshold: float | None = None
+        self._configured_strategy: str | None = None
         self._entry_threshold: float | None = None
+        self._strategy_timer: Timer | None = None
 
     def compose(self) -> ComposeResult:
         yield AccountsPanel(show_minis=False, id="auto-active-panel")
@@ -119,6 +131,7 @@ class AutoScreen(Screen):
         # The weekly line is not session-adjustable, so this is only the same
         # sync-to-the-file correction; nothing to restore on unmount.
         self.app.weekly_threshold_pct = self._settings.weekly_threshold
+        self._configured_strategy = self._settings.strategy
         self._update_summary()
         self.watch(self.app, "snapshot", self._on_snapshot)
         self.watch(self.app, "refresh_status", self._on_refresh_status)
@@ -211,6 +224,31 @@ class AutoScreen(Screen):
         # weekly line the order and the 5h rows' "(line N%)" both move.
         self._on_snapshot(self.app.snapshot)
 
+    # -- strategy -------------------------------------------------------------
+
+    def action_cycle_strategy(self) -> None:
+        current = AUTOSWITCH_STRATEGIES.index(self._settings.strategy)
+        strategy = AUTOSWITCH_STRATEGIES[(current + 1) % len(AUTOSWITCH_STRATEGIES)]
+        self._settings = replace(self._settings, strategy=strategy)
+        self._update_summary()
+        if self._strategy_timer is not None:
+            self._strategy_timer.stop()
+        self._strategy_timer = self.set_timer(STRATEGY_SETTLE_S, self._apply_strategy)
+
+    def _apply_strategy(self) -> None:
+        engine = self._engine
+        strategy = self._settings.strategy
+        if engine is None or engine.settings.strategy == strategy:
+            return  # no net change, or an engine restarted with it already
+        engine.apply_strategy(strategy)
+        engine.wake()  # show a decision under the new strategy now
+        self.query_one("#event-log", RichLog).write(
+            Text(
+                f"— strategy set to {strategy} for this session —",
+                style=Palette.from_theme(self.app.current_theme).muted,
+            )
+        )
+
     def _update_summary(self) -> None:
         palette = Palette.from_theme(self.app.current_theme)
         text = Text()
@@ -223,6 +261,9 @@ class AutoScreen(Screen):
             style=palette.accent if self._adjusting else "",
         )
         if self._settings.threshold != self._configured_threshold:
+            text.append(" (session)", style=palette.muted)
+        text.append(f" · {self._settings.strategy}")
+        if self._settings.strategy != self._configured_strategy:
             text.append(" (session)", style=palette.muted)
         if self._settings.weekly_threshold is not None:
             text.append(

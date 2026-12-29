@@ -4227,6 +4227,18 @@ class TestSessionThreshold:
         harness.switcher.clear_poll_policy_inputs()
         assert harness.switcher._poll_inputs_override is None
 
+    def test_apply_strategy_changes_the_next_decision(self, harness):
+        usage = {
+            "1": _usage7(20, 20, _R_LATER),
+            "2": _usage7(10, 10, _R_SOON),  # its week resets first
+            "3": _usage7(10, 10, _R_LATEST),
+        }
+        # `best` holds an active account that is below its line.
+        assert harness.tick_with_usage(usage) is TickOutcome.NO_ACTION
+        harness.engine.apply_strategy("consume-first")
+        assert harness.tick_with_usage(usage) is TickOutcome.SWITCHED
+        assert harness.active_number() == 2
+
     def _collect_fetch_sets(self, harness, threshold: float) -> list:
         entries = {
             n: _entry_for(_usage(80.0 if n == "1" else 10.0), harness.clock.now)
