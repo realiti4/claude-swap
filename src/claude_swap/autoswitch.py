@@ -2119,7 +2119,7 @@ class AutoSwitchEngine:
             if self.dry_run:
                 # Dry-run stops at the decision: no token refresh, no
                 # quarantine writes — freshening is a mutation.
-                return self._perform(num, email, trigger, left_snapshot, current)
+                return self._perform(num, email, trigger, left_snapshot)
             status = self._freshen_target(num, email)
             if self._stop.is_set():
                 # Before the status branches: the last candidate has no next
@@ -2164,8 +2164,15 @@ class AutoSwitchEngine:
                 continue
             if status in ("skip-live-session", "skip-live-login"):
                 continue
+            # The user may have enabled it, switched or logged in meanwhile.
+            if trigger == "disabled-active" and not (
+                self.switcher.was_disabled_in_use(current)
+                and self.switcher.current_account_number() == current
+            ):
+                self._emit(NoSwitchEvent(reason="changed-during-check"))
+                return TickOutcome.NO_ACTION
             try:
-                return self._perform(num, email, trigger, left_snapshot, current)
+                return self._perform(num, email, trigger, left_snapshot)
             except TargetSlotError as exc:
                 self._emit(
                     ErrorEvent(
@@ -3122,17 +3129,11 @@ class AutoSwitchEngine:
             pct >= window_line(label, threshold, weekly_threshold)
             for label, pct, _ in active_windows
         )
-        escalate = bool(candidates) and (
-            disabled_in_use
-            or (
-                not waiting_blind
-                and (
-                    (active_headroom is None and active_value != USAGE_TOKEN_EXPIRED)
-                    or (active_headroom is not None and near_a_line)
-                )
-            )
+        escalate = bool(candidates) and not waiting_blind and (
+            (active_headroom is None and active_value != USAGE_TOKEN_EXPIRED)
+            or (active_headroom is not None and near_a_line)
         )
-        if escalate:
+        if escalate or (disabled_in_use and candidates):
             escalation_fetch = {current, *candidates}
             # Escalation may beat ordinary candidate plans to obtain a fresh
             # switch decision, but a decision-trusted exhausted row short of
@@ -3160,7 +3161,6 @@ class AutoSwitchEngine:
         email: str,
         trigger: str,
         left: tuple[float | None, float],
-        leaving: str,
     ) -> TickOutcome:
         if self.dry_run:
             current = self.switcher.current_account_number()
@@ -3212,30 +3212,7 @@ class AutoSwitchEngine:
             # switch between it and ours.
             if self._stop.is_set():
                 raise _EngineStopped()
-
-            # Until the switch holds its lock the user may enable the account,
-            # switch by hand or log in to another one. A marked target was
-            # disabled by the user since it was chosen.
-            def still_wanted(data: dict) -> bool:
-                marked = self.switcher._disabled_in_use_from_data
-                if marked(data, number):
-                    return False
-                # A login drops no mark, so the account in use is asked too.
-                return trigger != "disabled-active" or (
-                    marked(data, leaving)
-                    and self.switcher.current_account_number() == leaving
-                )
-
-            result = self.switcher.switch_to(
-                number, json_output=True, proceed_if=still_wanted
-            )
-            if result is None:
-                self._emit(
-                    NoSwitchEvent(
-                        reason="active-kept", detail="changed during this check"
-                    )
-                )
-                return TickOutcome.NO_ACTION
+            result = self.switcher.switch_to(number, json_output=True)
             if not result or not result.get("switched"):
                 self._emit(
                     NoSwitchEvent(

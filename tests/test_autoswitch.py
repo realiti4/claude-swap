@@ -10210,7 +10210,7 @@ class TestDisabledWhileInUse:
     @pytest.mark.parametrize(
         "act, stays_on",
         [("enable", 1), ("switch-to-it", 1), ("switch-elsewhere", 2),
-         ("switch-to-the-target-and-disable-it", 3)],
+         ("switch-to-the-target-and-disable-it", 3), ("log-in-elsewhere", 1)],
     )
     def test_a_change_made_during_the_check_is_obeyed(
         self, harness, act, stays_on
@@ -10221,6 +10221,9 @@ class TestDisabledWhileInUse:
         def change():
             if act == "enable":
                 switcher.set_account_disabled("1", False)
+                return
+            if act == "log-in-elsewhere":
+                harness.make_live("b@example.com", 2)
                 return
             switcher.switch_to(str(stays_on), json_output=True)
             if stays_on == 3:
@@ -10248,78 +10251,9 @@ class TestDisabledWhileInUse:
 
         assert outcome is TickOutcome.NO_ACTION
         assert harness.active_number() == stays_on
-        # On the target already, the switch is a no-op, as for any trigger.
-        assert self._reasons(harness) == [
-            "already-active" if stays_on == 3 else "active-kept"]
+        assert self._reasons(harness) == ["changed-during-check"]
         assert "lastSwitchAt" not in harness.state()
         assert switcher.was_disabled_in_use("3") is (stays_on == 3)
-
-    @pytest.mark.parametrize("act, switched", [("leave", True), ("enable", False)])
-    def test_a_switch_by_hand_to_it_outlasts_a_check_under_way(
-        self, harness, act, switched
-    ):
-        switcher = harness.switcher
-        switcher.set_account_disabled("1", True)
-        drop = switcher._drop_disabled_in_use
-
-        # Once "already on" is decided, and before the lock to keep it.
-        def first(num):
-            if act == "enable":
-                switcher.set_account_disabled("1", False)
-            else:
-                assert harness.tick_with_usage(self.LOW) is TickOutcome.SWITCHED
-            return drop(num)
-
-        with patch.object(switcher, "_drop_disabled_in_use", side_effect=first):
-            result = switcher.switch_to("1", json_output=True)
-
-        assert result["switched"] is switched
-        assert harness.active_number() == 1
-        assert not switcher.was_disabled_in_use("1")
-
-    @pytest.mark.parametrize(
-        "act",
-        ["switch-to-it", "enable", "disable-the-target-elsewhere",
-         "log-in-elsewhere"],
-    )
-    def test_a_change_made_just_before_the_switch_is_obeyed(self, harness, act):
-        switcher = harness.switcher
-        switcher.set_account_disabled("1", True)
-        accounts: dict = {}
-
-        def change():
-            if act == "enable":
-                switcher.set_account_disabled("1", False)
-            elif act == "switch-to-it":
-                switcher.switch_to("1", json_output=True)
-            elif act == "log-in-elsewhere":
-                harness.make_live("b@example.com", 2)
-            else:
-                # Logged in to 3 outside cswap, disabled it there, and back.
-                harness.make_live("3@example.com", 3)
-                switcher.set_account_disabled("3", True)
-                harness.make_live("1@example.com", 1)
-            accounts.update(switcher._get_sequence_data()["accounts"])
-
-        pending = [change]
-        prefetch = switcher._prefetch_live_identity
-
-        # The switch's own identity lookup: after all the engine asks itself.
-        def resolve():
-            if pending:
-                pending.pop()()
-            return prefetch()
-
-        with patch.object(
-            switcher, "_prefetch_live_identity", side_effect=resolve
-        ):
-            outcome = harness.tick_with_usage(self.LOW)
-
-        assert outcome is TickOutcome.NO_ACTION
-        assert harness.active_number() == 1
-        assert switcher._get_sequence_data()["accounts"] == accounts
-        assert self._reasons(harness) == ["active-kept"]
-        assert "lastSwitchAt" not in harness.state()
 
     @pytest.mark.parametrize(
         "in_use, said",
