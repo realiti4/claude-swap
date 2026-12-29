@@ -12,6 +12,7 @@ from claude_swap.lines import (
     binding_window,
     line_headroom,
     line_room,
+    weekly_capped,
     window_line,
 )
 
@@ -253,3 +254,20 @@ class TestLineRoom:
 
     def test_no_window_is_none(self):
         assert line_room([], 90.0, 98.0) is None
+
+
+@pytest.mark.parametrize(
+    ("cap", "usage", "hit"),
+    [
+        (90, {"seven_day": {"pct": 90}, "scoped": [{"name": "Fable", "pct": 95}]},
+         ("Fable", 95.0)),
+        # A header reading short of the per-model windows counts what it has.
+        (90, {"source": "headers", "seven_day": {"pct": 92}}, ("7d", 92.0)),
+        # Neither the 5h window nor a refused request is a weekly reading.
+        (90, {"five_hour": {"pct": 99}, "rejected": {}}, None),
+        (100, {"seven_day": {"pct": 100}}, None),
+        (90, "token expired", None),
+    ],
+)
+def test_weekly_capped(cap, usage, hit):
+    assert weekly_capped(cap, usage) == hit

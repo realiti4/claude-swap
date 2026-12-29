@@ -47,7 +47,7 @@ It is one class of about 8,000 lines. The methods sit in roughly this order:
 |---|---|
 | Slot lookup, aliases, reordering | `resolve_account`, `set_alias`, `swap_accounts`, `move_account` |
 | Which slot is active | `_active_slot`, `current_account_number` |
-| Per-account threshold, priority, disable | `set_account_threshold`, `set_account_priority`, `set_account_disabled` |
+| Per-account threshold, weekly cap, priority, disable | `set_account_threshold`, `set_account_weekly_cap`, `set_account_priority`, `set_account_disabled` |
 | Refreshing a stored token | `consume_backup_grant` |
 | Adding and removing accounts | `add_account`, `add_account_from_token`, `login_account`, `remove_account` |
 | Fetching usage | `_fetch_active_usage`, `_fetch_account_usage`, `_collect_usage_entries` |

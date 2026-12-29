@@ -74,6 +74,7 @@ from claude_swap.models import (
     get_timestamp,
     normalize_account_priority,
     normalize_account_threshold,
+    normalize_account_weekly_cap,
     normalize_alias,
     org_tag_shown,
 )
@@ -103,6 +104,7 @@ from claude_swap.paths import (
 )
 from claude_swap.process_detection import ClaudeSession, get_running_instances
 from claude_swap import poll_policy
+from claude_swap.lines import weekly_capped
 from claude_swap.settings import (
     UsageSettings,
     load_settings,
@@ -2627,7 +2629,9 @@ class ClaudeAccountSwitcher:
     #: rewrites from the new credential. ``add_account`` and
     #: ``add_account_from_token`` rebuild a ``--slot`` record wholesale and
     #: carry exactly these across; a new per-account setting belongs here.
-    USER_ACCOUNT_SETTINGS: tuple[str, ...] = ("alias", "disabled", "threshold", "priority")
+    USER_ACCOUNT_SETTINGS: tuple[str, ...] = (
+        "alias", "disabled", "threshold", "priority", "weeklyCap"
+    )
 
     @classmethod
     def _carried_settings(cls, record: dict | None) -> dict:
@@ -2635,8 +2639,8 @@ class ClaudeAccountSwitcher:
 
         Absent keys stay absent: every writer (``set_alias``,
         ``set_account_disabled``, ``set_account_threshold``,
-        ``set_account_priority``) pops a cleared setting rather than storing a
-        default, and a copy must not reintroduce one.
+        ``set_account_priority``, ``set_account_weekly_cap``) pops a cleared
+        setting instead of storing a default; a copy must not reintroduce one.
         """
         if not record:
             return {}
@@ -2687,7 +2691,13 @@ class ClaudeAccountSwitcher:
             priority = normalize_account_priority(record.get("priority", 0))
         except ValueError:
             priority = 0
-        return AccountPolicy(threshold=threshold, priority=priority)
+        try:
+            weekly_cap = normalize_account_weekly_cap(record.get("weeklyCap"))
+        except ValueError:
+            weekly_cap = None
+        return AccountPolicy(
+            threshold=threshold, priority=priority, weekly_cap=weekly_cap
+        )
 
     def account_policies(self) -> dict[str, AccountPolicy]:
         """Every managed slot's auto-switch policy, from one sequence read.
@@ -2813,6 +2823,25 @@ class ClaudeAccountSwitcher:
             )
             print(f"{accent('Set')} Account-{account_num} ({email}) "
                   f"threshold to {normalized:g}%.")
+
+    def set_account_weekly_cap(self, identifier: str, cap: object | None) -> None:
+        """Set one account's weekly cap, or pop it with None/100. Validate first."""
+        normalized = None if cap is None else normalize_account_weekly_cap(cap)
+        if normalized == 100.0:
+            normalized = None
+        with FileLock(self.lock_file):
+            account_num, email, data, record = self._resolve_for_policy_write(
+                identifier
+            )
+            if record.get("weeklyCap") != normalized:
+                if normalized is None:
+                    del record["weeklyCap"]
+                else:
+                    record["weeklyCap"] = normalized
+                data["lastUpdated"] = get_timestamp()
+                self._write_json(self.sequence_file, data)
+        shown = "none" if normalized is None else f"{normalized:g}%"
+        print(f"Account-{account_num} ({email}) weekly cap: {shown}")
 
     def set_account_priority(self, identifier: str, priority: object | None) -> None:
         """Set a priority tier, or remove it with None/0. Validate before writing."""
@@ -8437,8 +8466,10 @@ class ClaudeAccountSwitcher:
         - ``(None, "stay")`` — current account provably has the most headroom
         - ``(None, "exhausted")`` — current is the best and every account is at
           its limit (switching would not help) → stay
+        - ``(None, "capped")``: the same, with a weekly cap holding one of them
         - ``(None, "none")`` — no other switchable account exists
 
+        An account at its weekly cap has no headroom and is never the target.
         Ties (including current-vs-other) resolve in favour of staying put.
         Never raises on network failure.
         """
@@ -8455,23 +8486,30 @@ class ClaudeAccountSwitcher:
 
         if usage is None:
             usage = self._usage_by_account()
-        current_headroom = oauth.account_headroom(usage.get(str(current_num)), models)
+        capped: list[str] = []
+
+        def headroom(num: str) -> float | None:
+            cap = self._policy_from_data(data, num).weekly_cap
+            if weekly_capped(cap, usage.get(num)):
+                capped.append(num)
+                return 0.0
+            return oauth.account_headroom(usage.get(num), models)
+
+        current_headroom = headroom(str(current_num))
         if current_headroom is None:
             # Can't measure where the user is → can't prove any target is
             # better. Stay rather than risk moving onto a worse account.
             return None, "current-unavailable"
 
-        scored = [
-            (oauth.account_headroom(usage.get(num), models), num) for num in others
-        ]
+        scored = [(headroom(num), num) for num in others]
         known = [(h, num) for h, num in scored if h is not None]
         if not known:
             return None, "no-comparison"
 
         # max() keeps the first maximal element; `known` preserves rotation
         # order, so ties resolve to the earliest slot.
-        best_headroom, best_num = max(known, key=lambda t: t[0])
-        if best_headroom > current_headroom:
+        best_headroom, best_num = max(known, key=lambda t: (t[1] not in capped, t[0]))
+        if best_headroom > current_headroom and best_num not in capped:
             return best_num, ""
 
         # Current is at least as good as every account we can measure. Stay —
@@ -8479,7 +8517,7 @@ class ClaudeAccountSwitcher:
         if any(h is None for h, _ in scored):
             return None, "incomplete-comparison"
         if current_headroom <= 0:
-            return None, "exhausted"
+            return None, "capped" if capped else "exhausted"
         return None, "stay"
 
     def _duplicate_account_warnings(
@@ -9232,6 +9270,7 @@ class ClaudeAccountSwitcher:
                     )
                 target = fallback
             op = self._perform_switch(target, emit_output=not json_output)
+            self._warn_weekly_cap(target, json_output, warnings)
             return (
                 self._switch_result_from_op(op, strategy_label, warnings)
                 if json_output else None
@@ -9371,9 +9410,11 @@ class ClaudeAccountSwitcher:
                     f"(Account-{current_num})."
                 )
                 return None
-            if note == "exhausted":
+            if note in ("exhausted", "capped"):
                 # With model limits in play the binding window may be scoped.
                 limits_label = "usage limits" if models else "5h/7d limit"
+                if note == "capped":
+                    limits_label = "usage limits or weekly caps"
                 if json_output:
                     return self._switch_noop(
                         strategy=strategy_label, reason="candidates-exhausted",
@@ -9414,6 +9455,7 @@ class ClaudeAccountSwitcher:
 
         next_account: str | None = None
         skipped_exhausted: list[str] = []
+        skipped_capped = False
         for offset in range(1, len(sequence)):
             candidate = str(sequence[(current_index + offset) % len(sequence)])
             if self._disabled_from_data(data, candidate):
@@ -9453,6 +9495,15 @@ class ClaudeAccountSwitcher:
                     print(f"{accent('Skipping')} Account-{candidate} {reason}")
                 continue
             if strategy == "next-available":
+                cap = self._policy_from_data(data, candidate).weekly_cap
+                if weekly_capped(cap, usage.get(candidate)):
+                    skipped_exhausted.append(candidate)
+                    skipped_capped = True
+                    if json_output:
+                        warnings.append(f"Skipped Account-{candidate} (at weekly cap)")
+                    else:
+                        print(f"{accent('Skipping')} Account-{candidate} (at weekly cap)")
+                    continue
                 headroom = oauth.account_headroom(usage.get(candidate), models)
                 if headroom is not None and headroom <= 0:
                     skipped_exhausted.append(candidate)
@@ -9485,6 +9536,8 @@ class ClaudeAccountSwitcher:
             # With model limits in play the binding window may be a scoped
             # one (the per-skip lines name it), so don't claim "5h/7d".
             limits_label = "usage limits" if models else "5h/7d limit"
+            if skipped_capped:
+                limits_label += " or weekly cap"
             if json_output:
                 return self._switch_noop(
                     strategy=strategy_label, reason="candidates-exhausted",
@@ -9543,6 +9596,7 @@ class ClaudeAccountSwitcher:
         op = self._perform_switch(
             next_account, emit_output=not json_output, provenance=provenance
         )
+        self._warn_weekly_cap(next_account, json_output, warnings)
         return (
             self._switch_result_from_op(op, strategy_label, warnings)
             if json_output else None
@@ -9675,7 +9729,12 @@ class ClaudeAccountSwitcher:
             force_activate=force,
             provenance=provenance,
         )
-        result = self._switch_result_from_op(op, "direct") if json_output else None
+        warnings: list[str] = []
+        self._warn_weekly_cap(target_account, json_output, warnings)
+        result = (
+            self._switch_result_from_op(op, "direct", warnings)
+            if json_output else None
+        )
         # A forced self-activation really rewrote the live credentials from the
         # stored backup — "already-active" would misdescribe that mutation.
         # A cross-slot force stays "switched": reason reports the outcome, not
@@ -9687,6 +9746,27 @@ class ClaudeAccountSwitcher:
                 f"Activated Account-{to['number']} ({to['email']}) from stored backup"
             )
         return result
+
+    def _warn_weekly_cap(
+        self, account_num: str, json_output: bool, warnings: list[str]
+    ) -> None:
+        """Say when a switch landed on a capped account (stored usage, no request)."""
+        data = self._get_sequence_data() or {}
+        cap = self._policy_from_data(data, account_num).weekly_cap
+        if cap is None:
+            return
+        entry = self.usage_entries_by_account(fetch=set()).get(account_num)
+        hit = weekly_capped(cap, entry.decision_value() if entry else None)
+        if hit is None:
+            return
+        msg = (
+            f"Account-{account_num} is at its weekly cap ({hit[0]} {hit[1]:g}% "
+            f">= {cap:g}%); a running auto-switch leaves it at its next check."
+        )
+        if json_output:
+            warnings.append(msg)
+        else:
+            warning(msg, file=sys.stderr)
 
     def _live_matches_slot_backup(self, slot: str, email: str) -> bool:
         """Whether the live credential is provably the slot's stored lineage.
