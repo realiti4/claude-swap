@@ -1550,10 +1550,10 @@ class AutoSwitchEngine:
         self._mutate_state(store)
 
     def _pause(self, entry: UsageEntry | None) -> float:
-        """Seconds for which no reading of the account in use has changed
-        (``_observe_use``), up to when this one was taken; 0 on an old one. Kept
-        in the state file, so that a restarted engine knows it too; a dry run
-        writes nothing and keeps its own record, seeded once from the file."""
+        """Seconds for which no 5-hour or 7-day reading of the account in use has
+        changed, up to when this one was taken; 0 on an old one. Kept in the
+        state file, so that a restarted engine knows it too; a dry run writes
+        nothing and keeps its own record, seeded once from the file."""
         pcts = _window_pcts(entry.decision_value()) if (
             entry and entry.identity and isinstance(entry.decision_value(), dict)
         ) else {}
