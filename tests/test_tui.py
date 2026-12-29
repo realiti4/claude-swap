@@ -2109,7 +2109,8 @@ class TestAutoScreen:
 
             # A restart before the wait ends is built with the chosen one.
             settle_after(60.0)
-            await pilot.press("s", "s")
+            # From the third entry round to the first, not the configured one.
+            await pilot.press(*["s"] * (len(AUTOSWITCH_STRATEGIES) - 2))
             await pilot.press("l")
             await pilot.pause()
             await pilot.press("y")
