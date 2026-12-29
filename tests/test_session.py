@@ -1049,6 +1049,24 @@ class TestBootstrap:
         )
         assert not (session_dir / ".credentials.json").exists()
 
+    def test_a_profiles_newer_login_that_is_live_is_saved_before_the_refusal(
+        self, manager, seeded_switcher, monkeypatch
+    ):
+        """The gate deferred, and the live store holds the profile's newer
+        login. The save comes first: the live check reads the stored login."""
+        session_dir = self._signed_in_profile(
+            seeded_switcher, monkeypatch, ROTATED_CREDS, probe_failures=1
+        )
+        seeded_switcher._write_credentials(ROTATED_CREDS)
+
+        with pytest.raises(SessionError, match="live login"):
+            manager.setup_session("2", share=False)
+
+        assert session_mod.read_session_credentials(session_dir) == ROTATED_CREDS
+        assert seeded_switcher.read_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        ) == ROTATED_CREDS
+
     def test_setup_token_account_skips_refresh_silently(
         self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch, capsys
     ):
