@@ -10475,7 +10475,6 @@ class TestReturnAfterLogin:
         h.switcher._write_json(h.switcher.sequence_file, data)
         self._login(h, 2)
         h.tick_with_usage(self._fleet(h))
-
         assert not [e for e in h.events if isinstance(e, SwitchEvent)]
         assert "login-not-saved" not in self._reasons(h)
         assert h.active_number() == 1

@@ -98,6 +98,7 @@ class TestConfigList:
         assert by_key["autoswitch.weeklyThreshold"]["value"] is None
         assert by_key["autoswitch.weeklyThreshold"]["isSet"] is False
         assert by_key["autoswitch.includeApiKeyAccounts"]["value"] is False
+        assert by_key["autoswitch.returnAfterLogin"]["value"] is False
         assert by_key["updates.check"]["value"] is True
         assert payload["unrecognized"] == []
 
