@@ -79,6 +79,17 @@ class PolicyStoreBase:
         return (s._get_sequence_data() or {})["accounts"][num]
 
 
+class TestSetAccountWeeklyCap(PolicyStoreBase):
+    def test_an_alias_set_since_the_row_was_read_is_no_change(self, temp_home: Path):
+        s = self._fleet(temp_home, count=1)
+        shown = dict(self._record(s, "1"))
+        s.set_alias("1", "work")
+
+        s.set_account_weekly_cap("1", 90, shown=shown)
+
+        assert self._record(s, "1")["weeklyCap"] == pytest.approx(90.0)
+
+
 class TestPolicyFromData(PolicyStoreBase):
     """Reading a policy out of already-loaded sequence data."""
 
@@ -307,16 +318,24 @@ class TestSnapshotCarriesPolicy(PolicyStoreBase):
         from claude_swap.json_output import account_row
 
         row = account_row(1, "a@example.test", "", "", True, None)
-        assert "threshold" not in row
+        assert "threshold" not in row and "weeklyCap" not in row
 
     def test_json_row_emits_policy_when_set(self, temp_home: Path):
         from claude_swap.json_output import account_row
 
         row = account_row(
             1, "a@example.test", "", "", True, None,
-            policy=AccountPolicy(threshold=85.0),
+            policy=AccountPolicy(threshold=85.0, weekly_cap=90.0),
         )
         assert row["threshold"] == pytest.approx(85.0)
+        assert row["weeklyCap"] == 90.0
+
+    @pytest.mark.parametrize(
+        ("raw", "cap"), [("90", 90.0), ("x", None), (20, None), (True, None)]
+    )
+    def test_a_hand_edited_weekly_cap_reads_as_none(self, raw, cap):
+        data = {"accounts": {"1": {"weeklyCap": raw}}}
+        assert ClaudeAccountSwitcher._policy_from_data(data, "1").weekly_cap == cap
 
 
 class TestExportImportIgnorePolicy(PolicyStoreBase):
@@ -422,9 +441,11 @@ class TestCarriedSettings:
             "organizationName": "", "added": "2024-01-01T00:00:00Z",
             "kind": "api_key",
             "alias": "work", "disabled": True, "threshold": 85.0, "priority": 2,
+            "weeklyCap": 90.0,
         }
         assert ClaudeAccountSwitcher._carried_settings(record) == {
             "alias": "work", "disabled": True, "threshold": 85.0, "priority": 2,
+            "weeklyCap": 90.0,
         }
 
     def test_absent_keys_stay_absent(self):
@@ -460,9 +481,10 @@ class TestPolicySurvivesSlotReadd(PolicyStoreBase):
         s.set_account_disabled(num, True)
         s.set_account_threshold(num, 85.0)
         s.set_account_priority(num, 2)
+        s.set_account_weekly_cap(num, 90)
 
     def test_every_setter_written_key_is_carried(self, temp_home: Path):
-        """Whatever the four setters put on a record is exactly what a rebuild
+        """Whatever the five setters put on a record is exactly what a rebuild
         keeps, so a new per-account setting cannot be added to one side only."""
         s = self._fleet(temp_home, count=1)
         before = dict(self._record(s, "1"))
@@ -483,7 +505,7 @@ class TestPolicySurvivesSlotReadd(PolicyStoreBase):
         assert record["threshold"] == pytest.approx(85.0)
         assert record["priority"] == 2
         assert record["alias"] == "work" and record["disabled"] is True
-        assert s.account_policies()["2"] == AccountPolicy(threshold=85.0, priority=2)
+        assert s.account_policies()["2"] == AccountPolicy(85.0, 2, weekly_cap=90.0)
 
     def test_slot_migration_keeps_threshold_and_priority(self, temp_home: Path):
         s = self._fleet(temp_home, count=2)
@@ -493,7 +515,7 @@ class TestPolicySurvivesSlotReadd(PolicyStoreBase):
         s.add_account(slot=5, assume_yes=True)
 
         assert "2" not in (s._get_sequence_data() or {})["accounts"]
-        assert s.account_policies()["5"] == AccountPolicy(threshold=85.0, priority=2)
+        assert s.account_policies()["5"] == AccountPolicy(85.0, 2, weekly_cap=90.0)
         assert self._record(s, "5")["alias"] == "work"
 
     def test_explicit_alias_still_wins_over_the_carried_one(self, temp_home: Path):
@@ -528,7 +550,7 @@ class TestPolicySurvivesSlotReadd(PolicyStoreBase):
 
         s.add_account_from_token("token-v2", slot=3)
 
-        assert s.account_policies()["3"] == AccountPolicy(threshold=85.0, priority=2)
+        assert s.account_policies()["3"] == AccountPolicy(85.0, 2, weekly_cap=90.0)
         record = self._record(s, "3")
         assert record["alias"] == "work" and record["disabled"] is True
 
@@ -541,7 +563,7 @@ class TestPolicySurvivesSlotReadd(PolicyStoreBase):
         s.add_account_from_token("token-v1", email, slot=6)
 
         assert "3" not in (s._get_sequence_data() or {})["accounts"]
-        assert s.account_policies()["6"] == AccountPolicy(threshold=85.0, priority=2)
+        assert s.account_policies()["6"] == AccountPolicy(85.0, 2, weekly_cap=90.0)
 
     def test_token_displacement_does_not_inherit_policy(self, temp_home: Path):
         s = self._setup(temp_home)

@@ -31,7 +31,7 @@ from claude_swap.autoswitch import (
     AutoSwitchEvent,
     pct_label,
 )
-from claude_swap.lines import binding_window
+from claude_swap.lines import binding_window, weekly_capped
 from claude_swap.models import AccountSnapshot, AccountsSnapshot
 from claude_swap.settings import SETTING_SPECS, load_settings, parse_model_names
 from claude_swap.tui import data
@@ -336,7 +336,8 @@ class AutoScreen(Screen):
         self, snap: AccountsSnapshot, active_number: str | None
     ) -> Text:
         """Switch targets ranked by headroom against their own switch lines
-        (best first) — the engine's own ordering."""
+        (best first): the engine's own ordering. Accounts at their weekly cap
+        follow every other reading: the engine does not land on them."""
         # Same window set AND the same lines as the engine: autoswitch.model,
         # each account's own line (its policy threshold, else the session
         # threshold — `_settings` is what `_set_threshold` replaces), the
@@ -373,6 +374,15 @@ class AutoScreen(Screen):
                     style=palette.muted,
                 )
                 ranked.append((998.0, acc.number))
+            elif hit := weekly_capped(acc.policy.weekly_cap, acc.usage.last_good):
+                label, pct = hit
+                entry.append(
+                    f"  {label} {pct:3.0f}% used", style=palette.severity(pct)
+                )
+                entry.append(
+                    f" (cap {acc.policy.weekly_cap:g}%)", style=palette.muted
+                )
+                ranked.append((997.0, acc.number))
             elif binding is None:
                 entry.append("  ")
                 entry.append_text(

@@ -196,6 +196,17 @@ class FakeSwitcher:
         self._accounts = [a for a in self._accounts if a.number != str(identifier)]
         print(f"Removed account {identifier}")
 
+    def set_account_weekly_cap(
+        self, identifier: str, cap: float | None, shown: dict | None = None
+    ) -> None:
+        self.calls.append(("set_weekly_cap", str(identifier), cap))
+        self._accounts = [
+            dataclasses.replace(a, policy=AccountPolicy(weekly_cap=cap))
+            if a.number == str(identifier)
+            else a
+            for a in self._accounts
+        ]
+
     def set_account_disabled(self, identifier: str, disabled: bool) -> None:
         self.calls.append(("set_disabled", str(identifier), disabled))
         self._accounts = [
@@ -299,6 +310,9 @@ class RealRosterSwitcher(FakeSwitcher):
 
     def remove_account(self, identifier: str, assume_yes: bool = False, **shown) -> None:
         self.real.remove_account(identifier, assume_yes, **shown)
+
+    def set_account_weekly_cap(self, identifier: str, cap: float | None, **shown) -> None:
+        self.real.set_account_weekly_cap(identifier, cap, **shown)
 
 
 def make_app(fake: FakeSwitcher):
@@ -1055,6 +1069,7 @@ class TestDashboard:
                 "auto",
                 "add-menu",
                 "disable-menu",
+                "cap-menu",
                 "remove-menu",
                 "theme-menu",
                 "quit",
@@ -1416,6 +1431,37 @@ class TestDashboard:
             await settle(pilot)
             assert ("set_disabled", "2", False) in fake.calls
 
+    async def test_cap_menu_sets_and_clears_a_weekly_cap(self, tmp_path):
+        fake = FakeSwitcher(
+            [make_account(1, active=True), make_account(2, alias="dev")], tmp_path
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            from textual.widgets import ListView, Static
+
+            from claude_swap.tui.widgets import MenuItem
+
+            menu = app.screen.query_one("#menu", ListView)
+            for state, value in (("none", "80"), ("80%", "none")):
+                await menu_select(pilot, "cap-menu")
+                row = list(menu.query(MenuItem))[1]
+                assert row.query_one(Static).render().plain == (
+                    f"2  dev (user2@example.com)   {state}"
+                )
+                await menu_select(pilot, "cap:2")
+                await menu_select(pilot, f"set-cap:2:{value}")
+                await settle(pilot)
+                assert list(menu.query(MenuItem))[0].action_id == "switch"
+                await settle(pilot)  # the refresh the action started
+                panel = app.screen.query_one("#accounts-panel").render().plain
+                assert ("cap 80%" if value == "80" else "user2") in panel
+                assert ("cap" in panel) is (value == "80")
+            assert fake.calls == [
+                ("set_weekly_cap", "2", 80.0),
+                ("set_weekly_cap", "2", None),
+            ]
+
     async def test_modal_arrow_keys_choose_button(self, tmp_path):
         fake = FakeSwitcher(
             [make_account(1, active=True), make_account(2)], tmp_path
@@ -1539,6 +1585,37 @@ class TestDashboard:
         assert sorted(row["email"] for row in fake.rows().values()) == [
             "c@x.com", "me@x.com",
         ]
+
+    async def test_cap_goes_to_the_account_the_user_picked(self, temp_home):
+        """The slots are swapped while the value menu is open."""
+        email = "a.rather.long.mailbox.name.for.a.narrow.screen@example.com"
+        switcher = _managing(
+            {num: (tag, email, org) for num, (tag, _, org) in _TWO_ORGS.items()}
+        )
+        fake = RealRosterSwitcher(switcher, temp_home)
+        app = make_app(fake)
+        async with app.run_test(size=(80, 32)) as pilot:
+            await settle(pilot)
+
+            await menu_select(pilot, "cap-menu")
+            await menu_select(pilot, "cap:2")
+            heading = app.screen.query_one("#menu-title")
+            title = "".join(
+                line.text for line in heading.render_lines(heading.size.region)
+            )
+            values_height = app.screen.query_one("#menu").size.height
+            ClaudeAccountSwitcher().swap_accounts("1", "2")
+            app.snapshot = fake.accounts_snapshot()
+            await menu_select(pilot, "set-cap:2:80")
+            await settle(pilot)
+            from claude_swap.tui.modals import OutputModal
+
+            assert isinstance(app.screen, OutputModal)
+            screen = app.screen.query_one(".modal-output Static").render().plain
+        assert "[org-two]" in title  # wrapped onto a second row, not cut off
+        assert values_height > 1
+        assert f"it held {email} [org-two]" in " ".join(screen.split())
+        assert not any("weeklyCap" in row for row in fake.rows().values())
 
     async def test_remove_line_keeps_its_row_when_the_menu_is_built_twice(
         self, tmp_path
@@ -2135,6 +2212,35 @@ class TestAutoScreen:
             assert plain.index("user2@example.com") < plain.index("user3@example.com")
             assert "5h  83% used (line 88%)" in plain
             assert "7d  93% used (line 97%)" in plain
+
+    async def test_candidates_put_a_capped_account_behind_every_reading(
+        self, tmp_path, fake_engine
+    ):
+        """The engine never lands on an account at its weekly cap, however much
+        room it has under its line."""
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True, entry=make_entry(91.0, 20.0)),
+                make_account(2, entry=make_entry(None, None)),
+                make_account(3, entry=make_entry(sentinel=USAGE_API_KEY)),
+                dataclasses.replace(
+                    make_account(4, entry=make_entry(5.0, 60.0)),
+                    policy=AccountPolicy(weekly_cap=50.0),
+                ),
+                make_account(5, entry=make_entry(70.0, 10.0)),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            from textual.widgets import Static
+
+            plain = app.screen.query_one("#candidates", Static).render().plain
+            rows = plain.splitlines()[1:]
+            assert [row.split()[0] for row in rows] == ["5", "4", "3", "2"]
+            assert rows[1].endswith("7d  60% used (cap 50%)")
 
     async def test_candidates_show_no_line_without_a_weekly_one(
         self, tmp_path, fake_engine

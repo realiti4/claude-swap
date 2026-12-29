@@ -38,8 +38,10 @@ from claude_swap.autoswitch import (
     pct_label,
 )
 from claude_swap.settings import AutoSwitchSettings
+from claude_swap.usage_store import UsageEntry
 
 from tests.test_autoswitch import (
+    _R_LATER,
     _R_LATEST,
     _R_SOON,
     EngineHarness,
@@ -1314,3 +1316,165 @@ class TestADepartureOnTheAccountsOwnLineKeepsTheTargetLoopExits:
             outcome, _ = _tick(h, [self._snapshot(active=60.0)])
         assert outcome is TickOutcome.ERROR
         assert any(isinstance(e, ErrorEvent) for e in h.events)
+
+
+_STRATEGIES = ["best", "weekly-first", "consume-first", "priority-consume-first"]
+
+
+def _trigger(h: EngineHarness) -> str | None:
+    return next((e.trigger for e in h.events if isinstance(e, SwitchEvent)), None)
+
+
+class TestWeeklyCap:
+    """An account at its weekly cap is neither stayed on nor landed on."""
+
+    @pytest.mark.parametrize("strategy", _STRATEGIES)
+    @pytest.mark.parametrize(
+        ("active_5h", "active_7d", "peer_5h"),
+        [(10, 91, 60), (10, 91, 95), (95, 10, 60), (10, 10, 60)],
+        ids=["capped", "capped-peer-over-its-line", "over-line", "healthy"],
+    )
+    def test_a_capped_account_is_left_and_never_landed_on(
+        self, temp_home, strategy, active_5h, active_7d, peer_5h
+    ):
+        """2 wins on headroom, reset and tier, so only its cap keeps it out."""
+        h = _fleet(temp_home, strategy=strategy)
+        h.switcher.set_account_weekly_cap("1", 90)
+        h.switcher.set_account_weekly_cap("2", 50)
+        h.switcher.set_account_priority("2", 10)
+        h.switcher.set_account_priority("3", 5)
+        h.tick_with_usage({
+            "1": _usage7(active_5h, active_7d, _R_LATEST),
+            "2": _usage7(0, 55, _R_SOON),
+            "3": _usage7(peer_5h, 40, _R_LATER),
+        })
+        moves = (active_5h, active_7d) != (10, 10) or strategy.endswith("consume-first")
+        assert h.active_number() == (3 if moves else 1), _reasons(h)
+        assert (_trigger(h) == "weekly-capped") is (active_7d == 91)
+
+    @pytest.mark.parametrize("strategy", _STRATEGIES)
+    @pytest.mark.parametrize(
+        ("reset2", "reset3"), [(_R_LATEST, _R_SOON), (None, _R_LATEST)]
+    )
+    def test_with_nowhere_to_go_work_pauses_on_the_walled_peer_back_soonest(
+        self, temp_home, strategy, reset2, reset3
+    ):
+        h = _fleet(temp_home, strategy=strategy)
+        h.switcher.set_account_weekly_cap("1", 90)
+        now = h.clock.now
+        # A switch just made: the cooldown does not hold a capped account.
+        h.engine._mutate_state(lambda state: state.update(lastSwitchAt=now))
+        entries = {"1": _entry_for(_usage7(10, 91, _R_LATEST), now)}
+        # Parked at their limit: not read again until the reset.
+        for num, reset in (("2", reset2), ("3", reset3)):
+            entries[num] = UsageEntry(
+                last_good=_usage7(0, 100, reset), fetched_at=now - 3600, age_s=3600,
+                trust_extended=True,
+            )
+        assert h.tick_with_entries(entries) is TickOutcome.SWITCHED, _reasons(h)
+        assert (h.active_number(), _trigger(h)) == (3, "weekly-capped")
+        # Nothing moves back onto the capped account ...
+        assert h.tick_with_entries(entries) is TickOutcome.BLOCKED
+        assert h.active_number() == 3
+        assert "account 1 is at its weekly cap (7d 91% >= 90%)" in _details(h)[-1]
+        # ... until its weekly window resets.
+        entries["1"] = _entry_for(_usage7(10, 0), now)
+        h.tick_with_entries(entries)
+        assert h.active_number() == 1, _reasons(h)
+
+    @pytest.mark.parametrize(
+        ("cap", "usage", "peers_7d", "trigger"),
+        [
+            (50, _usage7(80, 10), 10, None),
+            (90, {**_usage7(10, 10), "scoped": [{"name": "Fable", "pct": 92}]},
+             10, "weekly-capped"),
+            (90, _usage7(100, 91), 100, None),
+            (90, _usage7(10, 91), 100, "weekly-capped"),
+            (90, {"scoped": [{"name": "Fable", "pct": 92}]}, 100, "weekly-capped"),
+        ],
+        ids=["5h-never-counts", "per-model", "at-limit", "room-left", "unmeasured"],
+    )
+    def test_what_moves_off_a_cap(self, temp_home, cap, usage, peers_7d, trigger):
+        h = _fleet(temp_home, threshold=99.9)
+        h.switcher.set_account_weekly_cap("1", cap)
+        peer = _usage7(10, peers_7d)
+        h.tick_with_usage({"1": usage, "2": peer, "3": peer})
+        assert _trigger(h) == trigger
+
+    @pytest.mark.parametrize(
+        "reason", ["no-candidates", "no-comparison", "no-viable-target"]
+    )
+    def test_a_capped_account_that_stays_is_named(self, temp_home, reason):
+        h = _fleet(temp_home)
+        h.switcher.set_account_weekly_cap("1", 90)
+        for num in "23" if reason == "no-candidates" else "":
+            h.switcher.set_account_disabled(num, True)
+        peer = _usage7(10, 10) if reason == "no-viable-target" else None
+        with patch.object(h.engine, "_freshen_target", return_value="invalid_grant"):
+            outcome = h.tick_with_usage({"1": _usage7(10, 91), "2": peer, "3": peer})
+        assert outcome is TickOutcome.BLOCKED and _reasons(h) == [reason]
+        assert _details(h)[-1].endswith("account 1 is at its weekly cap (7d 91% >= 90%)")
+
+    @pytest.mark.parametrize("strategy", _STRATEGIES)
+    @pytest.mark.parametrize("peers_7d", [91, 100])
+    def test_every_account_capped_stays(self, temp_home, strategy, peers_7d):
+        h = _fleet(temp_home, strategy=strategy)
+        for num in ("1", "2", "3"):
+            h.switcher.set_account_weekly_cap(num, 90)
+        outcome = h.tick_with_usage(
+            {n: _usage7(10, 91 if n == "1" else peers_7d) for n in "123"}
+        )
+        assert outcome is TickOutcome.BLOCKED and h.active_number() == 1
+        assert _reasons(h) == ["no-qualifying-candidate"]
+        assert f"2 is at its weekly cap (7d {peers_7d}% >= 90%)" in _details(h)[-1]
+        assert "all-exhausted" not in h.kinds()
+
+    def test_a_capped_peer_keeps_the_all_over_rule_on(self, temp_home):
+        h = _fleet(temp_home)
+        h.switcher.set_account_weekly_cap("2", 50)
+        h.tick_with_usage({"1": _usage7(97, 10), "2": _usage7(10, 55),
+                           "3": _usage7(92, 10)})
+        assert h.active_number() == 3, _reasons(h)
+
+    @pytest.mark.parametrize("refetched", [100, 10], ids=["walled-peers", "peers-with-room"])
+    def test_a_refetch_below_the_cap_stays(self, temp_home, refetched):
+        h = _fleet(temp_home, strategy="priority-consume-first")
+        h.switcher.set_account_weekly_cap("1", 90)
+        h.switcher.set_account_priority("1", 10)
+        reads = [{n: _entry_for(_usage7(10, own if n == "1" else peer), h.clock.now)
+                  for n in "123"} for own, peer in ((91, 10), (10, refetched))]
+        with patch.object(h.switcher, "usage_entries_by_account",
+                          side_effect=reads[:1] * 3 + reads[1:]):  # 4th: the refetch
+            h.engine.tick()
+        assert h.active_number() == 1, _reasons(h)
+
+    def test_a_blind_active_does_not_move_onto_a_capped_peer(self, temp_home):
+        h = _fleet(temp_home, unhealthy_ticks=1)
+        h.switcher.set_account_weekly_cap("2", 50)
+        now = h.clock.now
+        h.tick_with_entries({
+            "1": UsageEntry(
+                last_good=_usage7(10, 10), fetched_at=now - 3600, age_s=3600,
+                last_error="http-429", consecutive_failures=1,
+            ),
+            "2": _entry_for(_usage7(0, 55), now),
+            "3": _entry_for(_usage7(60, 10), now),
+        })
+        assert (h.active_number(), _trigger(h)) == (3, "active-stale"), _reasons(h)
+
+    @pytest.mark.parametrize("error", [None, "http-429"])
+    def test_a_capped_active_reads_every_peer(self, temp_home, error):
+        """65% is far from every line, so only the cap asks for the peers."""
+        h = _fleet(temp_home)
+        h.switcher.set_account_weekly_cap("1", 60)
+        now = h.clock.now
+        entries = {n: _entry_for(_usage7(10, 10), now) for n in ("2", "3")}
+        entries["1"] = UsageEntry(
+            last_good=_usage7(10, 65), fetched_at=now - 3600, age_s=3600,
+            last_error=error, consecutive_failures=int(bool(error)), trust_extended=True,
+        )
+        with patch.object(h.switcher, "usage_entries_by_account",
+                          return_value=entries) as read:
+            h.engine.tick()
+        assert {"fetch": {"1", "2", "3"}} in [c.kwargs for c in read.call_args_list]
+        assert (h.active_number(), _trigger(h)) == (2, "weekly-capped")

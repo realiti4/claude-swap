@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 
 FLASH_S = 1.5  # how long a just-refreshed row stays highlighted
 
-# (label, action_id), plus the account a remove line was drawn from
+# (label, action_id), plus the account a remove or cap line was drawn from
 MenuEntries = list[tuple[str, str] | tuple[str, str, AccountSnapshot]]
 
 _BACK = ("← back", "back")
@@ -61,7 +61,7 @@ class DashboardScreen(Screen):
 
     def compose(self) -> ComposeResult:
         yield AccountsPanel(id="accounts-panel")
-        yield Static("", id="menu-title")
+        yield Static("", id="menu-title", markup=False)  # titles name accounts
         yield ListView(id="menu")
         yield Footer()
 
@@ -80,6 +80,7 @@ class DashboardScreen(Screen):
             ("Auto-switch view", "auto"),
             ("Add account…", "add-menu"),
             ("Disable / enable account…", "disable-menu"),
+            ("Weekly cap…", "cap-menu"),
             ("Remove account…", "remove-menu"),
             ("Theme…", "theme-menu"),
             ("Quit", "quit"),
@@ -93,15 +94,16 @@ class DashboardScreen(Screen):
             _BACK,
         ]
 
+    def _account_label(self, acc: AccountSnapshot) -> str:
+        """An account as the remove and cap menus name it."""
+        name = f"{acc.alias} ({acc.email})" if acc.alias else acc.email
+        tag = f"  [{acc.display_tag}]" if self.app.tag_shown(acc) else ""
+        return f"{acc.number}  {name}{tag}"
+
     def _remove_entries(self) -> MenuEntries:
         snap = self.app.snapshot
         entries: MenuEntries = [
-            (
-                f"{acc.number}  {f'{acc.alias} ({acc.email})' if acc.alias else acc.email}"
-                + (f"  [{acc.display_tag}]" if self.app.tag_shown(acc) else ""),
-                f"remove:{acc.number}",
-                acc,
-            )
+            (self._account_label(acc), f"remove:{acc.number}", acc)
             for acc in (snap.accounts if snap else ())
         ]
         entries.append(_BACK)
@@ -119,6 +121,27 @@ class DashboardScreen(Screen):
             entries.append(
                 (f"{acc.number}  {name}{state}   {action}", f"disable:{acc.number}")
             )
+        entries.append(_BACK)
+        return entries
+
+    def _cap_entries(self) -> MenuEntries:
+        """One row per account with its weekly cap."""
+        snap = self.app.snapshot
+        entries: MenuEntries = []
+        for acc in (snap.accounts if snap else ()):
+            cap = acc.policy.weekly_cap
+            state = "none" if cap is None else f"{cap:g}%"
+            label = f"{self._account_label(acc)}   {state}"
+            entries.append((label, f"cap:{acc.number}", acc))
+        entries.append(_BACK)
+        return entries
+
+    def _cap_value_entries(self, acc: AccountSnapshot) -> MenuEntries:
+        entries: MenuEntries = [("no cap", f"set-cap:{acc.number}:none", acc)]
+        entries += [
+            (f"{pct}%", f"set-cap:{acc.number}:{pct}", acc)
+            for pct in (60, 70, 80, 85, 90, 95)
+        ]
         entries.append(_BACK)
         return entries
 
@@ -191,6 +214,19 @@ class DashboardScreen(Screen):
         elif action_id.startswith("disable:"):
             number = action_id.split(":", 1)[1]
             app.do_toggle_disabled(number)
+            await self._pop_menu()
+        elif action_id == "cap-menu":
+            await self._push_menu("weekly cap", self._cap_entries())
+        elif action_id.startswith("cap:"):
+            await self._push_menu(
+                self._account_label(account), self._cap_value_entries(account)
+            )
+        elif action_id.startswith("set-cap:"):
+            value = action_id.rsplit(":", 1)[1]
+            app.do_set_account_weekly_cap(
+                account, None if value == "none" else float(value)
+            )
+            await self._pop_menu()
             await self._pop_menu()
         else:
             actions[action_id]()

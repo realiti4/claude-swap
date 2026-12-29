@@ -195,6 +195,46 @@ class TestIdentifierResolution(PolicyCliBase):
         assert self._bytes(s) == before
 
 
+class TestWeeklyCapVerb(PolicyCliBase):
+    """`cswap threshold <account> <pct> --weekly-cap`."""
+
+    def test_set_list_and_unset_leave_the_threshold_alone(
+        self, temp_home: Path, capsys
+    ):
+        self._fleet(temp_home)
+        capsys.readouterr()
+        self._threshold([])
+        bare = capsys.readouterr().out
+
+        self._threshold(["2", "85"])
+        self._threshold(["2", "90", "--weekly-cap"])
+        record = self._record(ClaudeAccountSwitcher(), "2")
+        assert (record["threshold"], record["weeklyCap"]) == (85.0, 90.0)
+
+        self._threshold(["2", "--unset"])
+        assert self._record(ClaudeAccountSwitcher(), "2")["weeklyCap"] == 90.0
+        capsys.readouterr()
+        self._threshold([])
+        assert "Account-2  90%" in capsys.readouterr().out.split("Weekly caps:")[1]
+
+        for clear in (["--unset"], ["100"]):
+            self._threshold(["2", "90", "--weekly-cap"])
+            self._threshold(["2", *clear, "--weekly-cap"])
+            assert "weeklyCap" not in self._record(ClaudeAccountSwitcher(), "2")
+        capsys.readouterr()
+        self._threshold([])
+        assert capsys.readouterr().out == bare
+
+    @pytest.mark.parametrize("bad", ["49.9", "100.1", "nan", "x"])
+    def test_a_bad_value_writes_nothing(self, temp_home: Path, capsys, bad):
+        s = self._fleet(temp_home)
+        before = self._bytes(s)
+        with pytest.raises(SystemExit) as exc:
+            self._threshold(["2", bad, "--weekly-cap"])
+        assert exc.value.code == 1 and self._bytes(s) == before
+        assert "weekly cap must be between 50 and 100" in "".join(capsys.readouterr())
+
+
 class TestValidationAtTheWriteBoundary(PolicyCliBase):
     """A rejected value names the range and leaves the store untouched.
 
