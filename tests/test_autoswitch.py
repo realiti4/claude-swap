@@ -10255,6 +10255,34 @@ class TestDisabledWhileInUse:
         assert "lastSwitchAt" not in harness.state()
         assert switcher.was_disabled_in_use("3") is (stays_on == 3)
 
+    @pytest.mark.parametrize("act, switched", [("leave", True), ("enable", False)])
+    def test_a_switch_by_hand_to_it_outlasts_a_check_under_way(
+        self, harness, act, switched
+    ):
+        switcher = harness.switcher
+        switcher.set_account_disabled("1", True)
+        marked = switcher.was_disabled_in_use
+        pending = [act]
+
+        # The switch by hand has seen the mark and does not hold the lock yet.
+        def seen_first(num):
+            seen = marked(num)
+            if pending:
+                if pending.pop() == "enable":
+                    switcher.set_account_disabled("1", False)
+                else:
+                    assert harness.tick_with_usage(self.LOW) is TickOutcome.SWITCHED
+            return seen
+
+        with patch.object(
+            switcher, "was_disabled_in_use", side_effect=seen_first
+        ):
+            result = switcher.switch_to("1", json_output=True)
+
+        assert result["switched"] is switched
+        assert harness.active_number() == 1
+        assert not switcher.was_disabled_in_use("1")
+
     @pytest.mark.parametrize(
         "in_use, said",
         [(50, "no-qualifying-candidate"), (100, "all-exhausted")],

@@ -9677,9 +9677,15 @@ class ClaudeAccountSwitcher:
                     if self.was_disabled_in_use(target_account):
                         with FileLock(self.lock_file):
                             data = self._get_sequence_data()
-                            data["accounts"][target_account].pop("disabledInUse", None)
-                            data["lastUpdated"] = get_timestamp()
-                            self._write_json(self.sequence_file, data)
+                            record = data["accounts"].get(target_account, {})
+                            mark = record.pop("disabledInUse", None)
+                            if mark:
+                                data["lastUpdated"] = get_timestamp()
+                                self._write_json(self.sequence_file, data)
+                        if not mark:
+                            # The mark went during the wait, so the account in
+                            # use may have changed too: decide again.
+                            return self.switch_to(identifier, json_output)
                     ref = account_ref(int(target_account), email)
                     if not json_output:
                         print(
