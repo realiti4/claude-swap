@@ -1954,6 +1954,15 @@ class AutoSwitchEngine:
             # (unmeasurable headroom). Never for a below-threshold consume-first
             # nudge — those API-key accounts have no weekly window to consume.
             ordered = api_key_candidates
+        elif (
+            trigger in ("at-limit", "failover")
+            and self.switcher.account_kind_for(current) != "api_key"
+        ):
+            # Also behind the ranked accounts, for when live `cswap run`
+            # sessions hold every one of them. Only for an account that must be
+            # left (a `proactive` one still has quota), and never from one
+            # API-key account to another.
+            ordered = [*ordered, *api_key_candidates]
 
         if not ordered:
             if priority_active_ready:
@@ -2062,7 +2071,12 @@ class AutoSwitchEngine:
         )
         transient_failure = False
         systemic = ""
+        stale = False
         for num in ordered:
+            if (transient_failure or systemic or stale) and num in api_key_candidates:
+                # A ranked account could only not be checked and may serve at
+                # the next check: no metered API key in its place.
+                break
             if self._stop.is_set():
                 # Between candidates: each freshen can take a refresh POST.
                 raise _EngineStopped()
@@ -2092,6 +2106,7 @@ class AutoSwitchEngine:
                         )
                     )
                     if priority_mode and not priority_active_ready:
+                        stale = True
                         continue
                     return TickOutcome.NO_ACTION
             if self.dry_run:
