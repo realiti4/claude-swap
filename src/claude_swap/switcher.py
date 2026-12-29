@@ -4268,8 +4268,7 @@ class ClaudeAccountSwitcher:
             if not mark_session_stale(session_dir):
                 left += "; it could not be marked stale"
         # The marker lives OUTSIDE the dir, so it is cleared also for a dir
-        # that was gone already: `purge` removes profile dirs (`iterdir()` +
-        # `is_dir()`) and leaves the dot-file beside them by design.
+        # that was gone already.
         elif not clear_session_stale(session_dir):
             left = "its stale marker"
         else:

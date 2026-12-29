@@ -3627,9 +3627,9 @@ class TestGuards:
         session_mod.mark_session_stale(session_dir)
         assert session_mod.is_session_stale(session_dir), "premise: marked"
         if not dir_still_there:
-            shutil.rmtree(session_dir)  # what purge does
+            shutil.rmtree(session_dir)
             assert session_mod.is_session_stale(session_dir), (
-                "premise: the marker outlives the dir purge removed"
+                "premise: the marker outlives the removed dir"
             )
 
         seeded_switcher._delete_session_profile(ACCOUNT_NUM, ACCOUNT_EMAIL)
