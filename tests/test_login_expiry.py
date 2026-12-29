@@ -410,6 +410,30 @@ class TestNextBest:
         assert f"   2  {short}  5h  25% used  re-login in 5d 12h\n" in plain
         assert f"   3  {longer:<40}  5h  25% used\n" in plain
 
+    @pytest.mark.asyncio
+    async def test_a_row_left_unpadded_widens_no_other_gap(self, tmp_path, fake_engine):
+        # At 80 columns #2 (Fable) has no room at the 35-column addresses, so
+        # its longer label must not cost #3, or the others, their gap.
+        (tmp_path / "settings.json").write_text(
+            '{"schemaVersion": 1, "autoswitch": {"model": "Fable"}}'
+        )
+        due = time.time() + DUE
+        fable, five_hour = f"{'a' * 8}@example.com", f"{'b' * 10}@example.com"
+        longer = [f"{'x' * 22}{n}@example.com" for n in (4, 5, 6)]
+        accounts = [
+            make_account(1, active=True, email="active@example.com"),
+            _replace_login(
+                make_account(2, email=fable, entry=make_entry(10.0, 5.0, scoped=[("Fable", 50.0)])),
+                due,
+            ),
+            _replace_login(make_account(3, email=five_hour), due),
+        ] + [make_account(n, email=email) for n, email in zip((4, 5, 6), longer)]
+        plain, _width = await _candidates(tmp_path, accounts, (80, 24))
+        rows = plain.splitlines()
+        assert f"   3  {five_hour:<35}  5h  25% used  re-login in 5d 12h" in rows
+        assert f"   4  {longer[0]}  5h  25% used" in rows
+        assert f"   2  {fable}  Fable  50% used  re-login in 5d 12h" in rows
+
 
 # ---------------------------------------------------------------------------
 # TUI switch screen: the account cards

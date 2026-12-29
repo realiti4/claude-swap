@@ -16,6 +16,7 @@ snapshot poller runs store-only: the engine is the only fetcher.
 from __future__ import annotations
 
 from dataclasses import replace
+from itertools import product
 from typing import TYPE_CHECKING
 
 from rich.cells import cell_len
@@ -75,38 +76,34 @@ def _aligned(
 ) -> list[Text]:
     """``rows`` with their usage at one column and the percentages under each
     other. ``parts`` holds each row's ``(name, window label, what follows)``.
-    The column is the name width that lines up the most rows, the narrowest on
-    a tie. A row that would pass ``budget`` columns padded stays as it is."""
+    The name and label widths are the pair that lines up the most rows, the
+    narrowest on a tie. A row that does not fit them stays as it is."""
 
-    def pad(
-        row: Text, column: int, widest_label: int, name: Text, label: Text, rest: Text
-    ) -> Text | None:
-        if name.cell_len > column:
+    def spaces(column, label_width, row, name, label, rest) -> tuple[int, int] | None:
+        """The spaces after ``row``'s name and label in these widths, or None."""
+        if name.cell_len > column or label.cell_len > label_width:
             return None
-        start, end = len(name), len(name) + len(label)
         # "%" goes to the same place after every label, a spend's included.
-        fill = widest_label - label.cell_len + 4 - rest.plain.index("%") if label else 0
-        wide = Text.assemble(
-            row[:start], " " * (column - name.cell_len),
-            row[start:end], " " * fill, row[end:],
-        )
-        return wide if cell_len(wide.plain.strip("\n")) <= budget else None
+        fill = label_width - label.cell_len + 4 - rest.plain.index("%") if label else 0
+        gaps = column - name.cell_len, max(fill, 0)
+        return gaps if cell_len(row.plain.strip("\n")) + sum(gaps) <= budget else None
 
-    def pad_all(column: int) -> list[Text | None]:
-        # A name past the column keeps its row unpadded: its label sets no gap.
-        widest = max(
-            label.cell_len for name, label, _rest in parts if name.cell_len <= column
-        )
-        return [pad(row, column, widest, *part) for row, part in zip(rows, parts)]
-
+    lines = [(row, *part) for row, part in zip(rows, parts)]
+    names = {name.cell_len for name, _label, _rest in parts}
+    labels = {label.cell_len for _name, label, _rest in parts}
     best = max(
-        (
-            pad_all(column)
-            for column in sorted({name.cell_len for name, _label, _rest in parts})
-        ),
-        key=lambda padded: sum(row is not None for row in padded),
+        sorted(product(names, labels)),
+        key=lambda pair: sum(spaces(*pair, *line) is not None for line in lines),
     )
-    return [wide or row for wide, row in zip(best, rows)]
+    aligned = []
+    for row, name, label, rest in lines:
+        if gaps := spaces(*best, row, name, label, rest):
+            start, end = len(name), len(name) + len(label)
+            row = Text.assemble(
+                row[:start], " " * gaps[0], row[start:end], " " * gaps[1], row[end:]
+            )
+        aligned.append(row)
+    return aligned
 
 
 class AutoScreen(Screen):
