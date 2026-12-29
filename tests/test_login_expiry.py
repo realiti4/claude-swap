@@ -326,7 +326,7 @@ class TestDashboardFit:
         assert size.height == len(lines)
         minis = [line for line in lines if line.split()[:1] in [[str(n)] for n in range(2, 8)]]
         assert len(minis) == 6
-        assert all(line.endswith("5h 25% · 7d 10% · re-login in 5d") for line in minis)
+        assert all(line.endswith("5h  25% · 7d  10% · re-login in 5d") for line in minis)
 
     @pytest.mark.asyncio
     async def test_due_note_goes_before_usage_does(self, tmp_path):

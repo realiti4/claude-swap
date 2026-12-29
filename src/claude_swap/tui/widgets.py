@@ -357,23 +357,8 @@ def spend_mini(acc: AccountSnapshot, palette: Palette) -> Text | None:
     )
 
 
-def mini_account_text(
-    acc: AccountSnapshot,
-    now: float,
-    *,
-    palette: Palette = Palette.DARK,
-    login: str | None = "full",
-    show_tag: bool = True,
-) -> Text:
-    """One minimized line for an inactive account.
-
-    ``2  work@acme.dev [personal]   5h 92% · 7d 63%`` — pcts only, severity
-    colored; a window at/over 100% brings its reset countdown along, a
-    maxed per-model window shows as ``Fable (!)``, and spend ends the usage
-    as its percentage alone (``$$ 95%``). Sentinel states show
-    their label instead. ``login`` is the form of the ``· re-login in …``
-    note that ends the row while the login is due (see ``LOGIN_FORMS``).
-    """
+def _mini_head(acc: AccountSnapshot, palette: Palette, show_tag: bool) -> Text:
+    """A mini row up to where its usage starts."""
     text = Text(no_wrap=True, overflow="ellipsis")
     text.append(f"{acc.number:>2}  ", style=f"bold {palette.muted}")
     if acc.alias:
@@ -391,6 +376,34 @@ def mini_account_text(
         text.append(badge, style=palette.muted)
     _append_plan(text, acc, "  ", palette)
     text.append("   ")
+    return text
+
+
+def mini_account_text(
+    acc: AccountSnapshot,
+    now: float,
+    *,
+    palette: Palette = Palette.DARK,
+    login: str | None = "full",
+    show_tag: bool = True,
+    column: int | None = None,
+) -> Text:
+    """One minimized line for an inactive account.
+
+    ``2  work@acme.dev [personal]   5h 92% · 7d 63%`` — pcts only, severity
+    colored; a window at/over 100% brings its reset countdown along, a
+    maxed per-model window shows as ``Fable (!)``, and spend ends the usage
+    as its percentage alone (``$$ 95%``). Sentinel states show
+    their label instead. ``login`` is the form of the ``· re-login in …``
+    note that ends the row while the login is due (see ``LOGIN_FORMS``).
+    With ``column``, the usage starts at that column (or right after a longer
+    head) and the 5h and 7d figures are padded to the width of ``100%``.
+    """
+    text = _mini_head(acc, palette, show_tag)
+    pad = 0
+    if column is not None:
+        text.append(" " * (column - text.cell_len))
+        pad = 4
 
     sentinel = acc.usage.sentinel
     if sentinel is not None:
@@ -413,13 +426,13 @@ def mini_account_text(
         ) or oauth.window_reset_passed(window, now):
             # No figure, or one for a window that has ended: unknown, not 0%.
             text.append(f"{label} ", style=palette.muted)
-            text.append("?", style=palette.muted)
+            text.append("?".rjust(pad), style=palette.muted)
             parts += 1
             continue
         pct = float(window["pct"])
         color = palette.severity(pct)
         text.append(f"{label} ", style=palette.muted)
-        text.append(f"{pct:.0f}%", style=f"{color} dim" if stale else color)
+        text.append(f"{pct:.0f}%".rjust(pad), style=f"{color} dim" if stale else color)
         if pct >= 100:
             reset = data.reset_text(window, now)
             if reset:
@@ -450,6 +463,44 @@ def mini_account_text(
     if not parts:
         text.append("usage unknown", style=palette.muted)
     return _end_mini(text, acc, login, now, palette)
+
+
+def aligned_minis(
+    accs: list[AccountSnapshot],
+    now: float,
+    width: int,
+    *,
+    palette: Palette,
+    login: str | None,
+    tag_shown: Callable[[AccountSnapshot], bool],
+) -> list[Text]:
+    """One mini row per account, the usage of as many as possible starting at
+    one column without passing ``width``. The others are not padded at all."""
+
+    def row(acc: AccountSnapshot, column: int | None = None) -> Text:
+        return mini_account_text(
+            acc, now, palette=palette, login=login,
+            show_tag=tag_shown(acc), column=column,
+        )
+
+    sizes = []  # (head width, usage width once padded) per account
+    for acc in accs:
+        head = _mini_head(acc, palette, tag_shown(acc)).cell_len
+        sizes.append((head, row(acc, 0).cell_len - head))
+
+    def fits(head: int, usage: int, column: int) -> bool:
+        return head <= column and column + usage <= width
+
+    # The head width that lines up the most rows; the narrowest on a tie.
+    column = max(
+        sorted(head for head, _ in sizes),
+        key=lambda c: sum(fits(head, usage, c) for head, usage in sizes),
+        default=0,
+    )
+    return [
+        row(acc, column if fits(head, usage, column) else None)
+        for acc, (head, usage) in zip(accs, sizes)
+    ]
 
 
 class AccountsPanel(Static):
@@ -487,13 +538,10 @@ class AccountsPanel(Static):
         inactive = [acc for acc in snap.accounts if not acc.is_active and self._show_minis]
         minis = iter(
             fit_login(
-                lambda login: [
-                    mini_account_text(
-                        acc, now, palette=palette, login=login,
-                        show_tag=app.tag_shown(acc),
-                    )
-                    for acc in inactive
-                ],
+                lambda login: aligned_minis(
+                    inactive, now, panel_width, palette=palette, login=login,
+                    tag_shown=app.tag_shown,
+                ),
                 panel_width,
             )
         )
