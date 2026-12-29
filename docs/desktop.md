@@ -70,3 +70,20 @@ Opening a window and deleting a folder take turns through one empty lock file, `
 - On Windows, the Code tab of a window and what the windows share.
 - How the app's updater behaves while several copies run. All windows are the one installed app.
 - Sign-in with Google or SSO in a window. Only the email sign-in was tried.
+
+## Following the active account: `cswap desktop-swap` (macOS, experimental)
+
+`cswap switch` and `cswap auto` change Claude Code's login, not the normal Desktop app's. `autoswitch.desktop` makes the engine also sign the normal app in as the active account: when the account Desktop shows (`lastKnownAccountUuid` in its `config.json`) is not the active one, it quits the app, saves the sign-in the app holds to that account's slot, writes the active account's slot in, and starts the app again. The slots are in `desktop-slots/` under the backup directory.
+
+```bash
+cswap desktop-swap capture    # Desktop shows account A: save its sign-in
+cswap desktop-swap signout    # save, clear the sign-in locally, open the login screen
+                              # sign in as account B, then: cswap desktop-swap capture
+cswap config set autoswitch.desktop true
+cswap desktop-swap now        # swap now; --force ignores a running conversation
+cswap desktop-swap status
+```
+
+The swap is skipped, and tried again on the next tick, while a Code conversation had activity in the last minute (`autoswitch.desktopIdleSeconds`, default 60) or waits for input, and when the process list cannot be read. It writes only the `oauth:*` keys, `lastKnownAccountUuid`, `lastActiveOrgUuid`, the account's `nonHardwareKey` entry and `Cookies` of the app's data folder, after a backup of those files in `desktop-slots/_backups/`. It copies the newest record of each conversation between the accounts' `claude-code-sessions/<account>/<org>` folders while the app is quit, so every account lists the same conversations. The folders stay real directories: Claude Desktop cannot save sessions through a symlink (`ENOTDIR`). `signout` removes the sign-in from the files and never uses the app's own sign-out, which could revoke the token just saved.
+
+A slot is a copy of a refresh token that rotates, so it is good only until the app next uses its own copy; each swap writes the outgoing sign-in back first. A slot whose token the server refused shows the login screen: sign in again and run `capture`.

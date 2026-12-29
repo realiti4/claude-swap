@@ -1272,6 +1272,7 @@ class AutoSwitchEngine:
             self._announce_demotion()
             outcome = self._tick_inner()
             self._persist_health_counters(self._health_account)
+            self._follow_desktop()
             return outcome
         except _EngineStopped:
             self._emit(
@@ -1294,6 +1295,23 @@ class AutoSwitchEngine:
                 self._ticking = False
                 if self._stop.is_set():
                     self._release_live()
+
+    def _follow_desktop(self) -> None:
+        """Sign the normal Claude Desktop app in as the active account, when
+        ``autoswitch.desktop`` is on. Runs after the switch and outside the
+        state lock: quitting and starting the app takes seconds. A busy app
+        is left alone and retried on the next tick."""
+        if not getattr(self.settings, "desktop", False) or self.dry_run:
+            return
+        from claude_swap import desktop_swap
+
+        result = desktop_swap.reconcile(
+            self.switcher, idle_seconds=self.settings.desktop_idle_seconds
+        )
+        if result.outcome == desktop_swap.SwapOutcome.DONE:
+            self._emit(NoSwitchEvent(reason="desktop-swap", detail=result.detail))
+        elif result.outcome == desktop_swap.SwapOutcome.FAILED:
+            self._emit(ErrorEvent(message=f"desktop swap: {result.detail}", transient=True))
 
     def _resolve_thresholds(
         self, settings: AutoSwitchSettings | None = None,
