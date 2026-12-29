@@ -16,7 +16,7 @@ import contextlib
 import io
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -29,6 +29,7 @@ from claude_swap.autoswitch import (
     _headroom_by_account,
 )
 from claude_swap.exceptions import ClaudeSwitchError
+from claude_swap.lines import window_line
 from claude_swap.models import AccountsSnapshot
 from claude_swap.settings import AutoSwitchSettings, parse_model_names
 from claude_swap.snapshot_source import SnapshotSource
@@ -216,9 +217,65 @@ def rank_switch_candidates(
     *,
     state: dict,
 ) -> tuple[list[str], str]:
-    """``(ordered, note)``: whom a tick on these readings and this engine state
-    would switch to, best first, and the line that says why that is nobody,
-    ``""`` when an account ranked.
+    """``(ordered, note)``: accounts best first, and the line that says why a
+    tick on these readings and this engine state would switch to nobody.
+
+    With a note of ``""``, ``ordered`` is whom that tick would switch to. With
+    ``STAYING`` it is who would follow: whom the tick would switch to with the
+    active account at its line (empty under ``best``, whose rows go by
+    headroom already). Any other note comes with an empty list.
+    """
+    ordered, note = _rank_tick(snap, settings, now, active_number, state=state)
+    if note != STAYING or settings.strategy == "best":
+        return ordered, note
+    at_line = _with_active_at_its_line(snap, settings, active_number)
+    followers, _note = _rank_tick(at_line, settings, now, active_number, state=state)
+    return followers, STAYING
+
+
+def _with_active_at_its_line(
+    snap: AccountsSnapshot, settings: AutoSwitchSettings, active_number: str
+) -> AccountsSnapshot:
+    """``snap`` with one window of the active account raised to its line: the
+    binding window if that is the 5h or the 7d one, else the 5h one.
+
+    For an account the engine stays on, so every window it reports is under
+    its line and the raise lowers no figure.
+    """
+    active = next(acc for acc in snap.accounts if acc.number == active_number)
+    rules = _engine_rules(_models=parse_model_names(settings.model))
+    line = rules._resolve_thresholds(
+        settings, policies={active_number: active.policy}
+    )[active_number]
+    usage = active.usage.last_good
+    if rules._binding(usage, settings, line).label == "7d":
+        key, label = "seven_day", "7d"
+    else:
+        key, label = "five_hour", oauth.FIVE_HOUR_LABEL
+    window = usage.get(key)
+    raised = {
+        **(window if isinstance(window, dict) else {}),
+        "pct": window_line(label, line, settings.weekly_threshold),
+    }
+    entry = replace(active.usage, last_good={**usage, key: raised})
+    return replace(
+        snap,
+        accounts=tuple(
+            replace(acc, usage=entry) if acc is active else acc
+            for acc in snap.accounts
+        ),
+    )
+
+
+def _rank_tick(
+    snap: AccountsSnapshot,
+    settings: AutoSwitchSettings,
+    now: float,
+    active_number: str | None,
+    *,
+    state: dict,
+) -> tuple[list[str], str]:
+    """Whom one tick on ``snap`` would switch to, best first, else why nobody.
 
     Built from the engine's own rules and admitted as ``_tick_inner`` admits.
     Not mirrored: a quarantine released for a replaced login, the waits before

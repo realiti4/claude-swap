@@ -10253,3 +10253,62 @@ def test_the_screen_ranks_first_what_a_tick_takes(temp_home: Path, case: str):
     picked = [str(e.to_ref["number"]) for e in h.events if isinstance(e, SwitchEvent)]
     assert picked == [expected], h.events
     assert ordered[:1] == picked, ordered
+
+
+# id: (settings, the active account's own line, its (5h, 7d, Fable) figures as
+#      they are, and with it at its line)
+_FOLLOWS = {
+    "5h": ({}, None, (50, 20), (90, 20)),
+    "7d": ({}, None, (20, 50), (20, 90)),
+    "own-line": ({"weekly_threshold": 95}, 70, (60, 20), (70, 20)),
+    "weekly-line": ({"weekly_threshold": 95}, 70, (20, 60), (20, 95)),
+    "model-binds-without-a-5h-figure": (
+        {"model": "Fable"}, None, (None, 10, 50), (90, 10, 50)),
+}
+
+
+@pytest.mark.parametrize("case", _FOLLOWS)
+@pytest.mark.parametrize(
+    ("strategy", "expected"),
+    [("best", "4"), ("weekly-first", "3"), ("consume-first", "3"),
+     ("priority-consume-first", "3")],
+)
+def test_next_best_names_who_follows(
+    temp_home: Path, strategy: str, expected: str, case: str
+):
+    """While the engine stays, the first row is whom a check takes once the
+    active account is at its line. Under ``best`` the rows go by headroom."""
+    settings, own_line, figures, at_line = _FOLLOWS[case]
+    h = EngineHarness(temp_home, strategy=strategy, **settings)
+    for num in (1, 2, 3, 4):
+        h.seed(num, f"user{num}@example.com")
+    h.make_live("user1@example.com", 1)
+    h.engine = h._make_engine(dry_run=True)
+    h.switcher.set_account_priority("1", 100)
+    h.switcher.set_account_priority("2", 50)
+    if own_line:
+        h.switcher.set_account_threshold("1", own_line)
+
+    def entry(days: int, pct5, pct7, fable=None) -> UsageEntry:
+        usage = _usage7(pct5, pct7, _iso_at(h.clock.now + days * 86400))
+        if fable is not None:
+            usage["scoped"] = [{"name": "Fable", "pct": fable}]
+        return _entry_for(usage, h.clock.now)
+
+    # Weekly resets run 1, 2, 3, 4 and headroom 4, 3, 2. "2" is over its line.
+    peers = {"2": entry(2, 95, 10), "3": entry(3, 40, 20), "4": entry(4, 10, 30)}
+    entries = {"1": entry(1, *figures), **peers}
+
+    with patch.object(h.switcher, "_collect_usage_entries", return_value=entries):
+        snap = h.switcher.accounts_snapshot(fetch=set())
+    ordered, note = tui_data.rank_switch_candidates(
+        snap, h.settings, h.clock.now, snap.active_number, state={},
+    )
+    h.tick_with_entries(entries)
+    assert not [e for e in h.events if isinstance(e, SwitchEvent)], h.events
+    h.tick_with_entries({"1": entry(1, *at_line), **peers})
+
+    picked = [str(e.to_ref["number"]) for e in h.events if isinstance(e, SwitchEvent)]
+    assert picked == [expected], h.events
+    assert note == tui_data.STAYING
+    assert ordered[:1] == ([] if strategy == "best" else picked), ordered

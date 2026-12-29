@@ -2473,11 +2473,17 @@ class TestAutoScreen:
         assert lines[3] == "   4  user4@example.com  5h 100% used"
 
     @pytest.mark.parametrize(
-        "strategy",
-        ["best", "weekly-first", "consume-first", "priority-consume-first"],
+        ("strategy", "order"),
+        [
+            ("best", (4, 2, 3)),
+            # Who would follow first: "4" is disabled, "3" is spent.
+            ("weekly-first", (2, 4, 3)),
+            ("consume-first", (2, 4, 3)),
+            ("priority-consume-first", (2, 4, 3)),
+        ],
     )
     async def test_candidates_below_the_line_say_the_engine_stays(
-        self, tmp_path, fake_engine, strategy
+        self, tmp_path, fake_engine, strategy, order
     ):
         lines = await self._panel(
             tmp_path, strategy,
@@ -2490,9 +2496,27 @@ class TestAutoScreen:
         )
 
         assert lines[1] == "  active account below its line: staying"
-        # By headroom, however soon a weekly window resets.
         assert [line.split()[1] for line in lines[2:]] == [
-            f"user{n}@example.com" for n in (4, 2, 3)
+            f"user{n}@example.com" for n in order
+        ]
+
+    async def test_candidates_go_by_headroom_when_nobody_would_follow(
+        self, tmp_path, fake_engine
+    ):
+        lines = await self._panel(
+            tmp_path, "weekly-first",
+            [
+                make_account(1, active=True, entry=self._weekly(20.0, 2)),
+                make_account(2, entry=self._weekly(100.0, 1)),
+                make_account(3, entry=self._weekly(10.0, 3), disabled=True),
+                make_account(4, entry=self._weekly(10.0, 0.5, 100.0)),
+            ],
+        )
+
+        assert lines[1] == "  active account below its line: staying"
+        # However soon a weekly window resets.
+        assert [line.split()[1] for line in lines[2:]] == [
+            f"user{n}@example.com" for n in (3, 2, 4)
         ]
 
     @pytest.mark.parametrize(
