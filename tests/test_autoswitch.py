@@ -10309,3 +10309,206 @@ def _seed_org_twin(h, num, email, org):
     d = h.switcher._get_sequence_data()
     d["accounts"][str(num)]["organizationUuid"] = org
     h.switcher._write_json(h.switcher.sequence_file, d)
+
+
+class TestManualHold:
+    """An account chosen by hand is kept until it reaches its line."""
+
+    # Account 4 resets soonest, account 3 last.
+    RESET_DAYS = {"1": 5, "2": 4, "3": 6, "4": 1}
+
+    def _fleet(self, temp_home: Path, **settings) -> EngineHarness:
+        """Four accounts, 1 live and already seen by a check."""
+        settings = {"strategy": "consume-first", "cooldown_seconds": 0, **settings}
+        h = EngineHarness(temp_home, **settings)
+        for num in range(1, 5):
+            h.seed(num, f"{num}@example.com")
+        h.make_live("1@example.com", 1)
+        # Nowhere to go: this check only sees who is active.
+        assert h.tick_with_usage(self._usage(h, {"2": 100, "3": 100, "4": 100})) in (
+            TickOutcome.NO_ACTION, TickOutcome.BLOCKED,
+        )
+        assert h.active_number() == 1
+        h.events.clear()
+        return h
+
+    def _usage(self, h: EngineHarness, pcts: dict[str, float]) -> dict:
+        """5h use per account (10 where not given), the week at 10."""
+        return {
+            num: _usage7(
+                pcts.get(num, 10), 10, _iso_at(h.clock.now + days * 86400.0)
+            )
+            for num, days in self.RESET_DAYS.items()
+        }
+
+    def _by_hand(self, h: EngineHarness, num: str) -> None:
+        assert h.switcher.switch_to(num, json_output=True)["switched"]
+
+    def _reason(self, h: EngineHarness) -> str:
+        return next(e for e in reversed(h.events) if isinstance(e, NoSwitchEvent)).reason
+
+    def _trigger(self, h: EngineHarness) -> str:
+        return next(e for e in reversed(h.events) if isinstance(e, SwitchEvent)).trigger
+
+    def test_consume_first_keeps_a_hand_choice_until_its_line(self, temp_home):
+        h = self._fleet(temp_home)
+        self._by_hand(h, "3")
+
+        for _ in range(3):
+            h.clock.advance(600)
+            assert h.tick_with_usage(self._usage(h, {})) is TickOutcome.NO_ACTION
+            assert self._reason(h) == "manual-hold"
+        assert h.active_number() == 3
+
+        assert h.tick_with_usage(self._usage(h, {"3": 90})) is TickOutcome.SWITCHED
+        assert self._trigger(h) == "proactive"
+        assert h.active_number() == 4
+
+    def test_priority_keeps_a_hand_choice_until_its_line(self, temp_home):
+        h = self._fleet(temp_home, strategy="priority-consume-first")
+        h.switcher.set_account_priority("2", 100)
+        self._by_hand(h, "3")
+
+        assert h.tick_with_usage(self._usage(h, {})) is TickOutcome.NO_ACTION
+        assert self._reason(h) == "manual-hold"
+
+        assert h.tick_with_usage(self._usage(h, {"3": 90})) is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+
+    def test_a_login_into_another_managed_account_holds(self, temp_home):
+        h = self._fleet(temp_home)
+        h.make_live("3@example.com", 3)
+
+        assert h.tick_with_usage(self._usage(h, {})) is TickOutcome.NO_ACTION
+        assert self._reason(h) == "manual-hold"
+
+    @pytest.mark.parametrize("strategy", ["consume-first", "priority-consume-first"])
+    def test_a_move_at_the_limit_is_not_held(self, temp_home, strategy):
+        h = self._fleet(temp_home, strategy=strategy, cooldown_seconds=300)
+        self._by_hand(h, "3")
+
+        assert h.tick_with_usage(self._usage(h, {"3": 100})) is TickOutcome.SWITCHED
+        assert self._trigger(h) == "at-limit"
+
+    def test_a_failover_is_not_held(self, temp_home):
+        h = self._fleet(temp_home, unhealthy_ticks=2)
+        self._by_hand(h, "3")
+        usage = {**self._usage(h, {}), "3": None}
+
+        assert h.tick_with_usage(usage) is TickOutcome.NO_ACTION
+        assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
+        assert self._trigger(h) == "failover"
+
+    def test_the_hold_does_not_come_back_after_the_line(self, temp_home):
+        """At its line with nowhere to go, then its window resets."""
+        h = self._fleet(temp_home)
+        self._by_hand(h, "3")
+        full = {"1": 100, "2": 100, "4": 100}
+        h.tick_with_usage(self._usage(h, {**full, "3": 92}))
+        assert h.active_number() == 3
+
+        assert h.tick_with_usage(self._usage(h, {})) is TickOutcome.SWITCHED
+        assert self._trigger(h) == "consume-first"
+
+    def test_the_engines_own_landing_is_not_held(self, temp_home):
+        h = self._fleet(temp_home)
+        full = {"1": 95, "3": 95, "4": 95}
+        assert h.tick_with_usage(self._usage(h, full)) is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+        h.engine.stop()
+        h.engine = h._make_engine()    # nor by the next process
+
+        assert h.tick_with_usage(self._usage(h, {})) is TickOutcome.SWITCHED
+        assert h.active_number() == 4
+
+    def test_a_hand_switch_back_to_the_engines_landing_holds(self, temp_home):
+        h = self._fleet(temp_home)
+        full = {"1": 95, "3": 95, "4": 95}
+        assert h.tick_with_usage(self._usage(h, full)) is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+        for num in ("3", "2"):
+            self._by_hand(h, num)
+            assert h.tick_with_usage(self._usage(h, {})) is TickOutcome.NO_ACTION
+            assert self._reason(h) == "manual-hold"
+
+    def test_a_hand_switch_while_no_engine_ran_holds(self, temp_home):
+        h = self._fleet(temp_home)
+        h.engine.stop()
+        self._by_hand(h, "3")
+        h.engine = h._make_engine()
+
+        assert h.tick_with_usage(self._usage(h, {})) is TickOutcome.NO_ACTION
+        assert self._reason(h) == "manual-hold"
+
+    def test_the_account_of_the_first_check_ever_is_not_held(self, temp_home):
+        h = self._fleet(temp_home)
+        (h.switcher.backup_dir / "autoswitch_state.json").unlink()
+
+        assert h.tick_with_usage(self._usage(h, {})) is TickOutcome.SWITCHED
+        assert h.active_number() == 4
+
+    def test_swapping_slot_numbers_is_not_a_switch(self, temp_home):
+        h = self._fleet(temp_home)
+        h.switcher.swap_accounts("1", "3")
+        assert h.switcher.current_account_number() == "3"
+
+        assert h.tick_with_usage(self._usage(h, {})) is TickOutcome.SWITCHED
+
+    def test_a_hold_follows_its_account_to_another_slot(self, temp_home):
+        h = self._fleet(temp_home)
+        self._by_hand(h, "2")
+        assert h.tick_with_usage(self._usage(h, {})) is TickOutcome.NO_ACTION
+        h.switcher.swap_accounts("2", "3")
+
+        assert h.tick_with_usage(self._usage(h, {})) is TickOutcome.NO_ACTION
+        assert self._reason(h) == "manual-hold"
+
+    def test_dry_run_reports_the_hold_and_writes_nothing(self, temp_home):
+        h = self._fleet(temp_home)
+        h.engine.stop()
+        h.engine = h._make_engine(dry_run=True)
+        before = h.state()
+        self._by_hand(h, "3")
+
+        assert h.tick_with_usage(self._usage(h, {})) is TickOutcome.NO_ACTION
+        assert self._reason(h) == "manual-hold"
+        full = {"1": 100, "2": 100, "4": 100}
+        h.tick_with_usage(self._usage(h, {**full, "3": 92}))    # its line
+        assert h.tick_with_usage(self._usage(h, {})) is TickOutcome.SWITCHED
+        assert self._trigger(h) == "consume-first"
+        assert h.state() == before
+
+    def test_a_second_engine_does_not_take_the_firsts_switch_for_a_hand_one(
+        self, temp_home
+    ):
+        h = self._fleet(temp_home)
+        live, watcher = h.engine, h._make_engine()
+        assert watcher.demoted_from_live
+        full = {"1": 95, "3": 95, "4": 95}
+        h.engine = watcher
+        h.tick_with_usage(self._usage(h, {"2": 100, "3": 100, "4": 100}))
+        h.engine = live
+        assert h.tick_with_usage(self._usage(h, full)) is TickOutcome.SWITCHED
+
+        h.engine = watcher
+        h.events.clear()
+        h.tick_with_usage(self._usage(h, {}))
+        assert self._trigger(h) == "consume-first"
+
+    def test_a_state_file_that_cannot_be_written_still_holds(self, temp_home):
+        h = self._fleet(temp_home)
+        self._by_hand(h, "3")
+
+        with patch.object(h.engine, "_mutate_state", side_effect=LockError("busy")):
+            assert h.tick_with_usage(self._usage(h, {})) is TickOutcome.NO_ACTION
+        assert self._reason(h) == "manual-hold"
+
+    @pytest.mark.parametrize("strategy", ["best", "weekly-first"])
+    def test_the_other_strategies_stay_below_the_line_as_before(
+        self, temp_home, strategy
+    ):
+        h = self._fleet(temp_home, strategy=strategy)
+        self._by_hand(h, "3")
+
+        assert h.tick_with_usage(self._usage(h, {})) is TickOutcome.NO_ACTION
+        assert self._reason(h) == "below-threshold"

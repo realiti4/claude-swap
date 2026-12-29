@@ -17,6 +17,12 @@ A cooldown (default 5 min) and a hysteresis margin stop it flip-flopping near th
 
 Under `consume-first` the margin (10 points by default, `autoswitch.hysteresisPct`) is instead the room a landing needs. A move made below the threshold only lands on an account with at least that many points left under every one of its lines, each window against its own line: the cooldown that move starts would otherwise hold it on an account that crosses its line minutes later. Setting the margin to 0 removes that bar. A move forced by the active account's line prefers targets with that room, under `weekly-first` too, and still takes the soonest reset when none has it. An at-limit or failover escape lands on an account below its lines before one over them under every strategy; under `consume-first` it keeps the soonest-reset order only among accounts with that room, and otherwise takes the one with the most quota left.
 
+## An account you switch to by hand
+
+An account you switch to yourself is kept until it reaches its switch line, under every strategy. Below that line `consume-first` does not leave it for a sooner reset, nor `priority-consume-first` for a higher tier; `cswap auto` reports such a check as `manual-hold`. Moves that have to be made are not held back: at or over its line, at its limit, or when its usage cannot be read. Once the account has reached its line the hold is over, also after that window resets.
+
+Auto-switch takes any change of the active account it did not make itself for yours: `cswap switch` (from a script too), the TUI, the menu bar, or a `/login` as another managed account, also while no `cswap auto` was running. Choosing the account that is already active starts no hold, and neither does the account active at its very first check. `best` and `weekly-first` stay below the line anyway.
+
 ## A separate line for the weekly windows
 
 Set with `--weekly-threshold 97`, or `cswap config set autoswitch.weeklyThreshold 97`.
@@ -29,7 +35,7 @@ One threshold compared against the busiest window forces the same number on wind
 
 ## Account priority tiers
 
-`cswap priority <num|email> <tier>` ranks an account for the `priority-consume-first` strategy: higher tiers are used first, accounts without one are tier 0 (valid tiers are 0–1000), and within a tier the account whose weekly window resets soonest goes first. It moves back to a higher tier as soon as that account is usable again (after the cooldown), and it never lands on an account at or over its switch lines — when nothing qualifies, even at the limit, it holds and keeps polling instead of relaxing them. Tiers alone change nothing; `best`, `weekly-first`, `consume-first`, and manual switching ignore them. It uses neither the hysteresis margin nor the exhausted slow cadence described above: equal tiers and reset times keep the active account, and a blocked state keeps polling at the normal interval. `cswap priority` lists every account's tier and `--unset` clears one.
+`cswap priority <num|email> <tier>` ranks an account for the `priority-consume-first` strategy: higher tiers are used first, accounts without one are tier 0 (valid tiers are 0–1000), and within a tier the account whose weekly window resets soonest goes first. It moves back to a higher tier as soon as that account is usable again (after the cooldown, and not off an account you [switched to by hand](#an-account-you-switch-to-by-hand)), and it never lands on an account at or over its switch lines — when nothing qualifies, even at the limit, it holds and keeps polling instead of relaxing them. Tiers alone change nothing; `best`, `weekly-first`, `consume-first`, and manual switching ignore them. It uses neither the hysteresis margin nor the exhausted slow cadence described above: equal tiers and reset times keep the active account, and a blocked state keeps polling at the normal interval. `cswap priority` lists every account's tier and `--unset` clears one.
 
 ## Holding an account out of rotation
 
