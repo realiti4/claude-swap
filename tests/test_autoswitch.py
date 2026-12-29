@@ -5411,14 +5411,18 @@ class TestDynamicStrategy:
             assert h.active_number() == active
             h.clock.advance(400)  # past the cooldown
 
-    @pytest.mark.parametrize("weekly, per_hour, moves", [
-        (None, 30.0, False), (None, 1.0, True), (None, None, True),
-        (80.0, 14.0, False),  # quota counts to 80; counted to 90 it would move
+    @pytest.mark.parametrize("weekly, own, per_hour, moves", [
+        (None, None, 30.0, False), (None, None, 1.0, True), (None, None, None, True),
+        (80.0, None, 14.0, False),  # quota counts to 80; counted to 90 it would move
+        (None, 70.0, 14.0, False),  # counts to the account's own line, not to 90
+        (80.0, 60.0, 10.0, True),  # on 7d the weekly line wins over the own one
     ])
     def test_moves_early_only_when_waiting_could_let_quota_lapse(
-        self, temp_home, weekly, per_hour, moves
+        self, temp_home, weekly, own, per_hour, moves
     ):
         h = self._harness(temp_home, weekly_threshold=weekly)
+        if own:
+            h.switcher.set_account_threshold("1", own)
         if per_hour is not None:
             self._burning(h, per_hour)
         entries = {
@@ -5515,14 +5519,19 @@ class TestDynamicStrategy:
             {"1": 50.0, "2": 50.0}, 50.0, False, h.engine.settings, "2", usage={},
         ) == "1"
 
-    def test_a_forced_move_lands_as_consume_first(self, temp_home):
-        h = self._harness(temp_home, n=3)
-        h.tick_with_usage({
-            "1": self._week(h, 100, 100),
-            "2": self._week(h, 50, 10),  # resets first
-            "3": self._week(h, 10, 50),  # most room: best's pick
-        })
-        assert self._switch(h).trigger == "at-limit"
+    @pytest.mark.parametrize("trigger", ["at-limit", "active-stale"])
+    def test_a_forced_move_lands_as_consume_first(self, temp_home, trigger):
+        h = self._harness(temp_home, n=3, unhealthy_ticks=1)
+        now = h.clock.now
+        entries = {
+            "1": _entry_for(self._week(h, 100, 100), now),
+            "2": _entry_for(self._week(h, 50, 10), now),  # resets first
+            "3": _entry_for(self._week(h, 10, 50), now),  # most room: best's pick
+        }
+        if trigger == "active-stale":
+            entries["1"] = TestActiveStaleLanding._blind(_usage(70), now)
+        h.tick_with_entries(entries)
+        assert self._switch(h).trigger == trigger
         assert h.active_number() == 2
 
     def test_an_unknown_reset_names_the_strategy(self, temp_home):
