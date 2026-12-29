@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+from rich.cells import cell_len
 
 from claude_swap.autoswitch import ConfigWarningEvent, NoSwitchEvent, SwitchEvent
 from claude_swap.json_output import USAGE_API_KEY, USAGE_TOKEN_EXPIRED
@@ -2431,7 +2432,90 @@ class TestAutoScreen:
             rows = plain.splitlines()[1:]
             # Ranked last, as an account without a binding window is.
             assert rows[0].endswith("user3@example.com  5h  42% used")
-            assert rows[1].endswith("user2@example.com  $$ 95%")
+            assert rows[1].endswith("user2@example.com  $$  95%")
+
+    @pytest.mark.parametrize("columns", [80, 140])
+    async def test_candidates_line_up_in_columns(
+        self, tmp_path, fake_engine, columns
+    ):
+        """Usage starts at one column and the percentages stand under each
+        other. #8 fits an 80-column box only as it is, so it stays unpadded
+        there and no row takes a second line."""
+        (tmp_path / "settings.json").write_text(json.dumps({
+            "schemaVersion": 1,
+            "autoswitch": {"threshold": 85, "weeklyThreshold": 97, "model": "Fable"},
+        }))
+        emails = {
+            "2": "abcd@example.com",
+            "3": "a" * 23 + "@example.com",
+            "4": "\uff41\uff42@example.com",  # two columns a character
+            "5": "spend-only@example.com",
+            "6": "an-api-key@example.com",
+            "7": "no-figures@example.com",
+            "8": "x" * 33 + "@example.com",
+        }
+        entries = {
+            "2": make_entry(42.0, 10.0),
+            "3": make_entry(5.0, 93.0),
+            "4": make_entry(10.0, 5.0, scoped=[("Fable", 95.0)]),
+            "5": make_entry(None, None, spend=_spend(95.0)),
+            "6": make_entry(sentinel=USAGE_API_KEY),
+            "7": make_entry(None, None),
+            "8": make_entry(42.0, 10.0),
+        }
+        fake = FakeSwitcher(
+            [make_account(1, active=True)]
+            + [make_account(n, email=emails[n], entry=entries[n]) for n in emails],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(columns, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            from textual.widgets import Static
+
+            box = app.screen.query_one("#candidates", Static)
+            lines = box.render().plain.splitlines()[1:]
+            rows = {line.split()[0]: line for line in lines}
+            assert len(lines) == len(emails) == box.size.height - 1
+            assert all(cell_len(row) <= box.size.width for row in lines)
+            if columns == 80:
+                assert rows.pop("8") == f"   8  {emails['8']}  5h  42% used (line 85%)"
+            starts, ends = set(), set()
+            for number, row in rows.items():
+                usage = row.partition(emails[number])[2].lstrip()
+                starts.add(cell_len(row) - cell_len(usage))
+                if "%" in usage:
+                    ends.add(cell_len(row[: row.index("%")]))
+            longest = max(cell_len(emails[number]) for number in rows)
+            assert starts == {len("   2  ") + longest + len("  ")}
+            assert len(ends) == 1
+
+    async def test_candidates_are_padded_again_when_the_terminal_narrows(
+        self, tmp_path, fake_engine, monkeypatch
+    ):
+        from textual.widgets import Static
+
+        from claude_swap.tui.app import CswapApp
+
+        # No poll: only the resize can redraw the list.
+        monkeypatch.setattr(CswapApp, "POLL_INTERVAL_S", 3600)
+        emails = ["abcd@example.com", "abcde@example.com", "x" * 45 + "@example.com"]
+        fake = FakeSwitcher(
+            [make_account(1, active=True)]
+            + [make_account(n, email=email) for n, email in enumerate(emails, 2)],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            box = app.screen.query_one("#candidates", Static)
+            short = "   2  abcd@example.com"
+            assert f"{short}{' ' * 41}  5h  25% used" in box.render().plain
+            await pilot.resize_terminal(80, 40)
+            await pilot.pause()
+            assert f"{short}   5h  25% used" in box.render().plain
 
 
 class _ContendedFakeEngine:
