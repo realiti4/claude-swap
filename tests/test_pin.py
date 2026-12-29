@@ -1462,6 +1462,20 @@ def test_a_dry_run_saves_no_login(temp_home, lookups):
     lookups.assert_not_called()
 
 
+def test_a_later_dated_login_the_save_replaces_is_copied(temp_home, lookups):
+    """The stored login is dated later and ends sooner, so it may be the one of
+    a later sign-in."""
+    machine = signed_in("a")
+    stored = json.loads(login("c", stamp="c"))
+    stored["claudeAiOauth"]["refreshTokenExpiresAt"] += 60_000
+    machine.store("c", json.dumps(stored))
+
+    usage_pass(machine)
+
+    assert machine.holders(NEW) == "3"
+    assert token_of(json.dumps(stored)) in machine.set_aside()
+
+
 @pytest.mark.parametrize("config", ["d", "a"], ids=["unmanaged-name", "managed"])
 def test_a_renewal_of_a_saved_login_is_saved_too(temp_home, lookups, config):
     machine = signed_in(config)

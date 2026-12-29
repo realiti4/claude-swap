@@ -789,12 +789,14 @@ def _unclaimed_command(argv: list[str]) -> None:
     """Handle `cswap unclaimed [--purge ID]` — inspect or drop a stash row.
 
     The stash holds credential bytes a switch or a consume gate did not store
-    in the slot it was working on. Rows normally clear themselves (the next
-    gate pass adopts or retires them), but two states need a human: a row whose
-    bytes are unreadable until a keychain is unlocked or a mode is fixed, and
-    one whose metadata was lost, which no pass can ever adopt. ``--json`` lists
-    only bare ids, so without this there is nothing to look at and nothing to
-    drop short of hand-editing the manifest.
+    in the slot it was working on, and copies of stored logins a live one
+    replaced (``replaced-stored-login``), which stay until purged. Other rows
+    normally clear themselves (the next gate pass adopts or retires them), but
+    two states need a human: a row whose bytes are unreadable until a keychain
+    is unlocked or a mode is fixed, and one whose metadata was lost, which no
+    pass can ever adopt. ``--json`` lists only bare ids, so without this there
+    is nothing to look at and nothing to drop short of hand-editing the
+    manifest.
     """
     parser = argparse.ArgumentParser(
         prog=f"{_prog_name()} unclaimed",
