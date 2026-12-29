@@ -77,9 +77,10 @@ def _aligned(
     other. ``parts`` holds each row's ``(name, window label, what follows)``.
     The column is the name width that lines up the most rows, the narrowest on
     a tie. A row that would pass ``budget`` columns padded stays as it is."""
-    widest_label = max(label.cell_len for _name, label, _rest in parts)
 
-    def pad(row: Text, column: int, name: Text, label: Text, rest: Text) -> Text | None:
+    def pad(
+        row: Text, column: int, widest_label: int, name: Text, label: Text, rest: Text
+    ) -> Text | None:
         if name.cell_len > column:
             return None
         start, end = len(name), len(name) + len(label)
@@ -91,9 +92,16 @@ def _aligned(
         )
         return wide if cell_len(wide.plain.strip("\n")) <= budget else None
 
+    def pad_all(column: int) -> list[Text | None]:
+        # A name past the column keeps its row unpadded: its label sets no gap.
+        widest = max(
+            label.cell_len for name, label, _rest in parts if name.cell_len <= column
+        )
+        return [pad(row, column, widest, *part) for row, part in zip(rows, parts)]
+
     best = max(
         (
-            [pad(row, column, *part) for row, part in zip(rows, parts)]
+            pad_all(column)
             for column in sorted({name.cell_len for name, _label, _rest in parts})
         ),
         key=lambda padded: sum(row is not None for row in padded),
@@ -178,8 +186,11 @@ class AutoScreen(Screen):
             self._on_snapshot(snap)
 
     def on_resize(self) -> None:
-        # The list is padded to the box's width, known once the layout is.
-        self.call_after_refresh(lambda: self._on_snapshot(self.app.snapshot))
+        # The list is padded to the box's width, known once the layout is. The
+        # screen may have been left by then, its widgets gone with it.
+        self.call_after_refresh(
+            lambda: self.is_running and self._on_snapshot(self.app.snapshot)
+        )
 
     def _on_refresh_status(self, _status: str) -> None:
         self._update_summary()

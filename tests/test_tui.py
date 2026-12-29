@@ -2500,10 +2500,17 @@ class TestAutoScreen:
 
         # No poll: only the resize can redraw the list.
         monkeypatch.setattr(CswapApp, "POLL_INTERVAL_S", 3600)
-        emails = ["abcd@example.com", "abcde@example.com", "x" * 45 + "@example.com"]
+        (tmp_path / "settings.json").write_text(json.dumps({
+            "schemaVersion": 1, "autoswitch": {"model": "Fable"},
+        }))
+        long_label = make_entry(10.0, 5.0, scoped=[("Fable", 50.0)])
         fake = FakeSwitcher(
-            [make_account(1, active=True)]
-            + [make_account(n, email=email) for n, email in enumerate(emails, 2)],
+            [
+                make_account(1, active=True),
+                make_account(2, email="abcd@example.com"),
+                make_account(3, email="abcde@example.com"),
+                make_account(4, email="x" * 45 + "@example.com", entry=long_label),
+            ],
             tmp_path,
         )
         app = make_app(fake)
@@ -2512,10 +2519,35 @@ class TestAutoScreen:
             await settle(pilot)
             box = app.screen.query_one("#candidates", Static)
             short = "   2  abcd@example.com"
-            assert f"{short}{' ' * 41}  5h  25% used" in box.render().plain
+            assert f"{short}{' ' * 41}  5h     25% used" in box.render().plain
             await pilot.resize_terminal(80, 40)
             await pilot.pause()
+            # #4 has no room here, so its longer label widens no other gap.
             assert f"{short}   5h  25% used" in box.render().plain
+
+    async def test_leaving_with_a_redraw_pending(
+        self, tmp_path, fake_engine, monkeypatch
+    ):
+        """Esc can land between a resize, the first layout's included, and the
+        redraw it schedules."""
+        from claude_swap.tui.autoview import AutoScreen
+
+        on_resize = AutoScreen.on_resize
+
+        def resize_then_leave(screen):
+            on_resize(screen)
+            screen.app.pop_screen()
+
+        monkeypatch.setattr(AutoScreen, "on_resize", resize_then_leave)
+        fake = FakeSwitcher(
+            [make_account(1, active=True), make_account(2)], tmp_path
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            assert app.return_code is None
+            assert not isinstance(app.screen, AutoScreen)
 
 
 class _ContendedFakeEngine:
