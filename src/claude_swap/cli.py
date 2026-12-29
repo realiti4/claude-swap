@@ -1447,7 +1447,10 @@ Defaults live in settings.json in the backup root; flags override them.
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Evaluate and report, but never switch or write state",
+        help=(
+            "Evaluate and report, but never switch; "
+            "the usage check may still renew a login"
+        ),
     )
     parser.add_argument(
         "--debug",
