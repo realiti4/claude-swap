@@ -1510,6 +1510,9 @@ class AutoSwitchEngine:
         )
 
         current = self.switcher.current_account_number()
+        if current is None and not self.dry_run:
+            # A new sign-in that no slot is active for.
+            current = self.switcher._save_unplaced_login()
         # A tick with no managed active account keeps the current context;
         # a different account reseeds from the state file so its counts are
         # never inherited from the previous one.
