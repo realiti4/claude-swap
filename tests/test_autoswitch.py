@@ -5505,7 +5505,7 @@ class TestDynamicStrategy:
         return _usage7(pct5, pct7, _iso_at(h.clock.now + hours * 3600))
 
     def _still(self, h: EngineHarness, seconds: float, pct5=10, pct7=50) -> None:
-        """A record of account 1, whose readings last rose ``seconds`` ago."""
+        """A record of account 1, whose readings last changed ``seconds`` ago."""
         (h.switcher.backup_dir / "autoswitch_state.json").write_text(json.dumps({
             "use": {
                 "account": "1@example.com\n", "levels": {"5h": pct5, "7d": pct7},
@@ -5696,7 +5696,7 @@ class TestDynamicStrategy:
 
     @pytest.mark.parametrize("record, since", [
         ({}, -7200),
-        ({"levels": {"5h": 11, "7d": 20}}, 0),  # fell, not to 0: use since a reset
+        ({"levels": {"5h": 11, "7d": 20}}, 0),  # fell
         ({"levels": {"5h": 10, "7d": 60}}, 0),  # the same on the weekly window
         ({"levels": {"5h": 9, "7d": 20}}, 0),
         ({"levels": {"5h": 10, "7d": 19}}, 0),
@@ -5704,14 +5704,19 @@ class TestDynamicStrategy:
         ({"account": "b"}, 0),
         ({"since": 1}, 0),  # from the future
         ({"since": "?"}, 0), ({"levels": []}, 0), ({"levels": {"5h": "x"}}, 0),
-        ({"pct5": 0}, -7200),  # fell to 0: a reset with no use since
+        ({"pct5": 0}, 0),  # fell to 0: there may have been use before the reset
+        ({"pct5": None}, 0),  # a 5h window that went away
+        # A window that is not there reads as 0.
+        ({"levels": {"5h": 0, "7d": 20}, "pct5": None}, -7200),
+        ({"levels": {"7d": 20}, "pct5": 0}, -7200),
     ])
     def test_the_record_of_the_account_in_use(self, record, since):
         now = 100_000.0
         if isinstance(at := record.get("since", -7200), int):
             at += now
         old = {"account": "a", "levels": {"5h": 10, "7d": 20}, **record, "since": at}
-        levels = {"5h": record.get("pct5", 10), "7d": 20}
+        pct5 = record.get("pct5", 10)
+        levels = {"7d": 20} if pct5 is None else {"5h": pct5, "7d": 20}
         assert _observe_use(old, "a", levels, now) == {
             "account": "a", "levels": levels, "since": now + since,
         }
@@ -5766,11 +5771,17 @@ class TestDynamicStrategy:
         assert not standby.dry_run
         assert h.active_number() == 2
 
-    @pytest.mark.parametrize("age, moves", [(0, True), (3300, False)])
-    def test_the_pause_ends_at_the_reading_not_at_now(self, temp_home, age, moves):
+    @pytest.mark.parametrize("still, age, moves", [
+        (3600, 0, True), (3600, 3300, False),
+        # Full or not, an old reading says nothing of the time since.
+        (7200, 300, True), (7200, 301, False), (7200, 1800, False),
+    ])
+    def test_the_pause_ends_at_a_recent_reading(
+        self, temp_home, still, age, moves
+    ):
         """A trusted reading of the account in use, kept over a failed fetch."""
         h = self._harness(temp_home)
-        self._still(h, 3600)
+        self._still(h, still)
         now = h.clock.now
         kept = replace(
             _entry_for(self._week(h, 50, 100), now - age), age_s=age,

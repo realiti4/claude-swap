@@ -643,15 +643,15 @@ def _observe_use(
     raw: object, account: str, pcts: Mapping[str, float], now: float
 ) -> dict:
     """The record of the account in use after a look at it: its percents by
-    window, and ``since`` when one of them last showed use: it rose, or fell to
-    above 0, which is use since a reset. Without a usable record of this account
-    nothing shows a pause, so one starts now."""
+    window, and ``since`` when one of them last changed (a window that is not
+    there reads as 0). Without a usable record of this account nothing shows a
+    pause, so one starts now."""
     try:
         since, last = float(raw["since"]), raw["levels"]
         if (
             raw["account"] == account
             and since <= now
-            and all(pct in (0, last.get(window, 0.0)) for window, pct in pcts.items())
+            and all(pcts.get(w, 0) == last.get(w, 0) for w in {*pcts, *last})
         ):
             return {"account": account, "levels": dict(pcts), "since": since}
     except (AttributeError, KeyError, TypeError, ValueError):
@@ -1550,11 +1550,10 @@ class AutoSwitchEngine:
         self._mutate_state(store)
 
     def _pause(self, entry: UsageEntry | None) -> float:
-        """Seconds from when the account in use last showed use (``_observe_use``)
-        to when this reading was taken: an old reading says nothing of the time
-        since. Kept in the state file, so that a restarted engine knows it too; a
-        dry run writes nothing and keeps its own record, seeded once from the
-        file."""
+        """Seconds for which no reading of the account in use has changed
+        (``_observe_use``), up to when this one was taken; 0 on an old one. Kept
+        in the state file, so that a restarted engine knows it too; a dry run
+        writes nothing and keeps its own record, seeded once from the file."""
         pcts = _window_pcts(entry.decision_value()) if (
             entry and entry.identity and isinstance(entry.decision_value(), dict)
         ) else {}
@@ -1571,6 +1570,8 @@ class AutoSwitchEngine:
                 self._mutate_state(lambda state: state.update(use=use))
             except (OSError, LockError) as exc:
                 _logger.warning("Could not record the account in use: %s", exc)
+        if entry.age_s > STALE_OK_S:
+            return 0.0
         return entry.fetched_at - use["since"]
 
     def _tick_inner(self) -> TickOutcome:
