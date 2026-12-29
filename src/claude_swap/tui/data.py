@@ -281,11 +281,11 @@ def _rank_tick(
     """Whom one tick on ``snap`` would switch to, best first, else why nobody.
 
     Built from the engine's own rules and admitted as ``_tick_inner`` admits.
-    Not mirrored: a quarantine released for a replaced login, the waits before
-    a move (cooldown, unreadable ticks, idle token), the new reads before one,
-    and the checks as a target is entered (a ``cswap run`` session that is
-    live or unreadable, another account's login in the slot, a failed refresh
-    or switch).
+    Not mirrored: a quarantine released for a replaced login or moved along
+    with its account to another slot, the waits before a move (cooldown,
+    unreadable ticks, idle token), the new reads before one, and the checks as
+    a target is entered (a ``cswap run`` session that is live or unreadable,
+    another account's login in the slot, a failed refresh or switch).
     """
     accounts = {acc.number: acc for acc in snap.accounts}
     current = active_number
