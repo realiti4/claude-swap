@@ -3979,7 +3979,8 @@ class ClaudeAccountSwitcher:
         The next `cswap run` fails the reuse check and re-bootstraps from
         backup; the bootstrap merges .claude.json, so the profile's own
         projects/history survive. Used when backup credentials change under
-        an existing profile (e.g. --import --force).
+        an existing profile (e.g. --import --force) or a seeded profile fails
+        validation.
 
         A Keychain item that cannot be deleted, or one the profile is still
         read through and cannot be read, leaves the profile marked stale: it

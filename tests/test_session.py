@@ -1112,7 +1112,7 @@ class TestBootstrap:
         with pytest.raises(SessionError, match="failed\\s+validation"):
             manager.setup_session("2", share=False)
 
-        assert not session_dir.exists()
+        assert not (session_dir / ".credentials.json").exists()
         assert block_real_keychain.get_password(service, account) is None
 
     def test_stale_keychain_entry_deleted_before_seed(
@@ -1634,9 +1634,8 @@ class TestIsSessionValid:
     def test_probe_timeout_leans_valid(self, manager, tmp_path, monkeypatch):
         """A probe timeout is a busy machine, not a bad login.
 
-        setup_session escalates a False from here all the way to
-        _cleanup_failed_session deleting the profile, so an indeterminate
-        probe must not report invalid (#224).
+        setup_session escalates a False from here to a re-seed of the
+        profile, so an indeterminate probe must not report invalid (#224).
         """
         tmp_path.mkdir(exist_ok=True)
         self._seed_profile(tmp_path)
@@ -1665,7 +1664,7 @@ class TestIsSessionValid:
 
         Claude's first credential write moves the material into the hashed
         keychain entry and deletes the plaintext seed — the steady state for
-        any used macOS profile. Only stale invalidation removes both, so
+        any used macOS profile. Only an invalidation removes both, so
         the timeout fallback must consult the keychain before declaring the
         profile cred-less and forcing a re-bootstrap that would discard the
         profile's freshest token family (#224 follow-up).
@@ -1733,11 +1732,10 @@ class TestIsSessionValid:
         """A broken .claude.json degrades to trusting the profile.
 
         Mirrors session_identity_drifted's stance: unreadable metadata is
-        not drift. Failing closed here would re-open the destructive
-        cleanup path #224 removed: a backup whose oauthAccount lacks an
-        emailAddress keeps the identity unreadable even after re-bootstrap,
-        so the post-bootstrap check would delete the profile on every
-        loaded launch.
+        not drift. Failing closed here would re-open #224: a backup whose
+        oauthAccount lacks an emailAddress keeps the identity unreadable
+        even after re-bootstrap, so every loaded launch would fail with
+        "could not be verified".
         """
         tmp_path.mkdir(exist_ok=True)
         self._seed_profile(tmp_path)
@@ -6826,16 +6824,9 @@ class TestAConsumedGrantIsNotSpentOnAProfileThatWonBootstrap:
     ):
         """`claude` unresolvable on PATH is not a verdict about the profile.
 
-        `_is_session_valid` catches OSError/TimeoutExpired and returns False,
-        and the post-bootstrap caller reads False as "invalid" and runs
-        `_cleanup_failed_session` — which deletes the Keychain entry AND
-        rmtree's the profile, then tells the user to re-add the account. So a
-        missing binary, or `claude auth status` exceeding its 10s timeout on a
-        loaded machine, destroys a profile that was just built.
-
-        The file's own comment above that probe records this already happening
-        on Windows via FileNotFoundError; that fixed the PATHEXT cause and left
-        the collapse.
+        A probe that did not run must not reach the arm for an invalid
+        profile, which drops the login and tells the user to re-add the
+        account.
         """
         session_dir = session_dir_for(
             seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
@@ -6849,32 +6840,159 @@ class TestAConsumedGrantIsNotSpentOnAProfileThatWonBootstrap:
         with pytest.raises(SessionError, match="could not be verified"):
             manager.setup_session(ACCOUNT_NUM, share=False)
 
-        assert session_dir.exists(), (
-            "deleted a profile it was never able to verify — the probe failing "
+        assert (session_dir / ".credentials.json").exists(), (
+            "dropped a login it was never able to verify: the probe failing "
             "is not evidence the profile is invalid"
         )
 
-    def test_a_genuinely_invalid_profile_is_still_cleaned_up(
-        self, manager, seeded_switcher, monkeypatch
+    def test_a_genuinely_invalid_profile_loses_only_its_login(
+        self, manager, seeded_switcher, auth_status_tracks_seed, refresh_rotates,
+        block_real_keychain, monkeypatch,
     ):
-        """The control. A probe that RUNS and reports not-logged-in is a real
-        verdict, and must still clean up — otherwise the test above passes on
-        a version that simply never cleans up anything."""
+        """A probe that runs and reports not-logged-in drops the login, and
+        nothing else the profile holds."""
         session_dir = session_dir_for(
             seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
         )
+        transcript = session_dir / "projects" / "-work" / "abc.jsonl"
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text("{}\n")
+        (session_dir / "history.jsonl").write_text("{}\n")
+        config = session_dir / ".claude.json"
+        config.write_text(json.dumps({"projects": {"/work": {}}}))
+        item = (
+            session_mod.keychain_service_name(session_dir),
+            session_mod._keychain_account_name(),
+        )
+        seeded_probe = session_mod.subprocess.run
 
         def not_logged_in(*args, **kwargs):
+            # claude may have moved the seed into the Keychain by now.
+            block_real_keychain.set_password(*item, "migrated material")
             return SimpleNamespace(
                 returncode=0, stdout=json.dumps({"loggedIn": False}), stderr=""
             )
 
+        def assert_history_kept():
+            assert transcript.read_text() == "{}\n"
+            assert (session_dir / "history.jsonl").read_text() == "{}\n"
+            assert json.loads(config.read_text())["projects"] == {"/work": {}}
+
+        monkeypatch.setattr(session_mod.subprocess, "run", not_logged_in)
+
+        with pytest.raises(SessionError, match="failed validation"):
+            manager.setup_session(ACCOUNT_NUM, share=False, share_history=False)
+
+        assert_history_kept()
+        assert not (session_dir / ".credentials.json").exists()
+        assert block_real_keychain.get_password(*item) is None
+
+        monkeypatch.setattr(session_mod.subprocess, "run", seeded_probe)
+        manager.setup_session(ACCOUNT_NUM, share=False, share_history=False)
+
+        assert_history_kept()
+        assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
+
+    @pytest.mark.parametrize("marker_lands", [True, False])
+    def test_a_login_that_cannot_be_removed_still_reports_the_failed_validation(
+        self, manager, seeded_switcher, auth_status_tracks_seed, refresh_rotates,
+        monkeypatch, caplog, marker_lands,
+    ):
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        real_unlink = Path.unlink
+        real_touch = Path.touch
+
+        def denied(path, missing_ok=False):
+            if path.name == ".credentials.json":
+                raise PermissionError(13, "Permission denied", str(path))
+            real_unlink(path, missing_ok=missing_ok)
+
+        def no_marker(path, *args, **kwargs):
+            if path.name.endswith(session_mod.STALE_MARKER):
+                raise PermissionError(13, "Permission denied", str(path))
+            real_touch(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", denied)
+        if not marker_lands:
+            monkeypatch.setattr(Path, "touch", no_marker)
+        monkeypatch.setattr(
+            session_mod.subprocess,
+            "run",
+            lambda *a, **k: SimpleNamespace(
+                returncode=0, stdout=json.dumps({"loggedIn": False}), stderr=""
+            ),
+        )
+
+        with pytest.raises(SessionError, match="failed validation"):
+            manager.setup_session(ACCOUNT_NUM, share=False)
+
+        assert session_mod.is_session_stale(session_dir) is marker_lands
+        assert ("could not be marked stale" in caplog.text) is not marker_lands
+
+    def test_a_login_the_keychain_will_not_delete_is_not_read_as_this_accounts(
+        self, manager, seeded_switcher, refresh_rotates, block_real_keychain,
+        monkeypatch, caplog,
+    ):
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        other_login = json.dumps(
+            {
+                "claudeAiOauth": {
+                    "accessToken": "other-access",
+                    "refreshToken": "other-refresh",
+                    "expiresAt": 99999999999999,
+                }
+            }
+        )
+        def refuse(service, account):
+            raise session_mod.macos_keychain.KeychainError("delete refused")
+
+        def not_logged_in(*args, **kwargs):
+            # The item appears after the seed, during the login check.
+            block_real_keychain.set_password(
+                session_mod.keychain_service_name(session_dir),
+                session_mod._keychain_account_name(),
+                other_login,
+            )
+            return SimpleNamespace(
+                returncode=0, stdout=json.dumps({"loggedIn": False}), stderr=""
+            )
+
+        monkeypatch.setattr(session_mod.macos_keychain, "delete_password", refuse)
         monkeypatch.setattr(session_mod.subprocess, "run", not_logged_in)
 
         with pytest.raises(SessionError, match="failed validation"):
             manager.setup_session(ACCOUNT_NUM, share=False)
 
-        assert not session_dir.exists()
+        assert session_mod.read_session_credentials(session_dir) == other_login
+        assert (
+            seeded_switcher._session_profile_ahead(
+                ACCOUNT_NUM, ACCOUNT_EMAIL, ORG_UUID
+            )
+            is None
+        )
+        assert session_mod.is_session_stale(session_dir)
+
+        # Storing a new login for the slot invalidates the profile once more.
+        # A setup token has no expiresAt, so any login would read as newer.
+        data = seeded_switcher._get_sequence_data()
+        data["accounts"][ACCOUNT_NUM]["organizationUuid"] = ""
+        seeded_switcher._write_json(seeded_switcher.sequence_file, data)
+        caplog.set_level(logging.INFO, logger="claude-swap")
+        seeded_switcher.add_account_from_token("sk-ant-oat01-new", email=ACCOUNT_EMAIL)
+
+        assert "Invalidated session credentials" in caplog.text
+        assert session_mod.is_session_stale(session_dir)
+        assert "sk-ant-oat01-new" in seeded_switcher.read_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        assert (
+            seeded_switcher._session_profile_ahead(ACCOUNT_NUM, ACCOUNT_EMAIL, "")
+            is None
+        )
 
     def test_a_failed_persist_does_not_seed_the_profile_from_a_spent_grant(
         self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch
