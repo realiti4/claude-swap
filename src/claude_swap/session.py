@@ -551,6 +551,31 @@ def read_config_dir_credentials(
         return None
 
 
+def _holds_login(session_dir: Path) -> bool:
+    """Whether a profile holds a login that seeding it would overwrite.
+
+    A login whose tokens are both empty is not one: Claude Code empties them
+    when a refresh is refused. An unreadable Keychain item may hold one, and so
+    may a credentials file that cannot be read or is not JSON.
+    """
+    from claude_swap import oauth as _oauth
+
+    try:
+        creds = read_config_dir_credentials(str(session_dir), strict_keychain=True)
+        if creds is None:
+            # None is also the answer for a file that could not be read.
+            creds = (session_dir / ".credentials.json").read_text(encoding="utf-8")
+        if not creds.strip():
+            return False
+        json.loads(creds)
+    except FileNotFoundError:
+        return False
+    except (CredentialReadError, OSError, ValueError):
+        return True
+    data = _oauth.extract_oauth_data(creds)
+    return bool(data and (data.get("accessToken") or data.get("refreshToken")))
+
+
 def read_session_identity(session_dir: Path) -> tuple[str, str] | None:
     """Best-effort read of the account identity a session profile is logged in as.
 
@@ -1348,6 +1373,11 @@ class SessionManager:
             self._sync_sharing(session_dir, share, share_history)
             return session_dir, account_num, email
 
+        # A running session may still hold the backup's refresh token, so a
+        # launch that must leave its profile alone is refused before the POST.
+        self._refuse_to_reseed_under_a_session(
+            session_dir, account_num, email, org_uuid
+        )
         # One refresh so the profile starts with a fresh access token —
         # BEFORE the bootstrap lock (the gate takes the same non-reentrant
         # FileLock and POSTs over the network, which must never run under a
@@ -1504,29 +1534,10 @@ class SessionManager:
                 self._sync_sharing(session_dir, share, share_history)
                 return session_dir, account_num, email
 
-            # Seeding would overwrite another account's login a session is using.
-            # A record that cannot be read may be that session's.
-            if session_identity_drifted(session_dir, email, org_uuid):
-                live, unreadable = scan_live_sessions(session_dir)
-                if live:
-                    raise SessionError(
-                        f"Account-{account_num} ({email}): a Claude session signed "
-                        "in to another account runs in its session profile (PID "
-                        f"{', '.join(str(s.pid) for s in live)}), so nothing in the "
-                        "profile was changed. Exit it and run this again to sign "
-                        f"the profile in as Account-{account_num}. cswap does not "
-                        "copy the other account's login out: to store that account, "
-                        f"sign in to it with cswap login.{session_details(live)}"
-                    )
-                if unreadable:
-                    raise SessionError(
-                        f"Account-{account_num} ({email}): its session profile is "
-                        f"signed in to another account, and {unreadable} session "
-                        "record(s) in it could not be read, so whether a Claude "
-                        "session still runs there cannot be determined. Nothing in "
-                        f"the profile was changed. Inspect {session_dir / 'sessions'} "
-                        "and remove or repair them, then run this again."
-                    )
+            # A session may have started there since the check above.
+            self._refuse_to_reseed_under_a_session(
+                session_dir, account_num, email, org_uuid
+            )
             self._bootstrap(session_dir, account_num, email, org_uuid)
             self._sync_sharing(session_dir, share, share_history)
 
@@ -1564,6 +1575,54 @@ class SessionManager:
         # Lock released here, before any exec.
 
         return session_dir, account_num, email
+
+    def _refuse_to_reseed_under_a_session(
+        self, session_dir: Path, account_num: str, email: str, org_uuid: str
+    ) -> None:
+        """Raise when seeding would replace a login a session may be using.
+
+        That login is another account's, or the profile's own when the probe
+        did not confirm it. A session record that cannot be read may be a
+        running session's.
+        """
+        live, unreadable = scan_live_sessions(session_dir)
+        if not live and not unreadable:
+            return
+        drifted = session_identity_drifted(session_dir, email, org_uuid)
+        if not drifted and not _holds_login(session_dir):
+            return
+        unconfirmed = "could not be confirmed with `claude auth status`"
+        pids = ", ".join(str(s.pid) for s in live)
+        if not live:
+            state = (
+                "its session profile is signed in to another account"
+                if drifted
+                else f"the login in its session profile {unconfirmed}"
+            )
+            why = (
+                f"{state}, and {unreadable} session record(s) in it could not be "
+                "read, so whether a Claude session still runs there cannot be "
+                "determined. Nothing in the profile was changed. Inspect "
+                f"{session_dir / 'sessions'} and remove or repair them, then run "
+                "this again."
+            )
+        elif drifted:
+            why = (
+                "a Claude session signed in to another account runs in its "
+                f"session profile (PID {pids}), so nothing in the profile was "
+                "changed. Exit it and run this again to sign the profile in as "
+                f"Account-{account_num}. cswap does not copy the other account's "
+                "login out: to store that account, sign in to it with cswap "
+                f"login.{session_details(live)}"
+            )
+        else:
+            why = (
+                f"a Claude session runs in its session profile (PID {pids}), and "
+                f"its login {unconfirmed}, so nothing in the profile was changed. "
+                "Run this again. Close that instance first if this repeats."
+                f"{session_details(live)}"
+            )
+        raise SessionError(f"Account-{account_num} ({email}): {why}")
 
     def _profile_matches_backup(
         self, session_dir: Path, account_num: str, email: str
