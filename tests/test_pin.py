@@ -1389,9 +1389,8 @@ NEW = login("c", 2, stamp="c")
 def lookups(monkeypatch):
     """The profile endpoint, counted; the usage endpoint accepts every token."""
     reading = {"five_hour": {"pct": 1.0}, "seven_day": {"pct": 1.0}}
-    monkeypatch.setattr(
-        oauth, "try_fetch_usage_for_account",
-        Mock(return_value=oauth.UsageOutcome(reading)))
+    monkeypatch.setattr(oauth, "try_fetch_usage_for_account",
+                        Mock(return_value=oauth.UsageOutcome(reading)))
     asked = Mock(side_effect=profile_of)
     monkeypatch.setattr(LOOKUP, asked)
     return asked
@@ -1421,9 +1420,8 @@ def strike(machine: Machine, who: str, stored: str = "") -> None:
 
 def tick(machine: Machine, **options) -> list:
     events: list = []
-    AutoSwitchEngine(
-        machine.s, settings.AutoSwitchSettings(), events.append, **options
-    ).tick()
+    AutoSwitchEngine(machine.s, settings.AutoSwitchSettings(), events.append,
+                     **options).tick()
     return events
 
 
@@ -1433,9 +1431,8 @@ def usage_pass(machine: Machine) -> dict:
 
 # "d" is an account with no slot.
 @pytest.mark.parametrize("check", [tick, usage_pass], ids=["tick", "usage-pass"])
-@pytest.mark.parametrize(
-    "config, pinned", [("b", True), ("d", False)],
-    ids=["pinned", "unmanaged-name"])
+@pytest.mark.parametrize("config, pinned", [("b", True), ("d", False)],
+                         ids=["pinned", "unmanaged-name"])
 def test_a_login_no_slot_is_active_for_is_saved_in_its_accounts_slot(
     temp_home, lookups, config, pinned, check
 ):
@@ -1640,8 +1637,7 @@ def once(change):
 
 
 def at_the_lock_after_the_answer(monkeypatch, machine, lookups, change) -> None:
-    """``change`` lands after the server's answer, before the account list is
-    next locked."""
+    """``change`` lands after the answer, at the account list's next lock."""
     change = once(change)
     enter = FileLock.__enter__
 
@@ -1724,14 +1720,18 @@ def test_what_lands_in_the_slot_before_the_lock_is_kept(
     temp_home, lookups, monkeypatch, kept, generation
 ):
     machine = signed_in("d")
+    seed = machine.s._session_dir("3", "c@example.com") / ".credentials.json"
     change = lambda: machine.store("c", kept)
     if kept == login("c"):  # marked; generation 0 is older than the stored login
         strike(machine, "c")
         change = lambda: session_login(machine, generation)
-        if not generation:  # and on macOS its Keychain item cannot be read
-            locked = session_mod.macos_keychain.KeychainError("locked")
-            monkeypatch.setattr(
-                session_mod.macos_keychain, "get_password", Mock(side_effect=locked))
+        if not generation:  # and on macOS the profile's Keychain item is locked
+            keychain = session_mod.macos_keychain
+            item = session_mod.keychain_service_name(seed.parent)
+            read = keychain.get_password
+            locked = Mock(side_effect=keychain.KeychainError("locked"))
+            monkeypatch.setattr(keychain, "get_password", lambda name, account: (
+                locked if name == item else read)(name, account))
             monkeypatch.setattr(
                 session_mod.Platform, "detect", lambda: session_mod.Platform.MACOS)
     at_the_lock_after_the_answer(monkeypatch, machine, lookups, change)
@@ -1739,7 +1739,6 @@ def test_what_lands_in_the_slot_before_the_lock_is_kept(
     usage_pass(machine)
 
     assert machine.s._read_account_credentials("3", "c@example.com") == kept
-    seed = machine.s._session_dir("3", "c@example.com") / ".credentials.json"
     assert seed.exists() == (kept == login("c"))
     assert not session_mod.is_session_stale(seed.parent)
 
