@@ -32,6 +32,12 @@ a 429 that keeps the active account's usage from being refreshed, the engine
 instead leaves only for an account it has just measured with room to spare
 (``_active_reading_blind``).
 
+An account chosen by hand is kept. A change of the active account that this
+engine did not make was made by someone else, so below that account's lines no
+opportunistic move (``consume-first``, ``priority``) leaves it until it has
+reached one of them (``_held_by_hand``). Moves the engine has to make are never
+held.
+
 Cooldown and quarantine persist in ``<backup_root>/autoswitch_state.json``
 (so cron-driven ``cswap auto --once`` ticks behave across processes), mutated
 read-modify-write under a dedicated file lock.
@@ -69,6 +75,7 @@ from claude_swap.settings import (
     log_unrecognized_keys,
     parse_model_names,
 )
+from claude_swap.subscription import identity_key
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.usage_store import (
     STALE_OK_S,
@@ -866,6 +873,10 @@ class AutoSwitchEngine:
         # a refusal.
         self._refused_fp: str | None = None
         self._set_aside_fp: str | None = None
+        # Dry-run never writes the state file: its own copy of the
+        # ``activeSeen`` record, and the stored one that copy started from.
+        self._dry_seen: object = None
+        self._dry_seen_from: object = None
         # Both set per tick: a known-reset sleep target, and whether a BLOCKED
         # outcome is static enough (truly exhausted / no candidates) to wait
         # longer than the normal interval.
@@ -1549,6 +1560,10 @@ class AutoSwitchEngine:
             "email": "",
         }
 
+        # Before anything below can return: a check that misses a change of
+        # the active account cannot tell later who made it.
+        held = self._held_by_hand(state, current)
+
         # One resolution per tick, threaded down as a parameter from here on.
         # Every gate below reads `thresholds[...]`; the map is total, so an
         # account absent from it (never sequenced, just removed) reads the
@@ -1661,12 +1676,27 @@ class AutoSwitchEngine:
                         )
                     )
                     return TickOutcome.NO_ACTION
+                if held:
+                    line = _below_line_detail(
+                        active_binding, active_headroom, thresholds[current]
+                    )
+                    self._emit(
+                        NoSwitchEvent(
+                            reason="manual-hold",
+                            detail=f"switched to by hand, kept until its line: {line}",
+                        )
+                    )
+                    return TickOutcome.NO_ACTION
                 # consume-first: below the threshold we still proactively move to
                 # whichever account's weekly window resets soonest, to burn the
                 # most-perishable quota first. Candidate selection decides whether
                 # a sooner-resetting account with room actually exists.
                 trigger = "priority" if priority_mode else "consume-first"
             else:
+                if held:
+                    # For good: the reset of the window that reached its line
+                    # does not bring the hold back.
+                    self._record_seen(current, held=False)
                 # Exhaustion is physical: at-limit reads the raw headroom.
                 trigger = "at-limit" if active_headroom <= 0 else "proactive"
         else:
@@ -3264,6 +3294,9 @@ class AutoSwitchEngine:
             # nulls then runs the wrong legs. Record it directly so the
             # reader never has to guess.
             state["leftTrigger"] = trigger
+            # Seen already, so the next check does not take it for a switch
+            # made by hand.
+            state["activeSeen"] = self._seen_record(number, held=False)
             atomic_write_json(self.state_path, state)
 
         self._emit(
@@ -3275,6 +3308,54 @@ class AutoSwitchEngine:
             )
         )
         return TickOutcome.SWITCHED
+
+    # -- switches made by hand ------------------------------------------------
+
+    def _seen_record(self, number: str, *, held: bool) -> dict:
+        """The state file's ``activeSeen``: the account last seen active, and
+        whether it is held. By account, as ``swap`` and ``move`` renumber
+        slots without switching."""
+        identity = self.switcher.account_identity(number)
+        return {
+            "account": identity_key(identity["email"], identity["organizationUuid"]),
+            "held": held,
+        }
+
+    def _held_by_hand(self, state: dict, current: str) -> bool:
+        """Whether the active account was chosen by hand and has not reached
+        its line since. Records it as seen.
+
+        Every check records the active account and so does the engine's own
+        switch, so a different one here was made active by someone else: by
+        ``cswap switch``, the TUI, the menu bar or a ``/login``, also while no
+        engine ran. With no record yet there is nothing to compare with, and
+        the account is not held.
+        """
+        stored = state.get("activeSeen")
+        if self.dry_run:
+            # The stored record wins once it changes: another engine is live
+            # and knows which switches were its own.
+            if stored != self._dry_seen_from:
+                self._dry_seen = self._dry_seen_from = stored
+            stored = self._dry_seen
+        seen = self._seen_record(current, held=False)
+        if isinstance(stored, dict):
+            if stored.get("account") == seen["account"]:
+                return stored.get("held") is True
+            seen["held"] = True
+        self._record_seen(current, held=seen["held"])
+        return seen["held"]
+
+    def _record_seen(self, current: str, *, held: bool) -> None:
+        record = self._seen_record(current, held=held)
+        if self.dry_run:
+            self._dry_seen = record
+            return
+        try:
+            self._mutate_state(lambda state: state.update(activeSeen=record))
+        except (OSError, LockError) as exc:
+            # Only the record is lost; the next check tries again.
+            _logger.warning("Could not record the active account: %s", exc)
 
     # -- helpers --------------------------------------------------------------
 
