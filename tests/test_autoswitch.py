@@ -3807,6 +3807,59 @@ class TestRunLoop:
         )
 
 
+class TestSwitchMadeDuringATick:
+    """The usage reads and the refresh take seconds, and the decision is about
+    the account that was active before them."""
+
+    @pytest.mark.parametrize("by_hand", ["switch", "logout"])
+    @pytest.mark.parametrize(
+        "during, active_pct",
+        [
+            ("_freshen_target", 95),
+            ("_freshen_target", 100),
+            # Inside our own `switch_to`, before it takes the switch lock.
+            ("_prefetch_live_identity", 95),
+        ],
+        ids=["proactive", "at-limit", "inside-the-switch"],
+    )
+    def test_it_is_not_undone(self, harness, during, active_pct, by_hand):
+        login = harness.temp_home / ".claude" / ".credentials.json"
+
+        def log_out():
+            login.unlink()
+            (harness.temp_home / ".claude.json").write_text("{}")
+
+        pending = [
+            log_out if by_hand == "logout"
+            else lambda: harness.switcher.switch_to("3", json_output=True)
+        ]
+        owner = harness.engine if during == "_freshen_target" else harness.switcher
+        real = getattr(owner, during)
+
+        def then_by_hand(*args):
+            result = real(*args)
+            if pending:
+                # Popped first: a switch made by hand passes here too.
+                pending.pop()()
+            return result
+
+        with patch.object(owner, during, side_effect=then_by_hand):
+            outcome = harness.tick_with_usage(
+                {"1": _usage(active_pct), "2": _usage(5), "3": _usage(50)}
+            )
+
+        assert outcome is TickOutcome.NO_ACTION
+        if by_hand == "logout":
+            assert not login.exists()
+            assert not harness.switcher.has_live_login()
+        else:
+            assert harness.active_number() == 3
+        assert [
+            e.reason for e in harness.events if isinstance(e, NoSwitchEvent)
+        ] == ["active-changed"]
+        assert "lastSwitchAt" not in harness.state()
+
+
 class TestStoppedEngineDoesNotAct:
     """``stop()`` leaves a tick in progress running, and the caller may have
     started the next engine already."""

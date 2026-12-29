@@ -53,7 +53,12 @@ from pathlib import Path
 from typing import ClassVar
 
 from claude_swap import oauth, poll_policy
-from claude_swap.exceptions import ClaudeSwitchError, LockError, TargetSlotError
+from claude_swap.exceptions import (
+    ActiveAccountChangedError,
+    ClaudeSwitchError,
+    LockError,
+    TargetSlotError,
+)
 from claude_swap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
 from claude_swap.lines import BindingWindow, binding_window, line_room, window_line
 from claude_swap.locking import FileLock
@@ -2097,7 +2102,7 @@ class AutoSwitchEngine:
             if self.dry_run:
                 # Dry-run stops at the decision: no token refresh, no
                 # quarantine writes — freshening is a mutation.
-                return self._perform(num, email, trigger, left_snapshot)
+                return self._perform(num, email, trigger, left_snapshot, current)
             status = self._freshen_target(num, email)
             if self._stop.is_set():
                 # Before the status branches: the last candidate has no next
@@ -2143,7 +2148,7 @@ class AutoSwitchEngine:
             if status in ("skip-live-session", "skip-live-login"):
                 continue
             try:
-                return self._perform(num, email, trigger, left_snapshot)
+                return self._perform(num, email, trigger, left_snapshot, current)
             except TargetSlotError as exc:
                 self._emit(
                     ErrorEvent(
@@ -3126,6 +3131,7 @@ class AutoSwitchEngine:
         email: str,
         trigger: str,
         left: tuple[float | None, float],
+        decided_for: str,
     ) -> TickOutcome:
         if self.dry_run:
             current = self.switcher.current_account_number()
@@ -3177,7 +3183,17 @@ class AutoSwitchEngine:
             # switch between it and ours.
             if self._stop.is_set():
                 raise _EngineStopped()
-            result = self.switcher.switch_to(number, json_output=True)
+            # The decision is about `decided_for`. A switch or login made
+            # while this check ran stands.
+            try:
+                result = self.switcher.switch_to(
+                    number, json_output=True, expected_active=decided_for
+                )
+            except ActiveAccountChangedError as exc:
+                self._emit(
+                    NoSwitchEvent(reason="active-changed", detail=str(exc))
+                )
+                return TickOutcome.NO_ACTION
             if not result or not result.get("switched"):
                 self._emit(
                     NoSwitchEvent(

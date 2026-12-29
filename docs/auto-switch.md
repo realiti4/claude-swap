@@ -68,7 +68,7 @@ An account that cannot be switched to because its stored config is damaged, or i
 
 ## Running alongside Claude Code
 
-Runs safely alongside Claude Code: switches take the same credential locks Claude Code uses, so a swap never collides with a token refresh.
+Runs safely alongside Claude Code: switches take the same credential locks Claude Code uses, so a swap never collides with a token refresh. If you switch or log in to another account while a check is running, that stands: the check does not switch, and reports `active-changed` (or `already-active` if you chose the account it had picked).
 
 Recent Claude Code versions tie an open session to the account that started it. When the login changes under a session, Claude Code can stop it with "This session belongs to another account" until you answer, and background agents running in it can be ended rather than left waiting. So by default an open session does not carry on unattended across an automatic switch. Sessions started after the switch are not affected.
 
