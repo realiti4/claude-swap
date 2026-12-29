@@ -22,6 +22,7 @@ from claude_swap.exceptions import (
     ClaudeCodeLockTimeout,
     ClaudeSwitchError,
     CredentialReadError,
+    SessionError,
 )
 from claude_swap.locking import FileLock
 from claude_swap.paths import get_credentials_path
@@ -1577,11 +1578,11 @@ def test_a_dry_run_or_a_command_that_reads_no_usage_saves_no_login(
     lookups.assert_not_called()
 
 
-def session_login(machine: Machine) -> None:
-    """A newer login in the ``cswap run`` session of C's slot."""
+def session_login(machine: Machine, generation: int = 5) -> None:
+    """A login in the ``cswap run`` session of C's slot."""
     folder = machine.s._session_dir("3", "c@example.com")
     folder.mkdir(parents=True)
-    (folder / ".credentials.json").write_text(login("c", 5, stamp="c"))
+    (folder / ".credentials.json").write_text(login("c", generation, stamp="c"))
     (folder / ".claude.json").write_text(
         json.dumps({"oauthAccount": identity("c")}))
 
@@ -1628,22 +1629,14 @@ def add_fourth(machine: Machine, email: str, uuid: str) -> None:
 
 
 def logins_by_organisation(machine: Machine) -> dict:
-    rows = machine.s._get_sequence_data()["accounts"]
-    return {
-        row["organizationUuid"]: machine.backup(num)["refreshToken"]
-        for num, row in rows.items()
-    }
+    rows, backups, _ = machine.stored()
+    return {rows[n]["organizationUuid"]: b["refreshToken"] for n, b in backups.items()}
 
 
 def once(change):
     """``change``, made at the first call only."""
     pending = [change]
-
-    def run():
-        if pending:
-            pending.pop()()
-
-    return run
+    return lambda: pending and pending.pop()()
 
 
 def at_the_lock_after_the_answer(monkeypatch, machine, lookups, change) -> None:
@@ -1669,12 +1662,9 @@ def test_a_swap_while_the_account_id_is_recorded_crosses_no_logins(
     set_slot(machine, uuid="")
     swap = once(lambda: machine.s.swap_accounts("3", "4"))
     record = machine.s.backfill_account_uuid
-
-    def swap_first(*args, **kwargs):
-        swap()
-        record(*args, **kwargs)
-
-    monkeypatch.setattr(machine.s, "backfill_account_uuid", swap_first)
+    monkeypatch.setattr(
+        machine.s, "backfill_account_uuid",
+        lambda *args, **kwargs: (swap(), record(*args, **kwargs)))
 
     usage_pass(machine)
 
@@ -1727,23 +1717,31 @@ def test_a_login_not_named_by_organisation_on_both_sides_is_not_saved(
 SETUP_TOKEN = json.dumps({"claudeAiOauth": {"accessToken": "at-c-setup"}})
 
 
-@pytest.mark.parametrize(
-    "kept", [API_KEY, SETUP_TOKEN, login("c")],
-    ids=["api-key", "setup-token", "session-login"])
+@pytest.mark.parametrize("kept, generation", [
+    (API_KEY, 0), (SETUP_TOKEN, 0), (login("c"), 5), (login("c"), 0),
+], ids=["api-key", "setup-token", "session-login", "session-unreadable"])
 def test_what_lands_in_the_slot_before_the_lock_is_kept(
-    temp_home, lookups, monkeypatch, kept
+    temp_home, lookups, monkeypatch, kept, generation
 ):
     machine = signed_in("d")
-    if kept == login("c"):  # marked, its session holding a newer login
+    change = lambda: machine.store("c", kept)
+    if kept == login("c"):  # marked; generation 0 is older than the stored login
         strike(machine, "c")
-        change = lambda: session_login(machine)
-    else:
-        change = lambda: machine.store("c", kept)
+        change = lambda: session_login(machine, generation)
+        if not generation:  # and on macOS its Keychain item cannot be read
+            locked = session_mod.macos_keychain.KeychainError("locked")
+            monkeypatch.setattr(
+                session_mod.macos_keychain, "get_password", Mock(side_effect=locked))
+            monkeypatch.setattr(
+                session_mod.Platform, "detect", lambda: session_mod.Platform.MACOS)
     at_the_lock_after_the_answer(monkeypatch, machine, lookups, change)
 
     usage_pass(machine)
 
     assert machine.s._read_account_credentials("3", "c@example.com") == kept
+    seed = machine.s._session_dir("3", "c@example.com") / ".credentials.json"
+    assert seed.exists() == (kept == login("c"))
+    assert not session_mod.is_session_stale(seed.parent)
 
 
 def test_a_failing_lookup_is_not_repeated_on_every_pass(temp_home, lookups):
@@ -1761,20 +1759,22 @@ def test_a_failing_lookup_is_not_repeated_on_every_pass(temp_home, lookups):
     assert machine.holders(NEW) == "3"
 
 
-@pytest.mark.parametrize("why", ["busy", "unreadable", "replaced", "unread"])
+@pytest.mark.parametrize("why", ["busy", "unreadable", "lost", "replaced", "unread"])
 def test_the_tick_takes_no_slot_for_a_login_it_could_not_save(
     temp_home, lookups, monkeypatch, caplog, why
 ):
     machine = signed_in("d")
     before = machine.stored()[1]
     if why == "busy":
-        monkeypatch.setattr(
-            "claude_swap.switcher.claude_credentials_lock",
-            Mock(side_effect=ClaudeCodeLockTimeout("held")))
+        monkeypatch.setattr("claude_swap.switcher.claude_credentials_lock", Mock(
+            side_effect=ClaudeCodeLockTimeout("held")))
     elif why == "unreadable":
-        monkeypatch.setattr(
-            machine.s, "_backup_is_ahead",
-            Mock(side_effect=CredentialReadError("locked")))
+        monkeypatch.setattr(machine.s, "_backup_is_ahead", Mock(
+            side_effect=CredentialReadError("locked")))
+    elif why == "lost":  # the stored login cannot be read for the session check
+        strike(machine, "c")
+        monkeypatch.setattr(machine.s, "_session_profile_ahead", Mock(
+            side_effect=SessionError("locked")))
     elif why == "unread":  # the read under the locks fails
         monkeypatch.setattr(machine.s, "_read_credentials", lambda: None)
     else:

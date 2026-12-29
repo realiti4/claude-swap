@@ -7500,7 +7500,8 @@ class ClaudeAccountSwitcher:
         organisation ``profile`` names, asking nothing.
 
         Returns the slot that holds the login afterwards, else None. Raises
-        :class:`LockError` while a lock is held elsewhere.
+        :class:`LockError` while a lock is held elsewhere and
+        :class:`CredentialReadError` while a login to compare cannot be read.
         """
         uuid, org = profile["uuid"], profile.get("organizationUuid")
         if not org:
@@ -7539,7 +7540,10 @@ class ClaudeAccountSwitcher:
             # A refused stored login orders nothing, so a newer one in the
             # slot's session would be dropped for a copy that may be spent.
             if self._slot_token_dead(num, email):
-                session = self._session_profile_ahead(num, email, org)
+                try:
+                    session = self._session_profile_ahead(num, email, org, strict=True)
+                except SessionError as e:  # the stored login cannot be read
+                    raise CredentialReadError(str(e)) from e
                 entry = self._usage_store.entries({num: (email, org)})[num]
                 if session and not entry.token_dead(
                     stored_fp=oauth.credential_fingerprint(session)
