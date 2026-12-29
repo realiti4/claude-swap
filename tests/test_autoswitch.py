@@ -10538,15 +10538,22 @@ class TestReturnAfterLogin:
         assert not h.state()
         assert h.switcher.current_account_number() == "2"
 
-    def test_a_dry_run_that_goes_on_does_not_go_back_later(self, temp_home):
+    @pytest.mark.parametrize("why", ["at-line", "session"])
+    def test_a_dry_run_that_goes_on_does_not_go_back_later(self, temp_home, why):
         h = self._harness(temp_home)
         h.engine.stop()
         h.engine = h._make_engine(dry_run=True)
         h.tick_with_usage(self._fleet(h))
         self._login(h, 2)
         before = h.switcher.sequence_file.read_text()
+        first = (95, 50, 50) if why == "at-line" else (50, 50, 50)
 
-        h.tick_with_usage(self._fleet(h, pcts=(95, 50, 50)))
+        # A dry run freshens nothing, which is where a session is seen else.
+        with patch.object(
+            h.engine, "_session_blocks_switch",
+            lambda num, email: why == "session" and num == "1",
+        ):
+            h.tick_with_usage(self._fleet(h, pcts=first))
         h.tick_with_usage(self._fleet(h))
 
         assert not self._returns(h)

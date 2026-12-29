@@ -43,7 +43,7 @@ A `/login` in Claude Code as another managed account moves your work to that acc
 
 A `/login` is told from a switch by the account cswap records as active: `cswap switch` and `cswap add` write it and a `/login` does not. A `/login` is therefore undone only if that record and the live login agreed at an earlier check of the running auto-switch. One made before auto-switch started stays, so `cswap auto --once` never goes back.
 
-It does not go back, and carries on from the account you signed in to, when the former account is at one of its switch lines, is disabled, has a login that ended or is refused, cannot be read or switched to, is an API-key account, or is used by a `cswap run` session. A `/login` with an API key stays too. To keep the new account on purpose, run `cswap switch N` or `cswap add` before the next check.
+It does not go back, and carries on from the account you signed in to, when the former account is at one of its switch lines, is disabled, has a login that ended, is refused or cannot be refreshed just then, has usage that cannot be read, cannot be switched to, is an API-key account, or is used by a `cswap run` session. A `/login` with an API key stays too. To keep the new account on purpose, run `cswap switch N` or `cswap add` before the next check.
 
 It goes back only once the new login is saved in its account's slot, which the next reading of that account's usage does, usually within a few minutes. Until then, and while that account is below its lines, the check reports `login-not-saved` and moves nowhere. `cswap add` saves the login at once and keeps the new account.
 
