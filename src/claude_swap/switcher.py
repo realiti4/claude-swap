@@ -1573,10 +1573,12 @@ class ClaudeAccountSwitcher:
         (email, org) and are unaffected. Usage-cache rows key on the slot
         number but carry the account identity, so a swapped row fails the
         identity check and self-heals on the next poll. Auto-switch
-        quarantine entries also key on the slot number and are not moved,
-        but self-heal on the next pass: the stale entry fails its
-        email/fingerprint check and is released, and a dead account under
-        its new number is re-caught by freshen-before-activate.
+        quarantine entries also key on the slot number and are not moved here:
+        the engine's next pass carries each bar to the slot its account moved
+        to. It releases a bar when no slot, or more than one, can be named as
+        its account's (a dead account is then caught again by
+        freshen-before-activate), or when the stored login has been replaced
+        (for an identity conflict, by one of the slot's own account).
 
         The whole resolve-validate-mutate span runs under the account lock
         (like switch and the usage-refresh persist). The ``sequence.json``
