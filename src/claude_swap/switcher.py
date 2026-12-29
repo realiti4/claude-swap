@@ -2913,6 +2913,37 @@ class ClaudeAccountSwitcher:
         data = self._get_sequence_data() or {}
         return data.get("accounts", {}).get(str(account_num), {}).get("email", "")
 
+    def recorded_account_number(self) -> str | None:
+        """Slot recorded as active. A switch, ``add``, ``swap`` and ``move``
+        write it, a `/login` in Claude Code does not."""
+        active = (self._get_sequence_data() or {}).get("activeAccountNumber")
+        return None if active is None else str(active)
+
+    def slot_holds_live_login(self, account_num: str) -> bool:
+        """Whether the slot's stored login is the live one; False also when
+        that cannot be told, and always for an API key."""
+        return self._live_login_holds(self._read_account_credentials(
+            account_num, self.account_email(account_num)
+        )) is True
+
+    def record_live_account(self, account_num: str, previous: str | None) -> None:
+        """Record ``account_num`` as active, for a login no switch wrote.
+
+        Nothing is written when the record is no longer ``previous`` or the
+        live login is no longer that slot's. Local reads and one write, under
+        cswap's own lock only.
+        """
+        with FileLock(self.lock_file):
+            data = self._get_sequence_data() or {}
+            if (
+                self.recorded_account_number() != previous
+                or self.current_account_number() != account_num
+            ):
+                return
+            data["activeAccountNumber"] = int(account_num)
+            data["lastUpdated"] = get_timestamp()
+            self._write_json(self.sequence_file, data)
+
     def current_account_number(self) -> str | None:
         """Slot of the live login; ``None`` when there is none or it's unmanaged.
 
@@ -9745,6 +9776,11 @@ class ClaudeAccountSwitcher:
                         target_account, email
                     )
                 if cur_slot == target_account and action != "reconcile":
+                    # Asking for the live account is a choice too: a `/login`
+                    # as it must not read as one to undo.
+                    recorded_now = self.recorded_account_number()
+                    if recorded_now != target_account:
+                        self.record_live_account(target_account, recorded_now)
                     ref = account_ref(int(target_account), email)
                     if not json_output:
                         print(

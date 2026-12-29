@@ -37,6 +37,16 @@ To hold an account out of rotation yourself — a work account you don't want to
 
 Automatic selection also skips an account whose stored login has passed the end date recorded with it, until you sign in again with `cswap login <num>`; the account you are on is not dropped for this.
 
+## Going back after a `/login`
+
+A `/login` in Claude Code as another managed account moves your work to that account, and auto-switch carries on from there. If you use `/login` to renew a login, `cswap config set autoswitch.returnAfterLogin true` changes that (it is off by default): at its next check auto-switch goes back to the account it was using, under every strategy and without waiting for the cooldown. The switch is shown as `login-renewed`. Until it goes back, running sessions work on the account you signed in to.
+
+A `/login` is told from a switch by the account cswap records as active: `cswap switch` and `cswap add` write it and a `/login` does not. A `/login` is therefore undone only if that record and the live login agreed at an earlier check of the running auto-switch. One made before auto-switch started stays, so `cswap auto --once` never goes back.
+
+It does not go back, and carries on from the account you signed in to, when the former account is at one of its switch lines, is disabled, has a login that ended or is refused, cannot be read or switched to, is an API-key account, or is used by a `cswap run` session. A `/login` with an API key stays too. To keep the new account on purpose, run `cswap switch N` or `cswap add` before the next check.
+
+It goes back only once the new login is saved in its account's slot, which the next reading of that account's usage does, usually within a few minutes. Until then, and while that account is below its lines, the check reports `login-not-saved` and moves nowhere. `cswap add` saves the login at once and keeps the new account.
+
 ## Per-model limits
 
 By default only the account-wide 5h/7d windows drive switching. If you work on one model and hit its **weekly per-model limit** first (e.g. Fable), add `--model Fable` (or `cswap config set autoswitch.model Fable`) to fold that model's window into the decision, so it switches off an account whose model quota is spent even while its 5h/7d windows still have room.
