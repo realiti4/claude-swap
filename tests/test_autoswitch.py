@@ -12,7 +12,7 @@ import threading
 import time
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -41,7 +41,12 @@ from claude_swap.json_output import (
 )
 from claude_swap.locking import FileLock
 from claude_swap.menubar import should_surface_engine_error
-from claude_swap.usage_store import BACKOFF_CAP_S, FetchRecord, UsageEntry
+from claude_swap.usage_store import (
+    BACKOFF_CAP_S,
+    FetchRecord,
+    UsageEntry,
+    UsageStore,
+)
 from claude_swap.models import Platform
 from claude_swap.process_detection import ClaudeSession
 from claude_swap.settings import AutoSwitchSettings, settings_path
@@ -3805,6 +3810,69 @@ class TestRunLoop:
             harness.engine._next_delay(TickOutcome.BLOCKED)
             == poll_policy.EXHAUSTED_INTERVAL_S
         )
+
+
+class TestSleepEndsOnAFullReading:
+    """Another process (``cswap import-usage``) stores a reading during the
+    sleep between two ticks."""
+
+    @pytest.mark.usefixtures("no_usage_fetch")
+    @pytest.mark.parametrize(
+        ("peers", "at_start", "stored", "slept", "lands_on"),
+        [
+            (5, 50, [100], 5.0, 2),
+            # Nowhere to go: the tick before the sleep decided on this.
+            (100, 100, [100], 28.0, 1),
+            (100, 100, [50, 100], 10.0, 1),
+        ],
+        ids=["turned-full", "already-full", "freed-then-full"],
+    )
+    def test_the_sleep(
+        self, harness, monkeypatch, peers, at_start, stored, slept, lands_on
+    ):
+        engine = harness.engine
+        other = UsageStore(harness.switcher.backup_dir / "cache", clock=harness.clock)
+
+        def store(num, email, pct):
+            harness.clock.advance(1)  # only a newer reading is adopted
+            other.adopt({num: (_usage(pct), 0.0)}, {num: (email, "")})
+            # A coarse filesystem can give two writes the same mtime.
+            stamp = int(harness.clock() * 1e9)
+            os.utime(other.path, ns=(stamp, stamp))
+
+        store("1", "a@example.com", at_start)
+        store("2", "b@example.com", peers)
+        store("3", "c@example.com", peers)
+        pending = iter(stored)
+        waits: list[float] = []
+        ticks = []  # (seconds slept, store reads) before each tick
+        real_tick = engine.tick
+        read = Mock(wraps=engine._full_active)
+
+        def wait(timeout=None):
+            if engine._wake.is_set():  # `Event.wait` does not sleep then
+                return True
+            waits.append(timeout)
+            if (pct := next(pending, None)) is not None:
+                store("1", "a@example.com", pct)
+            return False
+
+        def tick():
+            ticks.append((sum(waits), read.call_count))
+            outcome = real_tick()
+            if len(ticks) == 2:
+                engine.stop()
+            return outcome
+
+        monkeypatch.setattr(engine, "tick", tick)
+        monkeypatch.setattr(engine, "_next_delay", lambda outcome: 28.0)
+        monkeypatch.setattr(engine, "_full_active", read)
+        monkeypatch.setattr(engine._wake, "wait", wait)
+
+        assert engine.run_loop() == 0
+        # One read as the sleep starts and one per write, not one per look.
+        assert ticks == [(0, 0), (slept, 1 + len(stored))]
+        assert harness.active_number() == lands_on
 
 
 class TestStoppedEngineDoesNotAct:
@@ -9680,14 +9748,14 @@ class TestAnEndedLoopDropsTheLock:
         def broken_delay(outcome):
             raise RuntimeError("bad reading")
 
-        def wait(timeout=None):
-            waits.append(timeout)
+        def sleep(delay):
+            waits.append(delay)
             if len(waits) == 2:
                 engine.stop()
 
         monkeypatch.setattr(engine, "tick", tick)
         monkeypatch.setattr(engine, "_next_delay", broken_delay)
-        monkeypatch.setattr(engine._wake, "wait", wait)
+        monkeypatch.setattr(engine, "_sleep", sleep)
 
         assert engine.run_loop() == 0
         # LIVE on both ticks, and a second engine still finds the lock taken.
