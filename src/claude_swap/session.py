@@ -904,6 +904,19 @@ class SessionManager:
             and self._default_login_signed_out()
         )
         if signed_out:
+            # Claude Code reads a blanked Keychain item before the file, which
+            # may still hold this slot's login: write it there and ask again.
+            os.environ.pop("CLAUDE_CONFIG_DIR", None)
+            try:
+                self.switcher._reseat_keychain_item(
+                    account_num, email, org_uuid,
+                    self.switcher._read_active_credentials().value,
+                )
+            finally:
+                if config_dir_preset is not None:
+                    os.environ["CLAUDE_CONFIG_DIR"] = config_dir_preset
+            signed_out = self._default_login_signed_out()
+        if signed_out:
             print(
                 dimmed(
                     f"Account-{account_num} ({email}) is the default login, "

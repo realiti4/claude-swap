@@ -7497,13 +7497,13 @@ class ClaudeAccountSwitcher:
         )
 
     def _reseat_keychain_item(
-        self, account_num: str, email: str, org_uuid: str, accepted: str
+        self, account_num: str, email: str, org_uuid: str, login: str
     ) -> None:
-        """Give Claude Code the login the usage endpoint just accepted, where
-        only ``.credentials.json`` holds it: Claude Code reads the Keychain
-        item first, and stays logged out on a blanked one. Never raises.
+        """Give Claude Code ``login`` where only ``.credentials.json`` holds it
+        and it is the slot's stored one: Claude Code reads the Keychain item
+        first, and stays logged out on a blanked one. Never raises.
         """
-        fingerprint = oauth.credential_fingerprint(accepted)
+        fingerprint = oauth.credential_fingerprint(login)
         # shortcut: one write that worked per login in a process, so an item
         # Claude Code blanks again is not rewritten on every pass. It then
         # stays as it is until another login or a restart.
@@ -7527,7 +7527,7 @@ class ClaudeAccountSwitcher:
                 if not (
                     seen.item_behind
                     and oauth.extract_oauth_data(seen.value)
-                    == oauth.extract_oauth_data(accepted)
+                    == oauth.extract_oauth_data(login)
                     and self._live_login_is_slots(
                         seen.value, account_num, email, org_uuid
                     )
