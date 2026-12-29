@@ -2972,6 +2972,17 @@ class ClaudeAccountSwitcher:
         with FileLock(self.lock_file):
             self._write_account_credentials(account_num, email, credentials)
 
+    def account_organizations(self) -> dict[str, str]:
+        """Read all slot organizations from a single sequence snapshot."""
+        data = self._get_sequence_data() or {}
+        return {
+            str(num): org.strip()
+            for num, slot in data.get("accounts", {}).items()
+            if isinstance(slot, dict)
+            and isinstance(org := slot.get("organizationUuid"), str)
+            and org.strip()
+        }
+
     def account_identity(self, account_num: str) -> dict:
         """Stored identity for a slot: ``{"email", "organizationUuid", "uuid"}``."""
         data = self._get_sequence_data() or {}

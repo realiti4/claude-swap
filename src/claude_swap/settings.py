@@ -43,7 +43,7 @@ SETTINGS_FILENAME = "settings.json"
 LOCAL_SETTINGS_FILENAME = "settings.local.json"
 CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
 AUTOSWITCH_STRATEGIES = (
-    "best", "weekly-first", "consume-first", "priority-consume-first",
+    "best", "org-first", "weekly-first", "consume-first", "priority-consume-first",
 )
 
 _logger = logging.getLogger("claude-swap")
