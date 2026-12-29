@@ -1293,11 +1293,8 @@ class AutoSwitchEngine:
         status = self._freshen_target(number, email)
         stopped = self._stop.is_set()
         if status == "identity-conflict":
-            # The slot's credential is alive but belongs to a different
-            # account — switching onto it would silently run the wrong
-            # account. Quarantine (auto-released once the slot holds its own
-            # account's login again). Also when stopped: only this refresh
-            # can tell, and the saved token would pass the next engine's check.
+            # Alive, but another account's. Recorded also when stopped: only
+            # this refresh can tell.
             self._quarantine(
                 number, email, "identity-conflict",
                 self._refused_fp, self._set_aside_fp,
@@ -1305,8 +1302,6 @@ class AutoSwitchEngine:
         elif status == "invalid_grant" and not stopped:
             self._quarantine(number, email, "invalid_grant", self._refused_fp)
         if stopped:
-            # Before the caller reads the status: the last candidate has no
-            # next pass to notice the stop.
             raise _EngineStopped()
         return status
 

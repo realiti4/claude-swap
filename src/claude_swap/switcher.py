@@ -2927,12 +2927,8 @@ class ClaudeAccountSwitcher:
         )) is True
 
     def record_live_account(self, account_num: str, previous: str | None) -> None:
-        """Record ``account_num`` as active, for a login no switch wrote.
-
-        Nothing is written when the record is no longer ``previous`` or the
-        live login is no longer that slot's. Local reads and one write, under
-        cswap's own lock only.
-        """
+        """Record ``account_num`` as active, unless the record is no longer
+        ``previous`` or the live login is no longer that slot's."""
         with FileLock(self.lock_file):
             data = self._get_sequence_data() or {}
             if (

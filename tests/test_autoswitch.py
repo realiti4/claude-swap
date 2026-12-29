@@ -10353,11 +10353,6 @@ class TestReturnAfterLogin:
             "organizationUuid": "",
         })
 
-    def _mark_api_key(self, h, num: int) -> None:
-        data = h.switcher._get_sequence_data()
-        data["accounts"][str(num)]["kind"] = "api_key"
-        h.switcher._write_json(h.switcher.sequence_file, data)
-
     def _returns(self, h) -> list:
         return [
             e for e in h.events
@@ -10428,7 +10423,7 @@ class TestReturnAfterLogin:
         elif why == "unread":
             fleet["1"] = None
         elif why == "api-key":
-            self._mark_api_key(h, 1)
+            TestApiKeyAccounts()._mark_api_key(h, 1)
         self._login(h, 2)
 
         with patch.object(
@@ -10467,7 +10462,7 @@ class TestReturnAfterLogin:
 
     def test_an_api_key_login_is_a_choice(self, temp_home):
         h = self._harness(temp_home)
-        self._mark_api_key(h, 2)
+        TestApiKeyAccounts()._mark_api_key(h, 2)
         fleet = self._fleet(h) | {"2": "api key"}
         h.tick_with_usage(fleet)
         (temp_home / ".claude" / ".credentials.json").unlink()
@@ -10512,21 +10507,16 @@ class TestReturnAfterLogin:
         assert h.active_number() == 3
         assert "login-not-saved" not in self._reasons(h)
 
-    def test_a_login_made_before_the_first_check_stays(self, temp_home):
+    @pytest.mark.parametrize("when", ["before-the-first-check", "while-off"])
+    def test_a_login_the_engine_did_not_watch_stays(self, temp_home, when):
         h = self._harness(temp_home)
+        on = h.engine.settings
+        if when == "while-off":
+            h.tick_with_usage(self._fleet(h))
+            h.engine.settings = replace(on, return_after_login=False)
         self._login(h, 2)
         h.tick_with_usage(self._fleet(h))
-        h.tick_with_usage(self._fleet(h))
-        assert not self._returns(h)
-        assert h.switcher.current_account_number() == "2"
-
-    def test_a_login_made_while_the_setting_was_off_stays(self, temp_home):
-        h = self._harness(temp_home)
-        h.tick_with_usage(self._fleet(h))
-        h.engine.settings = replace(h.engine.settings, return_after_login=False)
-        self._login(h, 2)
-        h.tick_with_usage(self._fleet(h))
-        h.engine.settings = replace(h.engine.settings, return_after_login=True)
+        h.engine.settings = on
         h.tick_with_usage(self._fleet(h))
         assert not self._returns(h)
         assert h.switcher.current_account_number() == "2"
