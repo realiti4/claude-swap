@@ -10318,11 +10318,15 @@ class TestReturnAfterLogin:
 
     FAR = 99_999_999_999_000
 
-    def _harness(self, temp_home, strategy="best", on=True) -> EngineHarness:
+    def _harness(self, temp_home, strategy="best", on=True, saved=None) -> EngineHarness:
+        """With ``saved`` given: one check, then a `/login` as 2."""
         h = EngineHarness(temp_home, strategy=strategy, return_after_login=on)
         for num in (1, 2, 3):
             h.seed(num, f"{num}@example.com", expires_at=self.FAR)
         h.make_live("1@example.com", 1)
+        if saved is not None:
+            h.tick_with_usage(self._fleet(h))
+            self._login(h, 2, saved=saved)
         return h
 
     def _fleet(self, h, pcts=(50, 50, 50), hours=(10, 50, 100)) -> dict:
@@ -10387,11 +10391,7 @@ class TestReturnAfterLogin:
         outcome = tick()
 
         if not on:
-            # Only the soonest-reset strategies move, and by their own rule.
-            moved = strategy.endswith("consume-first")
-            assert outcome is (TickOutcome.SWITCHED if moved else TickOutcome.NO_ACTION)
-            assert h.switcher.current_account_number() == ("1" if moved else "2")
-            assert h.active_number() == 1
+            # Where it goes from there is the strategy's own rule.
             assert not self._returns(h)
             return
         assert outcome is TickOutcome.SWITCHED
@@ -10522,28 +10522,37 @@ class TestReturnAfterLogin:
         assert not self._returns(h)
         assert self._reasons(h)[-1] == "active-api-key"
 
-    def test_a_login_its_slot_does_not_hold_waits_below_the_line(self, temp_home):
-        h = self._harness(temp_home, "consume-first")
-        h.tick_with_usage(self._fleet(h))
-        login = self._login(h, 2, saved=False)
-        fleet = self._fleet(h, hours=(50, 100, 10))
-
-        assert h.tick_with_usage(fleet) is TickOutcome.NO_ACTION
-        assert self._reasons(h)[-1] == "login-not-saved"
-        assert "cswap add" in h.events[-1].detail
-        assert h.active_number() == 1
-        assert h.switcher.current_account_number() == "2"
-
-        h.switcher._write_account_credentials("2", "2@example.com", login)
-        h.tick_with_usage(fleet)
-        assert [e.to_ref["number"] for e in self._returns(h)] == [1]
+    @pytest.mark.parametrize(
+        "case", ["back", "not-saved-at-first", "stays", "before-start"]
+    )
+    @pytest.mark.parametrize("strategy", ["consume-first", "priority-consume-first"])
+    def test_a_login_does_not_stop_the_strategy(self, temp_home, strategy, case):
+        # A `/login` chooses no account, neither its own nor the one gone back to.
+        saved = case != "not-saved-at-first"
+        h = self._harness(temp_home, strategy, saved=saved)
+        stays = case in ("stays", "before-start")
+        fleet = self._fleet(h, (95 if stays else 50, 50, 50), (50, 100, 10))
+        if case == "not-saved-at-first":
+            assert h.tick_with_usage(fleet) is TickOutcome.NO_ACTION
+            assert self._reasons(h)[-1] == "login-not-saved"
+            assert "cswap add" in h.events[-1].detail
+            assert h.active_number() == 1
+            assert h.switcher.current_account_number() == "2"
+            self._login(h, 2)
+        elif case == "before-start":
+            h.engine.stop()
+            h.engine = h._make_engine()
+        if not stays:
+            h.tick_with_usage(fleet)
+            assert [e.to_ref["number"] for e in self._returns(h)] == [1]
+            assert h.switcher.current_account_number() == "1"
+        assert h.tick_with_usage(fleet) is TickOutcome.SWITCHED
+        assert h.switcher.current_account_number() == "3"
 
     def test_a_login_its_slot_does_not_hold_is_still_left_at_its_line(
         self, temp_home
     ):
-        h = self._harness(temp_home)
-        h.tick_with_usage(self._fleet(h))
-        self._login(h, 2, saved=False)
+        h = self._harness(temp_home, saved=False)
 
         with self._profile(2):
             outcome = h.tick_with_usage(self._fleet(h, pcts=(50, 95, 10)))
@@ -10595,14 +10604,12 @@ class TestReturnAfterLogin:
         "refusal", ["invalid_grant", "identity-conflict", "transient"]
     )
     def test_a_refused_way_back_is_tried_once(self, temp_home, refusal):
-        h = self._harness(temp_home)
-        h.tick_with_usage(self._fleet(h))
+        h = self._harness(temp_home, saved=True)
         h.switcher._write_account_credentials("1", "1@example.com", json.dumps({
             "claudeAiOauth": {
                 "accessToken": "sk-1", "refreshToken": "rt-1", "expiresAt": 1,
             },
         }))
-        self._login(h, 2)
         if refusal == "identity-conflict":
             answer = oauth.RefreshOutcome(
                 h.switcher._read_account_credentials("1", "1@example.com"), None,
@@ -10629,9 +10636,7 @@ class TestReturnAfterLogin:
     def test_a_quarantined_former_account_is_no_candidate_in_that_check(
         self, temp_home, refusal
     ):
-        h = self._harness(temp_home)
-        h.tick_with_usage(self._fleet(h))
-        self._login(h, 2)
+        h = self._harness(temp_home, saved=True)
         with patch.object(
             h.engine, "_freshen_target",
             side_effect=lambda num, email: refusal if num == "1" else "ok",
@@ -10644,9 +10649,7 @@ class TestReturnAfterLogin:
     def test_a_former_account_that_cannot_be_switched_to_is_reported(
         self, temp_home
     ):
-        h = self._harness(temp_home)
-        h.tick_with_usage(self._fleet(h))
-        self._login(h, 2)
+        h = self._harness(temp_home, saved=True)
         with patch.object(
             h.switcher, "switch_to", side_effect=TargetSlotError("no usable backup")
         ) as switch_to:
@@ -10662,9 +10665,7 @@ class TestReturnAfterLogin:
     def test_a_switch_made_during_the_check_stands(self, temp_home, still_writing):
         # A switch writes the live login first and its record last, under
         # cswap's lock: between the two it looks like a `/login`.
-        h = self._harness(temp_home)
-        h.tick_with_usage(self._fleet(h))
-        self._login(h, 2)
+        h = self._harness(temp_home, saved=True)
         held = threading.Event()
 
         def finish_the_switch():
