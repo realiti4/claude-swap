@@ -1563,7 +1563,11 @@ class SessionManager:
                     )
                     # The login is still there. A marked profile's login is
                     # not saved as this account's stored login.
-                    mark_session_stale(session_dir)
+                    if not mark_session_stale(session_dir):
+                        self._logger.error(
+                            f"Account {account_num}'s session profile kept its "
+                            "login and could not be marked stale."
+                        )
                 raise SessionError(
                     f"Session profile for Account-{account_num} ({email}) failed "
                     f"validation. Log in with that account and re-add it: "

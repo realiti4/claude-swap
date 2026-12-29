@@ -6893,21 +6893,30 @@ class TestAConsumedGrantIsNotSpentOnAProfileThatWonBootstrap:
         assert_history_kept()
         assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
 
+    @pytest.mark.parametrize("marker_lands", [True, False])
     def test_a_login_that_cannot_be_removed_still_reports_the_failed_validation(
         self, manager, seeded_switcher, auth_status_tracks_seed, refresh_rotates,
-        monkeypatch,
+        monkeypatch, caplog, marker_lands,
     ):
         session_dir = session_dir_for(
             seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
         )
         real_unlink = Path.unlink
+        real_touch = Path.touch
 
         def denied(path, missing_ok=False):
             if path.name == ".credentials.json":
                 raise PermissionError(13, "Permission denied", str(path))
             real_unlink(path, missing_ok=missing_ok)
 
+        def no_marker(path, *args, **kwargs):
+            if path.name.endswith(session_mod.STALE_MARKER):
+                raise PermissionError(13, "Permission denied", str(path))
+            real_touch(path, *args, **kwargs)
+
         monkeypatch.setattr(Path, "unlink", denied)
+        if not marker_lands:
+            monkeypatch.setattr(Path, "touch", no_marker)
         monkeypatch.setattr(
             session_mod.subprocess,
             "run",
@@ -6919,7 +6928,8 @@ class TestAConsumedGrantIsNotSpentOnAProfileThatWonBootstrap:
         with pytest.raises(SessionError, match="failed validation"):
             manager.setup_session(ACCOUNT_NUM, share=False)
 
-        assert session_mod.is_session_stale(session_dir)
+        assert session_mod.is_session_stale(session_dir) is marker_lands
+        assert ("could not be marked stale" in caplog.text) is not marker_lands
 
     def test_a_login_the_keychain_will_not_delete_is_not_read_as_this_accounts(
         self, manager, seeded_switcher, refresh_rotates, block_real_keychain,
