@@ -2588,7 +2588,8 @@ class TestAutoScreen:
             "8": make_entry(42.0, 10.0),
         }
         fake = FakeSwitcher(
-            [make_account(1, active=True)]
+            # Over its line: the list carries no note above its rows.
+            [make_account(1, active=True, entry=make_entry(95.0))]
             + [make_account(n, email=emails[n], entry=entries[n]) for n in emails],
             tmp_path,
         )
