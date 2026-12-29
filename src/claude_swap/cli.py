@@ -1442,8 +1442,8 @@ Defaults live in settings.json in the backup root; flags override them.
             "'consume-first' (proactively use the account whose weekly window "
             "resets soonest), 'priority-consume-first' (highest account "
             "priority, then soonest weekly reset; only targets below all switch lines), "
-            "or 'dynamic' (consume-first, moving early only when weekly quota "
-            "could otherwise lapse)"
+            "or 'dynamic' (consume-first, moving early only at a pause in the "
+            "work or when weekly quota could otherwise lapse)"
         ),
     )
     parser.add_argument(

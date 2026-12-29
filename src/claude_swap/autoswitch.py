@@ -58,6 +58,7 @@ from claude_swap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
 from claude_swap.lines import BindingWindow, binding_window, line_room, window_line
 from claude_swap.locking import FileLock
 from claude_swap.models import AccountPolicy
+from claude_swap.pace import WEEKLY_PERIOD_S
 from claude_swap.poll_policy import (
     ESCALATION_MARGIN_PCT,
     RESET_SLACK_S,
@@ -615,11 +616,11 @@ def _binding_recovery_ts(
     return ts if ts is not None and ts > now else float("inf")
 
 
-# ``dynamic``'s test before an early move (`_quota_would_lapse`), and the burn
-# it is measured against (`_observe_burn`).
-LAPSE_MARGIN = 0.5
-BURN_WINDOW_S = 3 * 3600.0
-BURN_MIN_SPAN_S = 600.0
+# ``dynamic`` moves early once the account in use has not risen for this long: a
+# prompt cache lives an hour, so by then the move throws none away.
+PAUSE_S = 3600.0
+# The load ``_may_lapse`` counts on: half of what all accounts together hold.
+FLEET_LOAD = 0.5
 # ``resets_at`` is not stable to the second between reads: to ``dynamic``, two
 # resets this close are one.
 RESET_JITTER_S = 5.0
@@ -636,75 +637,36 @@ def _unread_since_blind_departure(
     return left is None or left.consecutive_failures > 0
 
 
-def _observe_burn(
-    raw: object, levels: Mapping[str, float], now: float
-) -> tuple[dict, float]:
-    """Add this tick's weekly percents to the burn record ``raw``, each under
-    its account's ``identity_key``: ``swap``/``move`` renumber slots. Returns
-    the new record and the burn: weekly points per second, all accounts
-    together, from the rises over the last ``BURN_WINDOW_S``, or 0 while the
-    record covers less than ``BURN_MIN_SPAN_S``. A record that is malformed,
-    from the future or older than the window starts afresh, and an account not
-    seen within the window leaves it.
-
-    Two limits: points are counted alike on every plan, so plans of different
-    sizes are judged roughly (``LAPSE_MARGIN`` allows a factor of two), and
-    readings are whole percents.
-    """
+def _observe_use(
+    raw: object, account: str, pcts: Mapping[str, float], now: float
+) -> dict:
+    """The record of the account in use after a look at it: its percents by
+    window, and ``since`` when none of them has risen. Without a usable record
+    of this account nothing shows a pause, so one starts now."""
     try:
-        since, at = float(raw["since"]), float(raw["at"])
-        seen = {
-            str(key): [float(v), float(t)]
-            for key, (v, t) in raw["levels"].items()
-            if now - float(t) <= BURN_WINDOW_S
-        }
-        rises = [[float(t), float(p)] for t, p in raw["rises"]]
+        since, last = float(raw["since"]), raw["levels"]
+        if (
+            raw["account"] == account
+            and since <= now
+            and all(pct <= last.get(window, 0.0) for window, pct in pcts.items())
+        ):
+            return {"account": account, "levels": dict(pcts), "since": since}
     except (AttributeError, KeyError, TypeError, ValueError):
-        at = -math.inf
-    if not 0 <= now - at <= BURN_WINDOW_S:
-        since, seen, rises = now, {}, []
-    for key, pct in levels.items():
-        last = seen.get(key, (None,))[0]
-        if last is not None and pct > last:
-            rises.append([now, pct - last])
-        # A fall of up to a point is jitter; a larger one is a window reset.
-        if last is None or pct > last or pct < last - 1:
-            last = pct
-        seen[key] = [last, now]
-    rises = [[t, p] for t, p in rises if now - t <= BURN_WINDOW_S]
-    record = {"since": since, "at": now, "levels": seen, "rises": rises}
-    covered = now - since
-    if covered < BURN_MIN_SPAN_S:
-        return record, 0.0
-    return record, sum(p for _, p in rises) / min(BURN_WINDOW_S, covered)
+        pass
+    return {"account": account, "levels": dict(pcts), "since": now}
 
 
-def _quota_would_lapse(
-    current: str, resets: Mapping[str, float], targets: Sequence[str],
-    usage: dict, thresholds: Mapping[str, float], weekly_threshold: float | None,
-    burn: float, now: float,
+def _may_lapse(
+    value: dict | str | None, line: float, accounts: int, now: float
 ) -> bool:
-    """Whether staying on ``current`` could leave weekly quota unspent.
-
-    ``resets`` holds each account's weekly reset, ``targets`` the sooner ones
-    that can be landed on now. Staying spends ``current`` first: its quota plus
-    all due by a target's reset is compared with ``LAPSE_MARGIN`` of the burn.
-    Quota counts up to the line that stops the account on its weekly window.
-    """
-
-    def unspent(num: str) -> float:
-        value = usage.get(num)
-        pcts = _window_pcts(value if isinstance(value, dict) else None)
-        line = window_line("7d", thresholds[num], weekly_threshold)
-        return line - pcts.get("7d", 0.0)
-
-    return any(
-        unspent(current)
-        + sum(max(0.0, unspent(n)) for n, r in resets.items()
-              if r <= resets[num] + RESET_JITTER_S)
-        > LAPSE_MARGIN * burn * (resets[num] - now)
-        for num in targets
-    )
+    """Whether an account that waits longer could lose weekly quota: its reset
+    is nearer than the time its quota up to ``line`` takes when the work fills
+    ``FLEET_LOAD`` of all ``accounts``. Plans are counted alike."""
+    reset = _seven_day_reset_ts(value, now)
+    pcts = _window_pcts(value if isinstance(value, dict) else None)
+    left = (line - pcts.get("7d", 0.0)) / 100.0
+    need = left * WEEKLY_PERIOD_S / (FLEET_LOAD * accounts)
+    return reset is not None and reset - now < need
 
 
 class ThresholdMap(dict):
@@ -949,8 +911,8 @@ class AutoSwitchEngine:
         # interrupt the thread that holds it.
         self._stop_lock = threading.RLock()
         self._unhealthy_ticks = 0
-        # A dry run's own burn record (`_measure_burn`).
-        self._dry_burn: dict | None = None
+        # A dry run's own record of the account in use (`_pause`).
+        self._dry_use: dict | None = None
         # Set once the network cause of an expired active token is logged;
         # cleared when the outage ends so the next one is logged again.
         self._network_outage_logged = False
@@ -1528,32 +1490,27 @@ class AutoSwitchEngine:
             return
         self._mutate_state(store)
 
-    def _measure_burn(self, entries: Mapping[str, UsageEntry]) -> float:
-        """This tick's burn (``_observe_burn``), kept in the state file so that
-        a new engine per tick measures too. A dry run writes nothing: it keeps
-        its own record, seeded once from the file.
-
-        Each reading goes to the account it was collected for, not to whoever
-        has its slot by now."""
-        levels = {
-            identity_key(*entry.identity): pct
-            for entry in entries.values()
-            if entry.identity
-            and isinstance(value := entry.decision_value(), dict)
-            and (pct := _window_pcts(value).get("7d")) is not None
-        }
-        record = self._dry_burn if self.dry_run else None
-        if record is None:
-            record = self._read_state().get("burn")
-        record, burn = _observe_burn(record, levels, self.clock())
+    def _pause(self, entry: UsageEntry | None) -> float:
+        """Seconds since a reading of the account in use was last seen to rise
+        (``_observe_use``). Kept in the state file, so that a restarted engine
+        knows it too; a dry run writes nothing and keeps its own record, seeded
+        once from the file."""
+        pcts = _window_pcts(entry.decision_value()) if (
+            entry and entry.identity and isinstance(entry.decision_value(), dict)
+        ) else {}
+        if not pcts:
+            return 0.0
+        now = self.clock()
+        stored = self._dry_use or self._read_state().get("use")
+        use = _observe_use(stored, identity_key(*entry.identity), pcts, now)
         if self.dry_run:
-            self._dry_burn = record
-        else:
+            self._dry_use = use
+        elif use != stored:
             try:
-                self._mutate_state(lambda state: state.update(burn=record))
+                self._mutate_state(lambda state: state.update(use=use))
             except (OSError, LockError) as exc:
-                _logger.warning("Could not record the burn rate: %s", exc)
-        return burn
+                _logger.warning("Could not record the account in use: %s", exc)
+        return now - use["since"]
 
     def _tick_inner(self) -> TickOutcome:
         self._sleep_until_ts = None
@@ -1658,8 +1615,9 @@ class AutoSwitchEngine:
             )
         )
 
-        # Measured on every such tick, whatever it goes on to decide.
-        burn = self._measure_burn(entries) if dynamic else 0.0
+        # Looked at on every such tick, whatever it goes on to decide.
+        if dynamic:
+            self._pause(entries.get(current))
 
         if not self._model_check_done:
             self._check_model_names(quarantined, usage)
@@ -2032,29 +1990,29 @@ class AutoSwitchEngine:
             return self._stay_blind(active_binding, active_entry)
 
         def _can_wait() -> bool:
-            """``dynamic`` only: hold an early move while no weekly quota would
-            lapse, since each move rewrites the prompt cache. An active account
-            that reached a line by the refetch does not wait."""
+            """``dynamic`` only: hold an early move while work goes on, since it
+            throws away a warm prompt cache, unless a sooner account could lose
+            quota by it. An active account that reached a line by the refetch does
+            not wait."""
             if not (dynamic and trigger == "consume-first" and ordered):
                 return False
             binding = self._binding(usage.get(current), settings, thresholds[current])
             if binding is not None and binding.over:
                 return False
-            resets = {
-                num: reset
-                for num in oauth_candidates
-                if (reset := _seven_day_reset_ts(usage.get(num), decided_now))
-            }
-            if _quota_would_lapse(
-                current, resets, ordered, usage, thresholds,
-                settings.weekly_threshold, burn, decided_now,
+            if self._pause(entries.get(current)) >= PAUSE_S or any(
+                _may_lapse(
+                    usage.get(num),
+                    window_line("7d", thresholds[num], settings.weekly_threshold),
+                    len(oauth_candidates) + 1, decided_now,
+                )
+                for num in ordered
             ):
                 return False
             self._emit(NoSwitchEvent(
                 reason="soonest-can-wait",
                 detail=(
-                    f"account {ordered[0]} resets sooner, and its weekly quota "
-                    "still fits before then at the measured burn"
+                    f"account {ordered[0]} resets sooner, and there is time to spend "
+                    "it; moving once the account in use is idle for an hour"
                 ),
             ))
             return True

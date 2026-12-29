@@ -10,7 +10,6 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import call, patch
@@ -19,7 +18,6 @@ import pytest
 
 from claude_swap import oauth, poll_policy
 from claude_swap.autoswitch import (
-    BURN_WINDOW_S,
     IDLE_HOLD_MAX_S,
     NO_RESET_FALLBACK_S,
     SPENT_HEADROOM_PCT,
@@ -33,7 +31,7 @@ from claude_swap.autoswitch import (
     SwitchEvent,
     TickOutcome,
     UnquarantineEvent,
-    _observe_burn,
+    _observe_use,
     pct_label,
 )
 from claude_swap.exceptions import ConfigError, LockError, TargetSlotError
@@ -5342,8 +5340,8 @@ class TestWeeklyFirstStrategy:
 
 
 class TestDynamicStrategy:
-    """`consume-first`, moving early only when waiting could let weekly quota
-    lapse."""
+    """`consume-first`, moving early only at a pause in the work or when waiting
+    could let weekly quota lapse."""
 
     def _harness(self, temp_home: Path, n: int = 2, **settings) -> EngineHarness:
         h = EngineHarness(temp_home, strategy="dynamic", **settings)
@@ -5358,15 +5356,19 @@ class TestDynamicStrategy:
         """Usage whose weekly window resets ``hours`` from the harness's now."""
         return _usage7(pct5, pct7, _iso_at(h.clock.now + hours * 3600))
 
-    def _burning(self, h: EngineHarness, per_hour: float) -> None:
-        """A burn record that measures ``per_hour`` weekly points."""
-        now = h.clock.now
+    def _still(self, h: EngineHarness, seconds: float, pct5=10, pct7=50) -> None:
+        """A record of account 1, whose readings last rose ``seconds`` ago."""
         (h.switcher.backup_dir / "autoswitch_state.json").write_text(json.dumps({
-            "burn": {
-                "since": now - BURN_WINDOW_S, "at": now, "levels": {},
-                "rises": [[now - 60, per_hour * BURN_WINDOW_S / 3600]],
+            "use": {
+                "account": "1@example.com\n", "levels": {"5h": pct5, "7d": pct7},
+                "since": h.clock.now - seconds,
             },
         }))
+
+    def _read(self, num: str, usage: dict, now: float) -> UsageEntry:
+        return replace(
+            _entry_for(usage, now), identity=(f"{num}@example.com", "")
+        )
 
     def _reasons(self, h: EngineHarness) -> list[str]:
         return [e.reason for e in h.events if isinstance(e, NoSwitchEvent)]
@@ -5397,7 +5399,7 @@ class TestDynamicStrategy:
             for num, (pct5, pct7, hours) in enumerate((one, two), 1)
         })
         assert h.active_number() == lands[configured]
-        assert ("burn" in h.state()) is (strategy == "dynamic")
+        assert ("use" in h.state()) is (strategy == "dynamic")
 
     def test_only_a_reset_more_than_5s_sooner_moves_it(self, temp_home):
         h = self._harness(temp_home)
@@ -5411,24 +5413,31 @@ class TestDynamicStrategy:
             assert h.active_number() == active
             h.clock.advance(400)  # past the cooldown
 
-    @pytest.mark.parametrize("weekly, own, per_hour, moves", [
-        (None, None, 30.0, False), (None, None, 1.0, True), (None, None, None, True),
-        (80.0, None, 14.0, False),  # quota counts to 80; counted to 90 it would move
-        (None, 70.0, 14.0, False),  # counts to the account's own line, not to 90
-        (80.0, 60.0, 10.0, True),  # on 7d the weekly line wins over the own one
+    @pytest.mark.parametrize("weekly, own, still, hours, moves", [
+        # Account 2 has used 50%; it resets in ``hours``, and with two accounts the
+        # 40% left to its line of 90 take 0.4 * 168 = 67.2 hours.
+        (None, None, None, 68, False),  # no history: no pause is known
+        (None, None, 3599, 68, False),
+        (None, None, 3600, 68, True),
+        (None, None, None, 67, True),
+        (80.0, None, None, 51, False),  # quota counts to 80, 50.4 hours
+        (80.0, None, None, 50, True),
+        (None, 70.0, None, 34, False),  # the account's own line, 33.6 hours
+        (None, 70.0, None, 33, True),
+        (80.0, 60.0, None, 50, True),  # on 7d the weekly line wins over the own one
     ])
-    def test_moves_early_only_when_waiting_could_let_quota_lapse(
-        self, temp_home, weekly, own, per_hour, moves
+    def test_moves_early_only_at_a_pause_or_when_quota_may_lapse(
+        self, temp_home, weekly, own, still, hours, moves
     ):
         h = self._harness(temp_home, weekly_threshold=weekly)
         if own:
-            h.switcher.set_account_threshold("1", own)
-        if per_hour is not None:
-            self._burning(h, per_hour)
+            h.switcher.set_account_threshold("2", own)
+        if still is not None:
+            self._still(h, still)
         entries = {
-            num: _entry_for(value, h.clock.now)
+            num: self._read(num, value, h.clock.now)
             for num, value in (
-                ("1", self._week(h, 50, 100)), ("2", self._week(h, 50, 10)),
+                ("1", self._week(h, 50, 100)), ("2", self._week(h, 50, hours)),
             )
         }
         with patch.object(
@@ -5446,15 +5455,15 @@ class TestDynamicStrategy:
             held = next(e for e in h.events if isinstance(e, NoSwitchEvent))
             assert "account 2" in held.detail
 
-    @pytest.mark.parametrize("pct5, moves", [(10, False), (99, True)])
+    @pytest.mark.parametrize("pct5, moves", [(10, True), (11, False), (99, True)])
     def test_the_refetch_is_tested_again(self, temp_home, pct5, moves):
-        """Both snapshots are tested. An active account found at its line by the
-        refetch does not wait."""
+        """A rise the refetch finds ends the pause. An active account found at
+        its line by it does not wait."""
         h = self._harness(temp_home)
-        self._burning(h, 30.0)
-        sooner = _entry_for(self._week(h, 0, 10), h.clock.now)
-        stored = _entry_for(self._week(h, 0, 100), h.clock.now)
-        fresh = _entry_for(self._week(h, 50, 100, pct5), h.clock.now)
+        self._still(h, 3600)
+        sooner = self._read("2", self._week(h, 50, 90), h.clock.now)
+        stored = self._read("1", self._week(h, 50, 100), h.clock.now)
+        fresh = self._read("1", self._week(h, 50, 100, pct5), h.clock.now)
 
         def read(fetch=None, **kw):
             refetch = fetch == {"1", "2"} and not kw
@@ -5464,32 +5473,28 @@ class TestDynamicStrategy:
             outcome = h.engine.tick()
         assert (outcome is TickOutcome.SWITCHED) is moves
 
-    @pytest.mark.parametrize(
-        "two, three, lands, reason",
-        [   # (5h, 7d) of the accounts resetting in 10 and 12 hours
-            ((10, 49), None, 1, "soonest-can-wait"),
-            (None, (10, 49), 1, "soonest-can-wait"),
-            ((10, 49), (10, 49), 2, None),
-            # Behind a full 5h window quota counts, but nothing moves for it.
-            ((100, 49), (10, 49), 3, None),
-            ((100, 49), None, 1, "already-consuming-soonest"),
-            # The active's 10 and these 68.5; over its line, 2 takes nothing off.
-            ((10, 100), (10, 30.5), 3, None),
-            ((10, 50), (100, 50, 10.0002), 2, None),  # one reset, read 0.7s apart
-        ],
-    )
-    def test_the_quota_of_all_sooner_accounts_adds_up(
-        self, temp_home, two, three, lands, reason
+    @pytest.mark.parametrize("two, moves", [((10, 50), True), ((100, 50), False)])
+    def test_only_an_account_that_can_be_landed_on_counts(
+        self, temp_home, two, moves
     ):
-        h = self._harness(temp_home, n=3, threshold=99.0, hysteresis_pct=2.0)
-        self._burning(h, 13.0)
+        """Behind a full 5h window quota may lapse, but nothing moves for it."""
+        h = self._harness(temp_home, n=3)
         h.tick_with_usage({
-            "1": self._week(h, 89, 100),
-            "2": two and self._week(h, two[1], 10, two[0]),
-            "3": three and self._week(h, three[1], (*three, 12)[2], three[0]),
+            "1": self._week(h, 50, 100),
+            "2": self._week(h, two[1], 10, two[0]),
+            "3": self._week(h, 50, 90),
         })
-        assert h.active_number() == lands
-        assert self._reasons(h) == ([reason] if reason else [])
+        assert h.active_number() == (2 if moves else 1)
+
+    @pytest.mark.parametrize("n, moves", [(2, True), (3, False)])
+    def test_more_accounts_need_less_time_each(self, temp_home, n, moves):
+        """Of 40% left in 50 hours: 67.2 hours for one of two, 44.8 of three."""
+        h = self._harness(temp_home, n=n)
+        h.tick_with_usage({
+            "1": self._week(h, 50, 100), "2": self._week(h, 50, 50),
+            **({"3": self._week(h, 50, 150)} if n == 3 else {}),
+        })
+        assert h.active_number() == (2 if moves else 1)
 
     @pytest.mark.parametrize("trigger, failures, lands", [
         ("active-stale", 3, 3), ("active-stale", 0, 2), ("consume-first", 0, 2)])
@@ -5541,175 +5546,76 @@ class TestDynamicStrategy:
         assert event.reason == "reset-unknown"
         assert "dynamic is idle" in event.detail
 
-    @pytest.mark.parametrize(
-        "record, levels, expected_levels, expected_rises, since, rate",
-        [   # Times are relative to now. A record is (since, last tick, rises);
-            # account 1's level of 10 was read at the last tick unless a fourth
-            # item says when.
-            (None, {"1": 10}, {"1": (10, 0)}, [], 0, 0),
-            ((-7200, -60, []), {"1": 16}, {"1": (16, 0)}, [(0, 6)], -7200, 6 / 7200),
-            ((-7200, -60, []), {"1": 9}, {"1": (10, 0)}, [], -7200, 0),
-            ((-7200, -60, []), {"1": 2}, {"1": (2, 0)}, [], -7200, 0),
-            ((-7200, -60, []), {"2": 40}, {"1": (10, -60), "2": (40, 0)}, [], -7200, 0),
-            ((-599, -60, []), {"1": 16}, {"1": (16, 0)}, [(0, 6)], -599, 0),
-            ((-600, -60, []), {"1": 16}, {"1": (16, 0)}, [(0, 6)], -600, 6 / 600),
-            (
-                (-36000, -60, [(-14400, 50), (-7200, 3)]),
-                {}, {"1": (10, -60)}, [(-7200, 3)], -36000, 3 / 10800,
-            ),
-            ((-36000, -60, [], -10801), {"1": 16}, {"1": (16, 0)}, [], -36000, 0),
-            ((-36000, -60, [], -10801), {}, {}, [], -36000, 0),
-            ((-36000, -10801, []), {"1": 16}, {"1": (16, 0)}, [], 0, 0),
-            ((-7200, 1, [(-60, 5)]), {"1": 16}, {"1": (16, 0)}, [], 0, 0),
-        ],
-        ids=[
-            "first-tick", "rise", "one-point-fall", "reset", "seen-first",
-            "under-10min", "10min", "3h-window", "level-over-3h-old",
-            "unseen-over-3h", "gap-over-3h", "from-the-future",
-        ],
-    )
-    def test_the_burn_record(
-        self, record, levels, expected_levels, expected_rises, since, rate
-    ):
-        now = 100_000.0
-        if record is not None:
-            start, at, rises, *read = record
-            record = {
-                "since": now + start, "at": now + at,
-                "levels": {"1": [10, now + (read[0] if read else at)]},
-                "rises": [[now + t, p] for t, p in rises],
-            }
-        new, measured = _observe_burn(record, levels, now)
-        assert new == {
-            "since": now + since, "at": now,
-            "levels": {n: [p, now + t] for n, (p, t) in expected_levels.items()},
-            "rises": [[now + t, p] for t, p in expected_rises],
-        }
-        assert measured == pytest.approx(rate)
-
-    @pytest.mark.parametrize("record", [
-        "x", [], {}, {"since": "?", "at": 1, "levels": {}, "rises": []},
-        {"since": 1, "at": 1, "levels": [], "rises": []},
-        {"since": 1, "at": 1, "levels": {"1": 5}, "rises": []},
-        {"since": 1, "at": 1, "levels": {}, "rises": [1]},
+    @pytest.mark.parametrize("record, since", [
+        ({}, -7200),
+        ({"levels": {"5h": 11, "7d": 20}}, -7200),  # a fall: a window's reset
+        ({"levels": {"5h": 9, "7d": 20}}, 0),
+        ({"levels": {"5h": 10, "7d": 19}}, 0),
+        ({"levels": {"7d": 20}}, 0),  # a 5h window that was not there
+        ({"account": "b"}, 0),
+        ({"since": 1}, 0),  # from the future
+        ({"since": "?"}, 0), ({"levels": []}, 0), ({"levels": {"5h": "x"}}, 0),
     ])
-    def test_a_malformed_burn_record_starts_afresh(self, record):
-        assert _observe_burn(record, {"1": 5}, 10.0) == (
-            {"since": 10.0, "at": 10.0, "levels": {"1": [5, 10.0]}, "rises": []}, 0,
-        )
-
-    @contextmanager
-    def _polls(self, usage: dict):
-        """Usage polls answered by email, for a run over the real usage store."""
-        with patch(
-            "claude_swap.oauth.try_fetch_usage_for_account",
-            side_effect=lambda num, email, *a, **k: oauth.UsageOutcome(usage[email]),
-        ), patch("claude_swap.oauth.fetch_oauth_profile", return_value=None):
-            yield
-
-    def _tick_polled(self, h: EngineHarness, usage: dict) -> TickOutcome:
-        with self._polls(usage):
-            return h.engine.tick()
-
-    @pytest.mark.parametrize("change", ["none", "swap", "move", "remove-add"])
-    def test_a_renumbered_account_is_no_rise(self, temp_home, change):
-        """Another account's 90 in a slot that read 10 is no consumption, so
-        the move to the account that now resets sooner is made as without it."""
-        h = self._harness(temp_home, threshold=99.0, hysteresis_pct=5.0)
-        replaced = change == "remove-add"
-        sooner = "3@example.com" if replaced else "2@example.com"
-
-        def usage(hours: float) -> dict:
-            return {
-                "1@example.com": self._week(h, 10, 100),
-                "2@example.com": self._week(h, 10 if replaced else 90, hours),
-                "3@example.com": self._week(h, 90, hours),
-            }
-
-        self._tick_polled(h, usage(200))  # 2 resets later: nothing to move to
-        h.clock.advance(3600)
-        if change == "swap":
-            h.switcher.swap_accounts("1", "2")
-        elif change == "move":
-            h.switcher.move_account("1", "3")
-            h.switcher.move_account("2", "1")
-        elif replaced:
-            h.switcher.remove_account("2", assume_yes=True)
-            h.make_live("3@example.com", 3)
-            h.switcher.add_account(slot=2)
-        if change != "none":
-            # The store hides a row of an account that no longer has the slot.
-            stored = h.switcher.usage_entries_by_account(fetch=set())
-            assert stored["2" if replaced else "1"].last_good is None
-        if replaced:
-            with self._polls(usage(10)):
-                h.switcher.switch_to("1")  # lists the accounts, so polls them
-
-        assert self._tick_polled(h, usage(10)) is TickOutcome.SWITCHED
-        assert h.state()["burn"]["rises"] == []
-        assert self._switch(h).to_ref["email"] == sooner
-
-    def test_a_swap_during_a_ticks_fetch_is_no_rise(self, temp_home):
-        """The accounts trade slots after their usage was collected and before
-        the burn is measured: each reading stays its own account's."""
-        h = self._harness(temp_home)
-        usage = {
-            "1@example.com": self._week(h, 10, 100),
-            "2@example.com": self._week(h, 80, 200),
+    def test_the_record_of_the_account_in_use(self, record, since):
+        now = 100_000.0
+        if isinstance(at := record.get("since", -7200), int):
+            at += now
+        old = {"account": "a", "levels": {"5h": 10, "7d": 20}, **record, "since": at}
+        levels = {"5h": 10, "7d": 20}
+        assert _observe_use(old, "a", levels, now) == {
+            "account": "a", "levels": levels, "since": now + since,
         }
-        self._tick_polled(h, usage)
-        h.clock.advance(3600)
-        collect = h.switcher.usage_entries_by_account
-        swapped = []
 
-        def then_swap(fetch=None, **kw):
-            entries = collect(fetch=fetch, **kw)
-            if fetch and not swapped:
-                swapped.append(h.switcher.swap_accounts("1", "2"))
-            return entries
-
-        with patch.object(
-            h.switcher, "usage_entries_by_account", side_effect=then_swap
-        ):
-            self._tick_polled(h, usage)
-        assert swapped
-        levels = h.state()["burn"]["levels"]
-        assert {key: pct for key, (pct, _) in levels.items()} == {
-            "1@example.com\n": 10, "2@example.com\n": 80,
+    @pytest.mark.parametrize("record", [None, "x", [], {}])
+    def test_without_a_record_the_pause_starts_now(self, record):
+        assert _observe_use(record, "a", {"7d": 5}, 10.0) == {
+            "account": "a", "levels": {"7d": 5}, "since": 10.0,
         }
 
     @pytest.mark.parametrize("dry_run", [False, True])
-    def test_the_burn_is_measured_across_ticks(self, temp_home, dry_run):
+    @pytest.mark.parametrize("pct5, moves", [(10, True), (11, False)])
+    def test_the_pause_is_seen_across_ticks(
+        self, temp_home, dry_run, pct5, moves
+    ):
         """By a new engine per tick, through the state file, and by a dry run,
         which writes none of it."""
         h = self._harness(temp_home)
         h.engine = h._make_engine(dry_run=dry_run)
-        h.tick_with_usage({
-            "1": self._week(h, 20, 5), "2": self._week(h, 50, 100),
-        })
-        h.clock.advance(600)
-        if not dry_run:
-            h.engine.stop()
-            h.engine = h._make_engine()
-        h.tick_with_usage({
-            "1": self._week(h, 30, 100), "2": self._week(h, 50, 10),
-        })
-        assert self._reasons(h)[-1] == "soonest-can-wait"
+        for advance, used in ((1800, 10), (1800, pct5), (0, pct5)):
+            h.tick_with_usage({
+                "1": self._week(h, 50, 100, used), "2": self._week(h, 50, 90),
+            })
+            h.clock.advance(advance)
+            if advance and not dry_run:
+                h.engine.stop()
+                h.engine = h._make_engine()
+        assert any(isinstance(e, SwitchEvent) for e in h.events) is moves
         assert (h.state() == {}) is dry_run
 
-    def test_a_dry_run_starts_from_the_stored_burn(self, temp_home):
+    def test_a_dry_run_starts_from_the_stored_record(self, temp_home):
         h = self._harness(temp_home)
-        self._burning(h, 30.0)
+        self._still(h, 3600)
         stored = h.state()
         h.engine = h._make_engine(dry_run=True)
         h.tick_with_usage({
-            "1": self._week(h, 50, 100), "2": self._week(h, 50, 10),
+            "1": self._week(h, 50, 100), "2": self._week(h, 50, 90),
         })
-        assert self._reasons(h) == ["soonest-can-wait"]
+        assert self._switch(h).trigger == "consume-first"
         assert h.state() == stored
 
+    def test_a_pause_survives_a_swap_of_slots(self, temp_home):
+        h = self._harness(temp_home)
+        self._still(h, 3600)
+        h.switcher.swap_accounts("1", "2")
+        now = h.clock.now
+        one, two = (
+            self._read(num, self._week(h, 50, hours), now)
+            for num, hours in (("1", 100), ("2", 90))
+        )
+        assert h.tick_with_entries({"2": one, "1": two}) is TickOutcome.SWITCHED
+
     @pytest.mark.parametrize("error", [OSError("disk full"), LockError("held")])
-    def test_an_unwritable_burn_record_still_switches(self, temp_home, error):
+    def test_an_unwritable_record_still_switches(self, temp_home, error):
         h = self._harness(temp_home)
         with patch.object(h.engine, "_mutate_state", side_effect=error):
             outcome = h.tick_with_usage({
