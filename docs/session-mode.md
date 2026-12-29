@@ -79,6 +79,7 @@ Two exceptions:
 
 - `--require-session` refuses instead of launching. Use it in a script or wrapper that depends on the isolation, because a later `cswap switch` changes the account under a plain `claude`.
 - When the default login holds no usable token any more (missing, or emptied by Claude Code after a failed refresh), the account launches in its session profile from its stored login, since plain `claude` would only stop at "Not logged in".
+- The same happens when the default login has expired and the account's stored login is a newer one: signing in again while a running `claude` holds the default profile updates only the stored login, and plain `claude` on the old one would stop at "OAuth session expired".
 
 A bare `cswap run` in a directory with no mapping also starts plain `claude` on the default login. With `--require-session` it refuses instead.
 
