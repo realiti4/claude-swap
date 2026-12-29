@@ -555,15 +555,24 @@ def _holds_login(session_dir: Path) -> bool:
     """Whether a profile holds a login that seeding it would overwrite.
 
     A login whose tokens are both empty is not one: Claude Code empties them
-    when a refresh is refused. An unreadable Keychain item may hold one.
+    when a refresh is refused. An unreadable Keychain item may hold one, and so
+    may a credentials file that cannot be read or is not JSON.
     """
     from claude_swap import oauth as _oauth
 
     try:
         creds = read_config_dir_credentials(str(session_dir), strict_keychain=True)
-    except CredentialReadError:
+        if creds is None:
+            # None is also the answer for a file that could not be read.
+            creds = (session_dir / ".credentials.json").read_text(encoding="utf-8")
+        if not creds.strip():
+            return False
+        json.loads(creds)
+    except FileNotFoundError:
+        return False
+    except (CredentialReadError, OSError, ValueError):
         return True
-    data = _oauth.extract_oauth_data(creds) if creds else None
+    data = _oauth.extract_oauth_data(creds)
     return bool(data and (data.get("accessToken") or data.get("refreshToken")))
 
 

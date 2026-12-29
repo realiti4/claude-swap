@@ -1528,15 +1528,20 @@ class TestBootstrap:
         assert creds.read_text() == ROTATED_CREDS
 
     @pytest.mark.parametrize(
-        "held", ["emptied-tokens", "setup-token", "unreadable-keychain"]
+        "held",
+        [
+            "emptied-tokens", "setup-token", "unreadable-keychain",
+            "unreadable-file", "not-json-file", "empty-file",
+        ],
     )
     def test_a_live_profile_is_seeded_only_when_it_holds_no_login(
         self, manager, seeded_switcher, auth_status_tracks_seed, refresh_rotates,
         monkeypatch, held,
     ):
         """Claude Code leaves both tokens empty after a refused refresh, which
-        is no login. A setup token is one, and a Keychain item that cannot be
-        read may be one."""
+        is no login, and an empty file is none either. A setup token is one.
+        A Keychain item or a file that cannot be read, or a file that is not
+        JSON, may be one."""
         monkeypatch.setattr(
             session_mod, "session_hosts", lambda s: [SessionHost()] * len(s)
         )
@@ -1546,14 +1551,31 @@ class TestBootstrap:
         make_live(session_dir)
         (session_dir / ".claude.json").write_text(CONFIG)
         service = keychain_service_name(session_dir)
-        login = {"accessToken": "", "refreshToken": "", "expiresAt": 1}
-        if held == "setup-token":
-            login = {"accessToken": "setup-token"}
-        macos_keychain.set_password(
-            service,
-            session_mod._keychain_account_name(),
-            json.dumps({"claudeAiOauth": login}),
-        )
+        creds = session_dir / ".credentials.json"
+        if held.endswith("-file"):
+            planted = {
+                "unreadable-file": CREDS, "not-json-file": "{", "empty-file": "",
+            }[held].encode()
+            creds.write_bytes(planted)
+            status = session_mod.subprocess.run
+
+            def fails_on_the_planted_file(cmd, env=None, **kwargs):
+                if creds.read_bytes() == planted:
+                    return SimpleNamespace(returncode=1, stdout="", stderr="")
+                return status(cmd, env=env, **kwargs)
+
+            monkeypatch.setattr(
+                session_mod.subprocess, "run", fails_on_the_planted_file
+            )
+        else:
+            login = {"accessToken": "", "refreshToken": "", "expiresAt": 1}
+            if held == "setup-token":
+                login = {"accessToken": "setup-token"}
+            macos_keychain.set_password(
+                service,
+                session_mod._keychain_account_name(),
+                json.dumps({"claudeAiOauth": login}),
+            )
         if held == "unreadable-keychain":
             real = macos_keychain.get_password
 
@@ -1563,14 +1585,30 @@ class TestBootstrap:
                 return real(name, account)
 
             monkeypatch.setattr(macos_keychain, "get_password", locked)
+        if held == "unreadable-file":
+            real_read = Path.read_text
 
-        if held == "emptied-tokens":
+            def denied(path, *args, **kwargs):
+                # Reads only: the profile stays writable.
+                if path == creds:
+                    raise PermissionError(13, "Permission denied", str(path))
+                return real_read(path, *args, **kwargs)
+
+            monkeypatch.setattr(Path, "read_text", denied)
+
+        def on_disk():
+            return creds.read_bytes() if creds.exists() else None
+
+        before = on_disk()
+
+        if held in ("emptied-tokens", "empty-file"):
             manager.setup_session("2", share=False)
-            assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
+            assert on_disk() == ROTATED_CREDS.encode()
         else:
             with pytest.raises(SessionError, match="could not be confirmed"):
                 manager.setup_session("2", share=False)
-            assert not (session_dir / ".credentials.json").exists()
+            assert refresh_rotates == []
+            assert on_disk() == before
 
     def test_new_login_stored_while_a_session_ran_replaces_its_later_refresh(
         self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint
