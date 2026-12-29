@@ -301,8 +301,8 @@ class PollEvent(AutoSwitchEvent):
     windows: dict[str, dict[str, float]] = field(default_factory=dict)
     # The switch line of the weekly windows (7d and per-model) when one is
     # configured; ``threshold`` stays the 5h window's. Additive field, emitted
-    # only when set. Every pct above stays RAW: the lines are applied where
-    # the engine compares, never to the numbers it logs.
+    # only when set. No pct above is scaled by a line: the lines are applied
+    # where the engine compares. A window past its reset reads 0.
     weekly_threshold: float | None = None
 
     def _fields(self) -> dict:
@@ -680,7 +680,7 @@ def _ref(number: str, email: str) -> dict:
 def _headroom_by_account(
     usage: dict[str, dict | str | None], models: tuple[str, ...]
 ) -> dict[str, float | None]:
-    """Per-account headroom derived from decision values."""
+    """Per-account headroom derived from ``UsageEntry.ranking_value`` readings."""
     return {
         num: oauth.account_headroom(
             value if isinstance(value, dict) else None, models
@@ -741,15 +741,16 @@ def _reading_verified(entry: UsageEntry | None, now: float) -> bool:
 
 
 def _parked_exhausted(
-    entry: UsageEntry | None, value: dict | str | None, models: Sequence[str],
-    now: float,
+    entry: UsageEntry | None, models: Sequence[str], now: float,
 ) -> bool:
     """Whether a spent account is parked on its exhausted-cadence plan. Until
     its reset it cannot be a target, so a read that ignores plans (escalation,
     the ``active-stale`` landing) would only spend its request budget. A wider
-    plan (a recent 429) is kept past the reset too. A plan due within
+    plan (a recent 429) is kept past the reset too, so this reads the stored
+    figures, ended windows included. A plan due within
     ``RESET_SLACK_S`` counts as due, so that the ten-minute wake of a spent
     fleet reads a plan that jitter put just after it."""
+    value = entry.decision_value() if entry is not None else None
     usage = value if isinstance(value, dict) else None
     headroom = oauth.account_headroom(usage, models)
     reset_ts = _limiting_reset_ts(usage, models)
@@ -1867,11 +1868,12 @@ class AutoSwitchEngine:
                 fetch={
                     n for n in oauth_candidates
                     if not _parked_exhausted(
-                        entries.get(n), usage.get(n), self._models, self.clock()
+                        entries.get(n), self._models, self.clock()
                     )
                 }
             )
-            if not _active_reading_blind(entries.get(current), self.clock()):
+            read_at = self.clock()
+            if not _active_reading_blind(entries.get(current), read_at):
                 # Another surface read the active account while this tick
                 # ran. The reason to leave is gone; the next tick decides on
                 # the new reading.
@@ -1883,7 +1885,7 @@ class AutoSwitchEngine:
                     )
                 )
                 return TickOutcome.NO_ACTION
-            usage = {num: entry.decision_value() for num, entry in entries.items()}
+            usage = {n: e.ranking_value(read_at) for n, e in entries.items()}
             headroom = _headroom_by_account(usage, self._models)
             active_headroom = headroom.get(current)
 
@@ -1925,10 +1927,10 @@ class AutoSwitchEngine:
             entries = self.switcher.usage_entries_by_account(
                 fetch={current, *candidates}
             )
-            usage = {num: entry.decision_value() for num, entry in entries.items()}
+            decided_now = self.clock()
+            usage = {n: e.ranking_value(decided_now) for n, e in entries.items()}
             headroom = _headroom_by_account(usage, self._models)
             active_headroom = headroom.get(current)
-            decided_now = self.clock()
             ordered, any_known, active_reset_ts = _rank(
                 trigger=trigger,
                 consume_first=consume_first,
@@ -2982,7 +2984,8 @@ class AutoSwitchEngine:
         fetch (shared with every other surface), not by the engine.
 
         Returns ``(entries, usage, headroom)`` where ``usage`` carries
-        decision values and ``headroom`` the derived headroom per account.
+        ranking values (``UsageEntry.ranking_value``) and ``headroom`` the
+        derived headroom per account.
         """
         now = self.clock()
         # Quarantined accounts can never be switch targets, so spending a
@@ -3060,7 +3063,7 @@ class AutoSwitchEngine:
             # nomination preserves a valid future plan under the store lock.
             scheduled=not stale_candidate_plan,
         )
-        usage = {num: entry.decision_value() for num, entry in entries.items()}
+        usage = {num: entry.ranking_value(now) for num, entry in entries.items()}
 
         active_value = usage.get(current)
         active_headroom = oauth.account_headroom(
@@ -3106,16 +3109,14 @@ class AutoSwitchEngine:
             # all-exhausted wake cadence (``plan_after_fetch`` plans an
             # exhausted row at that or wider) instead of refetching that token.
             for num in tuple(escalation_fetch):
-                if _parked_exhausted(
-                    entries.get(num), usage.get(num), self._models, now
-                ):
+                if _parked_exhausted(entries.get(num), self._models, now):
                     escalation_fetch.remove(num)
             if self._stop.is_set():
                 raise _EngineStopped()
             entries = self.switcher.usage_entries_by_account(
                 fetch=escalation_fetch
             )
-            usage = {num: entry.decision_value() for num, entry in entries.items()}
+            usage = {num: entry.ranking_value(now) for num, entry in entries.items()}
 
         headroom = _headroom_by_account(usage, self._models)
         return entries, usage, headroom

@@ -120,6 +120,34 @@ class TestStaleOnError:
         assert entry.decision_value() is None
 
 
+class TestRankingValue:
+    NOW = 1_000_000.0
+    ENDED = "1970-01-01T00:00:00Z"
+    AHEAD = "2030-01-01T00:00:00Z"
+
+    def _ranked(self, reading):
+        entry = UsageEntry(
+            last_good=reading, age_s=STALE_OK_S + 1, trust_extended=True
+        )
+        return entry.ranking_value(self.NOW)
+
+    def test_an_ended_window_counts_as_unused(self):
+        scoped = {"name": "Fable", "pct": 100.0, "resets_at": self.ENDED}
+        reading = {
+            "five_hour": {"pct": 100.0, "resets_at": self.ENDED},
+            "seven_day": {"pct": 20.0, "resets_at": self.AHEAD},
+            "scoped": [scoped],
+        }
+        ranked = self._ranked(reading)
+        assert ranked["five_hour"]["pct"] == ranked["scoped"][0]["pct"] == 0.0
+        assert ranked["seven_day"]["pct"] == 20.0
+        assert reading["five_hour"]["pct"] == scoped["pct"] == 100.0
+
+    def test_a_reading_that_was_only_an_ended_refusal_is_unknown(self):
+        reading = {"rejected": {"resets_at": self.ENDED}}
+        assert oauth.account_headroom(self._ranked(reading)) is None
+
+
 class TestExtendedTrust:
     """Deliberate staleness (failure state, scheduler cadence) stays trusted."""
 
