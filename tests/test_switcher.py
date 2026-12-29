@@ -21109,7 +21109,7 @@ class TestLoginOnlyInTheCredentialsFile:
             monkeypatch.setattr("claude_swap.session.subprocess.run", probe)
         if preset:
             monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(self.home / "other"))
-        monkeypatch.setattr("claude_swap.session.shutil.which", lambda name: name)
+        monkeypatch.setattr("claude_swap.session.shutil.which", lambda name, **_: name)
         manager = SessionManager(s)
         with self._server() as post, pytest.raises(SystemExit), \
              patch.object(manager, "_exec", side_effect=SystemExit) as launch:

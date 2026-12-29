@@ -832,9 +832,9 @@ class CredentialStore:
         raw ``sk-ant-…`` string — callers distinguish it via ``looks_like_api_key``.
         Non-mutating.
 
-        A Keychain item that answers is served, with the file's login in it where
-        that one is a later login of the same sign-in, or where the item is blanked
-        and the file's may still be used (:func:`_login_over_item`).
+        A Keychain item that answers is served, with the file's login in it where that
+        one is a later login of the same sign-in, or where the item is blanked, not dated
+        to another sign-in, and the file's may still be used (:func:`_login_over_item`).
 
         One environment has a last step after those: with ``CLAUDE_CONFIG_DIR``
         naming the default profile, the unsuffixed OAuth item is read when
