@@ -3617,13 +3617,8 @@ class TestGuards:
         """The marker is a SIBLING of the profile dir, so `rmtree` no longer
         removes it. A leftover marker outlives the profile it described, and
         the next profile created for that same slot+email inherits a
-        re-bootstrap flag that nothing set for it.
-
-        The already-gone case is what ``purge`` leaves behind: it removes
-        profile DIRS (``iterdir()`` filtered by ``is_dir()``) and the marker is
-        a dot-FILE beside them, so it survives by design. This function then
-        early-outs on the missing directory and never reaches the marker —
-        two artifacts, one of them consulted.
+        re-bootstrap flag that nothing set for it. So it is cleared also when
+        the profile dir is already gone.
         """
         session_dir = session_dir_for(
             seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
