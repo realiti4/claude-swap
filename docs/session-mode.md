@@ -78,7 +78,7 @@ Running the account that is already your default login starts plain `claude` on 
 Two exceptions:
 
 - `--require-session` refuses instead of launching. Use it in a script or wrapper that depends on the isolation, because a later `cswap switch` changes the account under a plain `claude`.
-- When the default login holds no usable token any more (missing, or emptied by Claude Code after a failed refresh), the account launches in its session profile from its stored login, since plain `claude` would only stop at "Not logged in".
+- When the default login holds no usable token any more (missing, or emptied by Claude Code after a failed refresh), the account launches in its session profile from its stored login, since plain `claude` would only stop at "Not logged in". On macOS, where `.credentials.json` still holds the account's stored login and the session profile holds none, cswap instead writes it to the Keychain item and starts plain `claude`.
 
 A bare `cswap run` in a directory with no mapping also starts plain `claude` on the default login. With `--require-session` it refuses instead.
 
