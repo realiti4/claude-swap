@@ -2923,6 +2923,72 @@ class TestApiKeyAccounts:
             "active-api-key"
         ]
 
+    @pytest.mark.parametrize("strategy", [
+        "best", "weekly-first", "consume-first", "priority-consume-first",
+    ])
+    @pytest.mark.parametrize("pct, own_line", [(100, None), (95, None), (85, 80.0)])
+    def test_stays_on_api_key_until_an_account_is_below_its_lines(
+        self, temp_home, strategy, pct, own_line
+    ):
+        h = EngineHarness(temp_home, include_api_key_accounts=True, strategy=strategy)
+        for num in (1, 2, 3, 4):
+            h.seed(num, f"{num}@example.com")
+        h.make_live("1@example.com", 1)
+        self._mark_api_key(h, 3)
+        self._mark_api_key(h, 4)
+        if own_line:
+            h.switcher.set_account_threshold("1", own_line)
+        usage = {"1": _usage(pct), "2": _usage(100), "3": "api key", "4": "api key"}
+        assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
+        for _ in range(10):
+            h.clock.advance(60)
+            outcome = h.tick_with_usage(usage)
+            assert h.active_number() == 3
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.events[-1].reason == "active-api-key"
+
+        h.clock.advance(60)
+        assert h.tick_with_usage({**usage, "2": _usage(5)}) is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+
+    def test_target_lost_on_the_reread_leads_to_no_other_api_key(self, temp_home):
+        h = EngineHarness(
+            temp_home, include_api_key_accounts=True,
+            strategy="priority-consume-first", unhealthy_ticks=1,
+        )
+        for num in (1, 2, 3):
+            h.seed(num, f"{num}@example.com")
+        h.make_live("1@example.com", 1)
+        self._mark_api_key(h, 1)
+        self._mark_api_key(h, 3)
+        ready = {
+            "1": _entry_for("api key", h.clock.now),
+            "2": _entry_for(_usage(5), h.clock.now),
+            "3": _entry_for("api key", h.clock.now),
+        }
+        spent = {**ready, "2": _entry_for(_usage(100), h.clock.now)}
+        # The last of the tick's four reads is the one before the switch.
+        with patch.object(
+            h.switcher, "usage_entries_by_account",
+            side_effect=[ready, ready, ready, spent],
+        ):
+            assert h.engine.tick() is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+        assert h.events[-1].reason == "active-api-key"
+
+    def test_api_keys_alone_never_trade_places(self, temp_home):
+        h = EngineHarness(temp_home, include_api_key_accounts=True)
+        for num in (1, 2):
+            h.seed(num, f"{num}@example.com")
+            self._mark_api_key(h, num)
+        h.make_live("1@example.com", 1)
+        for _ in range(5):
+            h.clock.advance(60)
+            outcome = h.tick_with_usage({"1": "api key", "2": "api key"})
+            assert h.active_number() == 1
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.events[-1].reason == "active-api-key"
+
 
 class TestFreshening:
     def test_near_expiry_target_is_refreshed_and_persisted(self, temp_home):

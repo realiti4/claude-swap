@@ -1942,6 +1942,25 @@ class AutoSwitchEngine:
                 thresholds=thresholds,
             )
 
+        if self.switcher.account_kind_for(current) == "api_key":
+            # An API key's unreadable usage is no fault to escape from, so it is
+            # never left for another API key; an account at or over a switch
+            # line would be left for the key again at once.
+            ordered = [
+                n for n in ordered
+                if self._priority_ready(
+                    usage.get(n), headroom.get(n), settings, thresholds[n]
+                )
+            ]
+            if not ordered:
+                self._emit(
+                    NoSwitchEvent(
+                        reason="active-api-key",
+                        detail="staying: no account is known to be below its switch lines",
+                    )
+                )
+                return TickOutcome.NO_ACTION
+
         priority_active_ready = priority_mode and current in switchable and self._priority_ready(
             usage.get(current), headroom.get(current), settings, thresholds[current]
         )
@@ -2587,7 +2606,9 @@ class AutoSwitchEngine:
         self, value: dict | str | None, headroom: float | None,
         settings: AutoSwitchSettings, threshold: float,
     ) -> bool:
-        """Priority rotation never lands at or above any configured line."""
+        """Known to be below every configured line: priority rotation lands only on
+        such an account, and under every strategy an API key is left only for one.
+        """
         binding = self._binding(value, settings, threshold)
         return (
             headroom is not None and headroom > 0
