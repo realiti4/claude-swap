@@ -6667,10 +6667,13 @@ class ClaudeAccountSwitcher:
         store; every other slot reads its backup copy.
 
         ``fetch`` is that of the usage pass the rows are for. Unless it is
-        empty, a live login no slot is active for is saved first
-        (:meth:`_save_unplaced_login`).
+        empty, a login only the credentials file holds
+        (:meth:`_save_file_login`) and a live login no slot is active for
+        (:meth:`_save_unplaced_login`) are saved first.
         """
         data = self._get_sequence_data_migrated() or {}
+        if fetch is None or fetch:
+            self._save_file_login()
         current_identity = self._get_current_account()
 
         active_num = None
@@ -7448,15 +7451,58 @@ class ClaudeAccountSwitcher:
             retry_after_s=outcome.retry_after_s,
         )
 
+    def _save_file_login(self) -> None:
+        """macOS: save a login that only ``.credentials.json`` holds.
+
+        With the Keychain locked, as over ssh, a ``/login`` writes the file
+        alone, and the item keeps the older login, which is the one a read
+        serves. A login a slot already stores is not asked about. Best effort:
+        it fails no check and no switch.
+        """
+        if self.platform != Platform.MACOS:
+            return
+        try:
+            path = get_credentials_path()
+            if not path.exists():
+                return
+            login = path.read_text(encoding="utf-8")
+            if not self._has_oauth_token_pair(login):
+                return
+            live = self._read_active_credentials()
+            fingerprint = oauth.credential_fingerprint(login)
+            if (
+                live.degraded
+                or live.keychain_unavailable
+                or oauth.credential_fingerprint(live.value or "") == fingerprint
+            ):
+                return
+            accounts = (self._get_sequence_data() or {}).get("accounts", {})
+            if any(
+                oauth.credential_fingerprint(self._read_account_credentials(
+                    num, account.get("email", ""), cached=True
+                )) == fingerprint
+                for num, account in accounts.items()
+            ):
+                return
+            self._save_unplaced_login(
+                ActiveCredentials(login, False), from_file=True
+            )
+        except Exception:
+            self._logger.warning("Saving a new login failed.", exc_info=True)
+
     def _save_unplaced_login(
-        self, active: ActiveCredentials | None = None
+        self,
+        active: ActiveCredentials | None = None,
+        *,
+        from_file: bool = False,
     ) -> str | None:
         """Save a live login no slot is active for in the slot of the account
         the server names; that slot, or None when nothing was saved.
 
         A profile answer that names an organisation is kept. A try that saved
         nothing is repeated after ``_UNSAVED_LOGIN_RETRY_S``. Nothing is
-        switched.
+        switched. ``from_file`` says that ``active`` holds what
+        ``.credentials.json`` holds, and goes to :meth:`_resync_named_slot`.
         """
         if (
             os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR")
@@ -7486,7 +7532,7 @@ class ClaudeAccountSwitcher:
             if profile.get("organizationUuid"):
                 self._login_owners[fingerprint] = profile
             try:
-                num = self._resync_named_slot(live, profile)
+                num = self._resync_named_slot(live, profile, from_file=from_file)
             except (LockError, CredentialReadError):
                 pass  # a held lock or an unreadable slot: a later try
             except Exception:
@@ -7495,9 +7541,17 @@ class ClaudeAccountSwitcher:
             self._unsaved_logins[fingerprint] = now + _UNSAVED_LOGIN_RETRY_S
         return num
 
-    def _resync_named_slot(self, live: str, profile: dict) -> str | None:
+    def _resync_named_slot(
+        self, live: str, profile: dict, *, from_file: bool = False
+    ) -> str | None:
         """Store ``live`` in the one slot that records the uuid and
         organisation ``profile`` names, asking nothing.
+
+        ``live`` is read again under the lock, from ``.credentials.json`` with
+        ``from_file``. That file may also hold what a switch wrote, renewed in
+        the Keychain item alone since. So the slot takes it only as a later copy
+        (:func:`_is_later_copy`) of its own login, refused or not, and for the
+        recorded active account of the item's login too.
 
         Returns the slot that holds the login afterwards, else None. Raises
         :class:`LockError` while a lock is held elsewhere and
@@ -7550,12 +7604,23 @@ class ClaudeAccountSwitcher:
                     stored_fp=oauth.credential_fingerprint(session)
                 ):
                     return None
-            current = self._read_credentials() or ""
+            current = (
+                get_credentials_path().read_text(encoding="utf-8")
+                if from_file
+                else self._read_credentials() or ""
+            )
             if not (
                 self._has_oauth_token_pair(current)
                 and oauth.credential_fingerprint(current) == fingerprint
             ) or self._backup_is_ahead(num, email, current, dated=False):
                 return None
+            if from_file:
+                held = [stored] if self._has_oauth_token_pair(stored) else []
+                data = self._get_sequence_data() or {}
+                if str(data.get("activeAccountNumber")) == num:
+                    held.append(self._read_credentials() or "")
+                if not all(_is_later_copy(current, login) for login in held):
+                    return None
             self._write_account_credentials(num, email, current)
             self._logger.info("Saved a new login in account %s's backup.", num)
             return num
@@ -10792,6 +10857,9 @@ class ClaudeAccountSwitcher:
         )
 
         self._refuse_session_shell()
+        # Before the target's checks, since it may be the account just signed
+        # in to, and before any lock, since it asks the server.
+        self._save_file_login()
         warnings_out: list[str] = []
         # Session-mode drift. Switching the default login to an account that
         # also has a live session profile puts the same refresh token in two
