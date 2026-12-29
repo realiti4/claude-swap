@@ -474,8 +474,8 @@ def _unrecognized(raw: dict) -> list[UnrecognizedKey]:
     """Keys in a parsed settings file that no loader reads, in file order."""
     found = []
     for name, value in raw.items():
-        # remoteControl: another tool's section, which may read keys cswap does not.
-        if name in ("schemaVersion", "remoteControl"):
+        # remoteControl, pin: other tools' sections, which may read keys cswap does not.
+        if name in ("schemaVersion", "remoteControl", "pin"):
             continue
         known = _SECTION_KEYS.get(name)
         if known is None:

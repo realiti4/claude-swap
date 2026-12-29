@@ -629,14 +629,36 @@ class TestDisableAccountDialogCli:
 
 
 class TestConfigPinRecord:
-    """``remoteControl`` is another tool's section: no key in it is flagged."""
+    """``remoteControl`` and ``pin`` are other tools' sections: nothing in them
+    is flagged."""
 
-    def test_no_key_in_it_is_called_ignored(self, temp_home, capsys):
+    @pytest.mark.parametrize(
+        "section, content",
+        [
+            (
+                "remoteControl",
+                {
+                    "pinnedEmail": "b@example.com",
+                    "pinnedOrganizationUuid": "org-b",
+                    "futureKnob": True,
+                },
+            ),
+            (
+                "pin",
+                {
+                    "desktopFollows": True,
+                    "connectorsFollowPin": False,
+                    "futureKnob": True,
+                },
+            ),
+        ],
+    )
+    def test_no_key_in_it_is_called_ignored(
+        self, temp_home, capsys, section, content
+    ):
         path = _settings_file(capsys)
         path.parent.mkdir(parents=True, exist_ok=True)
-        record = {"pinnedEmail": "b@example.com", "pinnedOrganizationUuid": "org-b"}
-        path.write_text(json.dumps({"remoteControl": {**record, "futureKnob": True}}))
+        path.write_text(json.dumps({section: content}))
         code, out, err = _run([], capsys)
         assert code == 0
-        assert "remoteControl" not in out
-        assert "is not a key this version reads" not in err
+        assert "is not a key this version reads" not in out + err
