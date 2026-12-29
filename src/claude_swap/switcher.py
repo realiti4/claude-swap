@@ -7559,7 +7559,9 @@ class ClaudeAccountSwitcher:
         item's login too where that is, or may be, this slot's:
         :meth:`_active_slot` names this slot, or names none while it is the
         recorded active one. One of those without a full token pair, such as an
-        item Claude Code has emptied, orders nothing.
+        item Claude Code has emptied, orders nothing. :meth:`_active_slot` is
+        asked without the account ``.claude.json`` names, which a ``/login``
+        has just written whatever the item holds.
 
         Returns the slot that holds the login afterwards, else None. Raises
         :class:`LockError` while a lock is held elsewhere and
@@ -7625,9 +7627,9 @@ class ClaudeAccountSwitcher:
             if from_file:
                 held = [stored]
                 data = self._get_sequence_data() or {}
-                slot, active = self._active_slot(
-                    data, self._get_current_account() or ("", ""), cached=False
-                )
+                # Without the config's name: a /login has just written it,
+                # whatever the item holds.
+                slot, active = self._active_slot(data, ("", ""), cached=False)
                 # A date does not order two accounts' logins.
                 if slot == num or (
                     slot is None and str(data.get("activeAccountNumber")) == num

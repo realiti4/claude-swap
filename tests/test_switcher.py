@@ -20956,6 +20956,24 @@ class TestLoginOnlyTheCredentialsFileHolds:
 
         assert self.stored(who) == new
 
+    @pytest.mark.parametrize("target", [None, "2", "3"], ids=[
+        "check", "switch-to-it", "switch-to-another"])
+    def test_the_items_unplaced_login_is_not_the_one_just_signed_in_to(
+        self, mac, target
+    ):
+        new = _timed_login("2", 2, 8, signed=30)
+        self.file.write_text(new)
+        self.signed_in_as("2")
+        # Account 1's login, renewed, its sign-in date moved: no slot has it.
+        self.kc.data[self.ITEM] = _timed_login("1", 2, 9, signed=40)
+
+        if target is None:
+            self.switcher().usage_entries_by_account()
+        else:
+            self.switcher().switch_to(target, json_output=True)
+
+        assert self.stored("2") == new
+
     @pytest.mark.parametrize("login, slots, item, refused", [
         # A switch wrote the file, and the item alone was renewed since.
         (("1", 2, 4), {"1": ("1", 3, 8)}, ("1", 3, 8), ""),
@@ -20966,8 +20984,11 @@ class TestLoginOnlyTheCredentialsFileHolds:
         (("1", 2, -1), {"1": ("1", 1, -2)}, ("1", 1, -2), ""),
         (("4", 2, 8), {}, None, ""),
         (("1", 2, 4), {"1": ("1", 3, 8)}, _EMPTIED_ITEM, "1"),
+        # The renewal also moved the sign-in date, so no slot has the item.
+        (("1", 2, 4), {}, ("1", 3, 8, 40), ""),
     ], ids=["renewed", "renewed-then-refused", "item-later", "later-sign-in",
-            "refused-but-later", "ended", "no-account", "renewed-item-emptied"])
+            "refused-but-later", "ended", "no-account", "renewed-item-emptied",
+            "item-unplaced"])
     @pytest.mark.parametrize("named", ["1", "2", ""], ids=[
         "config-1", "config-2", "config-nobody"])
     def test_an_older_or_unplaced_login_takes_no_slot(
