@@ -21037,13 +21037,16 @@ class TestLoginOnlyTheCredentialsFileHolds:
         if case == "linux":  # no read that was not made before
             assert not live.called
 
-    @pytest.mark.parametrize("case", ["no-token-pair", "ended", "live-one"])
+    @pytest.mark.parametrize(
+        "case", ["no-token-pair", "ended", "undated", "live-one"])
     def test_a_file_with_no_other_login_is_not_asked_about(self, mac, case):
         new = _timed_login("1", 2, 8)  # no slot stores it
         self.kc.data[self.ITEM] = new
         self.file.write_text({
             "no-token-pair": '{"mcpOAuth": {}}',
             "ended": _timed_login("1", 3, -1),
+            "undated": json.dumps({"claudeAiOauth": {
+                "accessToken": "at-1-3", "refreshToken": "rt-1-3"}}),
             "live-one": new,
         }[case])
         with patch.object(macos_keychain, "get_password",

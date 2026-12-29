@@ -7456,9 +7456,9 @@ class ClaudeAccountSwitcher:
 
         With the Keychain locked, as over ssh, a ``/login`` writes the file
         alone, and the item keeps the older login, which is the one a read
-        serves. A login whose access token has ended, or that a slot already
-        stores, is not asked about. Best effort: it fails no check and no
-        switch.
+        serves. A login whose access token has ended or has no end given, or
+        that a slot already stores, is not asked about. Best effort: it fails
+        no check and no switch.
         """
         if self.platform != Platform.MACOS:
             return
@@ -7470,7 +7470,7 @@ class ClaudeAccountSwitcher:
             # An ended token is the file's ordinary state on a Mac, so it
             # costs no Keychain read.
             if not self._has_oauth_token_pair(login) or oauth.is_oauth_token_expired(
-                oauth.extract_oauth_data(login).get("expiresAt")
+                oauth.extract_oauth_data(login).get("expiresAt") or 0
             ):
                 return
             live = self._read_active_credentials()
