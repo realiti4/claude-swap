@@ -1382,7 +1382,6 @@ def test_without_a_pin_the_package_is_not_asked(temp_home, monkeypatch, state):
 
 # C signs in anew: a sign-in date that no stored login has.
 NEW = login("c", 2, stamp="c")
-RENEWED = login("c", 3, stamp="c")
 
 
 @pytest.fixture
@@ -1410,13 +1409,12 @@ def signed_in(config: str, *, pinned: bool = False, live: str = NEW) -> Machine:
     return machine
 
 
-def strike(machine: Machine, who: str) -> None:
+def strike(machine: Machine, who: str, stored: str = "") -> None:
     """The server has refused the stored login of ``who``."""
     num = SLOTS[who]
+    fp = oauth.credential_fingerprint(stored or login(who))
     machine.s._usage_store.record(
-        {num: FetchRecord(
-            error="invalid_grant",
-            struck_fp=oauth.credential_fingerprint(login(who)))},
+        {num: FetchRecord(error="invalid_grant", struck_fp=fp)},
         {num: (f"{who}@example.com", f"org-{who}")})
 
 
@@ -1453,26 +1451,30 @@ def test_a_login_no_slot_is_active_for_is_saved_in_its_accounts_slot(
     assert lookups.call_count == 1
 
 
-def test_a_dry_run_saves_no_login(temp_home, lookups):
-    machine = signed_in("d")
-
-    tick(machine, dry_run=True)
-
-    assert machine.holders(NEW) == ""
-    lookups.assert_not_called()
-
-
+# A stamp of "a" dates a sign-in before one of "c".
 @pytest.mark.parametrize("config", ["d", "a"], ids=["unmanaged-name", "managed"])
-def test_a_renewal_of_a_saved_login_is_saved_too(temp_home, lookups, config):
-    machine = signed_in(config)
-    usage_pass(machine)
-    assert machine.holders(NEW) == "3"
+@pytest.mark.parametrize("stored, live, refused, stays", [
+    (login("c", 5, stamp="a"), NEW, False, True),
+    (login("c", stamp="c"), login("c", 2, stamp="a"), False, False),
+    (login("c", 5, stamp="a"), NEW, True, False),
+], ids=["ends-later", "only-dated-later", "refused"])
+def test_only_a_working_stored_login_that_ends_later_stays(
+    temp_home, lookups, config, stored, live, refused, stays
+):
+    machine = signed_in(config, live=live)
+    machine.store("c", stored)
+    if refused:
+        strike(machine, "c", stored)
 
-    machine.s._write_credentials(RENEWED)
+    usage_pass(machine)
+
+    assert machine.holders(stored if stays else live) == "3"
+    assert machine.set_aside() == ""
+    renewed = login("c", 6, stamp="c")  # ends later than any above: saved
+    machine.s._write_credentials(renewed)
     machine.later()
     usage_pass(machine)
-
-    assert machine.holders(RENEWED) == "3"
+    assert machine.holders(renewed) == "3"
 
 
 @pytest.mark.parametrize("live, struck", [
@@ -1536,12 +1538,14 @@ def test_a_login_that_could_not_be_saved_is_saved_later_with_no_request(
     assert lookups.call_count == 1
 
 
-@pytest.mark.parametrize("case", ["degraded", "expired", "other-store"])
-def test_a_login_that_cannot_be_asked_about_is_left_alone(
+@pytest.mark.parametrize("case", ["degraded", "expired", "other-store", "placed"])
+def test_a_login_not_to_be_asked_about_is_left_alone(
     temp_home, lookups, monkeypatch, case
 ):
     live = login("c", 2, stamp="c", expires=1_000) if case == "expired" else NEW
-    machine = signed_in("d", live=live)
+    live = login("a") if case == "placed" else live
+    machine = signed_in("a" if case == "placed" else "d", live=live)
+    before = machine.stored()
     if case == "degraded":
         monkeypatch.setattr(
             machine.s, "_read_active_credentials",
@@ -1551,16 +1555,17 @@ def test_a_login_that_cannot_be_asked_about_is_left_alone(
 
     usage_pass(machine)
 
-    assert machine.holders(live) == ""
+    assert machine.stored() == before
     lookups.assert_not_called()
 
 
 @pytest.mark.parametrize("command", [
+    lambda m: tick(m, dry_run=True),
     lambda m: m.s.usage_entries_by_account(fetch=set()),
     lambda m: m.s.accounts_snapshot(fetch=set()),
     lambda m: m.s.switch_to("1", json_output=True),
-], ids=["store-only-pass", "store-only-snapshot", "switch-to"])
-def test_a_command_that_reads_no_usage_saves_no_login(
+], ids=["dry-run", "store-only-pass", "store-only-snapshot", "switch-to"])
+def test_a_dry_run_or_a_command_that_reads_no_usage_saves_no_login(
     temp_home, lookups, command
 ):
     machine = signed_in("d")
@@ -1569,13 +1574,6 @@ def test_a_command_that_reads_no_usage_saves_no_login(
     command(machine)
 
     assert machine.backup("3") == held
-
-
-def test_a_placed_login_costs_no_lookup(temp_home, lookups):
-    machine = signed_in("a", live=login("a"))
-
-    usage_pass(machine)
-
     lookups.assert_not_called()
 
 
@@ -1588,28 +1586,16 @@ def session_login(machine: Machine) -> None:
         json.dumps({"oauthAccount": identity("c")}))
 
 
-@pytest.mark.parametrize("marked", [False, True], ids=["not-marked", "condemned"])
-def test_a_session_login_that_no_mark_protects_gives_way(
-    temp_home, lookups, marked
-):
-    machine = signed_in("d")
-    session_login(machine)
-    if marked:
-        # A strike with no fingerprint condemns the slot and its session.
-        machine.s._usage_store.record(
-            {"3": FetchRecord(error="invalid_grant")},
-            {"3": ("c@example.com", "org-c")})
-
-    usage_pass(machine)
-
-    assert machine.holders(NEW) == "3"
-
-
 @pytest.mark.parametrize("change", [
+    session_login,
+    # A strike with no fingerprint condemns the slot and its session.
+    lambda m: (session_login(m), m.s._usage_store.record(
+        {"3": FetchRecord(error="invalid_grant")},
+        {"3": ("c@example.com", "org-c")})),
     lambda m: set_slot(m, uuid=""),
     lambda m: m.s._delete_account_credentials("3", "c@example.com"),
-], ids=["no-account-id", "empty"])
-def test_a_slot_with_no_account_id_or_no_login_takes_its_login(
+], ids=["session-not-marked", "session-condemned", "no-account-id", "empty"])
+def test_a_slot_that_nothing_protects_takes_its_login(
     temp_home, lookups, change
 ):
     machine = signed_in("d")
