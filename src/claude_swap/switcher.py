@@ -7555,10 +7555,11 @@ class ClaudeAccountSwitcher:
         ``live`` is read again under the lock, from ``.credentials.json`` with
         ``from_file``. That file may also hold what a switch wrote, renewed in
         the Keychain item alone since. So the slot takes it only as a later copy
-        (:func:`_is_later_copy`) of its own login, refused or not, and for the
-        recorded active account of the item's login too. One of those without a
-        full token pair, such as an item Claude Code has emptied, orders
-        nothing.
+        (:func:`_is_later_copy`) of its own login, refused or not, and of the
+        item's login too where that is, or may be, this slot's:
+        :meth:`_active_slot` names this slot, or names none while it is the
+        recorded active one. One of those without a full token pair, such as an
+        item Claude Code has emptied, orders nothing.
 
         Returns the slot that holds the login afterwards, else None. Raises
         :class:`LockError` while a lock is held elsewhere and
@@ -7624,8 +7625,14 @@ class ClaudeAccountSwitcher:
             if from_file:
                 held = [stored]
                 data = self._get_sequence_data() or {}
-                if str(data.get("activeAccountNumber")) == num:
-                    held.append(self._read_credentials() or "")
+                slot, active = self._active_slot(
+                    data, self._get_current_account() or ("", ""), cached=False
+                )
+                # A date does not order two accounts' logins.
+                if slot == num or (
+                    slot is None and str(data.get("activeAccountNumber")) == num
+                ):
+                    held.append((active and active.value) or "")
                 if not all(
                     _is_later_copy(current, login)
                     for login in held
