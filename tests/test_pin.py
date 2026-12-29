@@ -1125,7 +1125,7 @@ def test_an_adopted_session_login_is_stored_without_ids(machine, monkeypatch):
     monkeypatch.setattr("claude_swap.session.profile_is_quiescent", lambda _: True)
     monkeypatch.setattr("claude_swap.session.read_session_identity", lambda _: {})
     profile = login("a", 2, ids="b")
-    monkeypatch.setattr(s, "_session_profile_ahead", lambda *_: profile)
+    monkeypatch.setattr(s, "_session_profile_ahead", lambda *_, **__: profile)
 
     assert s._adopt_session_credential_locked("1", "a@example.com", "org-a")
 
