@@ -1957,11 +1957,10 @@ class AutoSwitchEngine:
         elif (
             trigger in ("at-limit", "failover")
             and self.switcher.account_kind_for(current) != "api_key"
-            and not priority_active_ready
+            and (active_headroom is None or active_headroom <= 0)
         ):
-            # Also behind the ranked accounts, for when none of them can be
-            # switched to (a live `cswap run` session, say). Only for an account
-            # that must be left (a `proactive` one still has quota), and never
+            # Also behind the ranked accounts (all in `cswap run` sessions, say),
+            # only for an account with no quota left or none readable, and never
             # from one API-key account to another.
             ordered = [*ordered, *api_key_candidates]
 
@@ -2075,9 +2074,9 @@ class AutoSwitchEngine:
         unsure = False  # an old reading, or a live login already on the account
         for num in ordered:
             if (transient_failure or systemic or unsure) and num in api_key_candidates:
-                # A ranked account that could not be checked or refreshed keeps
-                # the metered key out, also when only a person can fix the cause
-                # (that one is reported as an error below).
+                # A ranked account whose reading is old or whose login could not
+                # be renewed just now keeps the metered key out; a refused login
+                # or a damaged slot does not.
                 break
             if self._stop.is_set():
                 # Between candidates: each freshen can take a refresh POST.

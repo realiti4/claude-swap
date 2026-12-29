@@ -2994,10 +2994,20 @@ class TestApiKeyAccounts:
         assert outcome is TickOutcome.BLOCKED
         assert h.active_number() == 1
 
+    @pytest.mark.parametrize(
+        "pct, disabled, expected, reason",
+        [
+            (40, False, TickOutcome.NO_ACTION, "already-consuming-priority"),
+            (95, False, TickOutcome.BLOCKED, "no-viable-target"),
+            (40, True, TickOutcome.BLOCKED, "no-viable-target"),
+        ],
+    )
     def test_not_used_when_the_second_read_shows_the_active_account_recovered(
-        self, temp_home
+        self, temp_home, pct, disabled, expected, reason
     ):
         h = self._beside_a_session(temp_home, strategy="priority-consume-first")
+        if disabled:
+            h.switcher.set_account_disabled("1", True)
         now = h.clock.now
         read = TestActiveStaleLanding._read
         before = {
@@ -3005,17 +3015,17 @@ class TestApiKeyAccounts:
             "2": read(_usage7(50, 50, _R_LATER), now),
             "3": UsageEntry(sentinel="api key"),
         }
-        after = {**before, "1": read(_usage7(40, 40, _R_SOON), now)}
+        after = {**before, "1": read(_usage7(pct, pct, _R_SOON), now)}
         # The collection reads three times; the fourth read precedes the switch.
         with patch.object(
             h.switcher, "usage_entries_by_account",
             side_effect=[before, before, before, after],
         ):
             outcome = h.engine.tick()
-        assert outcome is TickOutcome.NO_ACTION
+        assert outcome is expected
         assert h.active_number() == 1
         assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)] == [
-            "already-consuming-priority"
+            reason
         ]
 
     @pytest.mark.parametrize(
