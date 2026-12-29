@@ -23,10 +23,33 @@ from claude_swap import macos_keychain
 pytestmark = pytest.mark.no_keychain_fake
 
 
+SYSTEM_KEYCHAIN = '    "/Library/Keychains/System.keychain"\n'
+LOGIN_KEYCHAIN = '    "/Users/someone/Library/Keychains/login.keychain-db"\n'
+
+
+@pytest.fixture(autouse=True)
+def _forget_search_list(monkeypatch):
+    monkeypatch.setattr(macos_keychain, "_user_keychain_seen", False)
+
+
 def _completed(returncode: int, stdout: str = "", stderr: str = ""):
     return subprocess.CompletedProcess(
         args=["security"], returncode=returncode, stdout=stdout, stderr=stderr
     )
+
+
+def _not_found_with_search_list(search_list):
+    """A fake ``security`` that finds no item and answers ``list-keychains``
+    with ``search_list`` (a completed process, or an exception to raise)."""
+
+    def run(cmd, **_kwargs):
+        if cmd[1] != "list-keychains":
+            return _completed(44)
+        if isinstance(search_list, BaseException):
+            raise search_list
+        return search_list
+
+    return run
 
 
 # ---------------------------------------------------------------------------
@@ -47,6 +70,60 @@ def test_get_password_returns_none_only_on_rc44():
     with patch("claude_swap.macos_keychain.subprocess.run") as run:
         run.return_value = _completed(44)
         assert macos_keychain.get_password("svc", "acct") is None
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda: macos_keychain.get_password("svc", "acct"),
+        lambda: macos_keychain.delete_password("svc", "acct"),
+    ],
+    ids=["get", "delete"],
+)
+class TestNotFoundNeedsAUserKeychain:
+    """rc 44 only means "no such item" in a session that searches the user's
+    keychain. A job outside the login session searches the System one alone."""
+
+    def test_raises_when_only_the_system_keychain_is_searched(self, call):
+        run = _not_found_with_search_list(_completed(0, stdout=SYSTEM_KEYCHAIN))
+        with patch("claude_swap.macos_keychain.subprocess.run", side_effect=run):
+            with pytest.raises(macos_keychain.KeychainError, match="search list"):
+                call()
+
+    @pytest.mark.parametrize(
+        "listed",
+        [
+            LOGIN_KEYCHAIN + SYSTEM_KEYCHAIN,
+            '    "/Volumes/Keys/work.keychain-db"\n' + SYSTEM_KEYCHAIN,
+        ],
+        ids=["login", "custom"],
+    )
+    def test_is_a_plain_miss_when_a_user_keychain_is_searched(self, call, listed):
+        run = _not_found_with_search_list(_completed(0, stdout=listed))
+        with patch("claude_swap.macos_keychain.subprocess.run", side_effect=run):
+            assert call() is None
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            _completed(1, stderr="boom"),
+            subprocess.TimeoutExpired(cmd="security", timeout=5),
+            OSError("no security"),
+        ],
+        ids=["error", "timeout", "missing-binary"],
+    )
+    def test_is_a_plain_miss_when_the_list_cannot_be_read(self, call, answer):
+        run = _not_found_with_search_list(answer)
+        with patch("claude_swap.macos_keychain.subprocess.run", side_effect=run):
+            assert call() is None
+
+    def test_asks_for_the_list_once_while_a_user_keychain_is_there(self, call):
+        run = _not_found_with_search_list(_completed(0, stdout=LOGIN_KEYCHAIN))
+        with patch("claude_swap.macos_keychain.subprocess.run", side_effect=run) as m:
+            call()
+            call()
+        asked = [c for c in m.call_args_list if c.args[0][1] == "list-keychains"]
+        assert len(asked) == 1
 
 
 def test_get_password_raises_on_other_nonzero():
