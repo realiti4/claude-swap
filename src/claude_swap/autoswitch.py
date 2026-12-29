@@ -855,9 +855,9 @@ class AutoSwitchEngine:
         # thread-safe). Reentrant: `stop()` is also a signal handler, and can
         # interrupt the thread that holds it.
         self._stop_lock = threading.RLock()
-        # ``autoswitch.returnAfterLogin``: the recorded account and the live
-        # login agreed at an earlier check of this engine.
-        self._in_step = False
+        # ``autoswitch.returnAfterLogin``: the recorded account that the live
+        # login agreed with at an earlier check of this engine.
+        self._agreed_account: str | None = None
         self._unhealthy_ticks = 0
         # Set once the network cause of an expired active token is logged;
         # cleared when the outage ends so the next one is logged again.
@@ -1617,15 +1617,19 @@ class AutoSwitchEngine:
 
         # ``autoswitch.returnAfterLogin``: a switch and ``cswap add`` write the
         # recorded account and a `/login` does not, so a live login that moved
-        # away from a record it agreed with is a `/login`.
+        # away from a record that stayed where it agreed is a `/login`.
         unsaved_login = False
         if not settings.return_after_login:
-            self._in_step = False
+            self._agreed_account = None
         else:
             former = self.switcher.recorded_account_number()
             if current == former:
-                self._in_step = True
-            elif self._in_step:
+                self._agreed_account = current
+            elif former != self._agreed_account:
+                # The record moved too: a switch, also one whose login is in
+                # another config directory.
+                self._agreed_account = None
+            elif former is not None:
                 # An API-key login is a choice: no slot's stored login can
                 # show that it was saved.
                 api_key = self.switcher.account_kind_for(current) == "api_key"
@@ -1657,9 +1661,11 @@ class AutoSwitchEngine:
                             quarantined.add(former)
                     # No way back: the strategy goes on from the new login.
                     if self.dry_run:
-                        self._in_step = False
+                        self._agreed_account = None
                     else:
                         self.switcher.record_live_account(current, former)
+                        # A `/login` before the next check is still seen.
+                        self._agreed_account = current
 
         if (
             self.switcher.account_kind_for(current) == "api_key"

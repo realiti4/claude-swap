@@ -2927,8 +2927,10 @@ class ClaudeAccountSwitcher:
         )) is True
 
     def record_live_account(self, account_num: str, previous: str | None) -> None:
-        """Record ``account_num`` as active, unless the record is no longer
-        ``previous`` or the live login is no longer that slot's."""
+        """Record ``account_num`` as active, unless in a session shell, or the
+        record is no longer ``previous`` or the login no longer that slot's."""
+        if self._in_session_shell():
+            return
         with FileLock(self.lock_file):
             data = self._get_sequence_data() or {}
             if (
@@ -9776,7 +9778,13 @@ class ClaudeAccountSwitcher:
                     # as it must not read as one to undo.
                     recorded_now = self.recorded_account_number()
                     if recorded_now != target_account:
-                        self.record_live_account(target_account, recorded_now)
+                        try:
+                            self.record_live_account(target_account, recorded_now)
+                        except (LockError, OSError) as e:
+                            self._logger.warning(
+                                f"Account-{target_account} could not be recorded "
+                                f"as active, so a running auto-switch may go back: {e}"
+                            )
                     ref = account_ref(int(target_account), email)
                     if not json_output:
                         print(
@@ -10478,14 +10486,7 @@ class ClaudeAccountSwitcher:
         `remove_account` deleting the session profile of the very shell it
         was running in. Nine call sites is the honest cost of that.
         """
-        cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR")
-        if not cfg_dir:
-            return
-        try:
-            Path(cfg_dir).resolve().relative_to(
-                (self.backup_dir / "sessions").resolve()
-            )
-        except ValueError:
+        if not self._in_session_shell():
             return
         raise SwitchError(
             "This shell is inside a cswap run session profile "
@@ -10493,6 +10494,18 @@ class ClaudeAccountSwitcher:
             "operate on the wrong live store — unset CLAUDE_CONFIG_DIR "
             "or run from a normal shell."
         )
+
+    def _in_session_shell(self) -> bool:
+        cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+        if not cfg_dir:
+            return False
+        try:
+            Path(cfg_dir).resolve().relative_to(
+                (self.backup_dir / "sessions").resolve()
+            )
+        except ValueError:
+            return False
+        return True
 
     def _login_stamp_slot(
         self,

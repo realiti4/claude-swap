@@ -6,10 +6,12 @@ import io
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import call, patch
@@ -10321,7 +10323,8 @@ class TestReturnAfterLogin:
     FAR = 99_999_999_999_000
 
     def _harness(self, temp_home, strategy="best", on=True) -> EngineHarness:
-        h = EngineHarness(temp_home, strategy=strategy, return_after_login=on)
+        kwargs = {"return_after_login": True} if on else {}
+        h = EngineHarness(temp_home, strategy=strategy, **kwargs)
         for num in (1, 2, 3):
             h.seed(num, f"{num}@example.com", expires_at=self.FAR)
         h.make_live("1@example.com", 1)
@@ -10354,10 +10357,7 @@ class TestReturnAfterLogin:
         })
 
     def _returns(self, h) -> list:
-        return [
-            e for e in h.events
-            if isinstance(e, SwitchEvent) and e.trigger == "login-renewed"
-        ]
+        return [e for e in h.events if getattr(e, "trigger", "") == "login-renewed"]
 
     def _reasons(self, h) -> list:
         return [e.reason for e in h.events if isinstance(e, NoSwitchEvent)]
@@ -10392,6 +10392,13 @@ class TestReturnAfterLogin:
         outcome = tick()
 
         if not on:
+            # Only the soonest-reset strategies move, and by their own rule.
+            moved = strategy.endswith("consume-first")
+            assert outcome is (
+                TickOutcome.SWITCHED if moved else TickOutcome.NO_ACTION
+            )
+            assert h.switcher.current_account_number() == ("1" if moved else "2")
+            assert h.active_number() == 1
             assert not self._returns(h)
             return
         assert outcome is TickOutcome.SWITCHED
@@ -10431,14 +10438,13 @@ class TestReturnAfterLogin:
             lambda num, email: why == "session" and num == "1",
         ):
             h.tick_with_usage(fleet)
+            if why == "at-line":  # a second `/login`, one check after the first
+                self._login(h, 3)
             h.tick_with_usage(fleet)
 
-        assert not self._returns(h)
+        returned = [e.to_ref["number"] for e in self._returns(h)]
+        assert returned == ([2] if why == "at-line" else [])
         assert h.active_number() == 2
-        if why == "at-line":
-            self._login(h, 3)
-            h.tick_with_usage(fleet)
-            assert [e.to_ref["number"] for e in self._returns(h)] == [2]
 
     @pytest.mark.parametrize("how", ["switch", "login-add", "login-switch"])
     @pytest.mark.parametrize("strategy", AUTOSWITCH_STRATEGIES)
@@ -10459,6 +10465,48 @@ class TestReturnAfterLogin:
 
         assert not self._returns(h)
         assert h.active_number() == 2
+
+    @pytest.mark.parametrize("dry_run", [False, True])
+    def test_a_record_that_moved_by_itself_is_a_switch(self, temp_home, dry_run):
+        # A switch from another config directory writes the shared record and
+        # leaves the login here as it was.
+        h = self._harness(temp_home)
+        h.engine.stop()
+        h.engine = h._make_engine(dry_run=dry_run)
+        h.tick_with_usage(self._fleet(h))
+        data = h.switcher._get_sequence_data() | {"activeAccountNumber": 3}
+        h.switcher._write_json(h.switcher.sequence_file, data)
+
+        h.tick_with_usage(self._fleet(h))
+
+        assert not [e for e in h.events if isinstance(e, SwitchEvent)]
+        assert "login-not-saved" not in self._reasons(h)
+        assert h.active_number() == 3
+
+    @pytest.mark.parametrize("why", ["session-shell", LockError, OSError])
+    def test_asking_for_the_live_account_answers_without_recording_it(
+        self, temp_home, monkeypatch, why
+    ):
+        h = self._harness(temp_home, on=False)
+        login = self._login(h, 2)
+        lock = nullcontext()
+        if why == "session-shell":
+            inside = h.switcher.backup_dir / "sessions" / "2-2-example-com"
+            inside.mkdir(parents=True)
+            (inside / ".credentials.json").write_text(login)
+            shutil.copy(temp_home / ".claude.json", inside)
+            monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(inside))
+        else:
+            lock = patch("claude_swap.switcher.FileLock", side_effect=why("busy"))
+
+        with lock, patch.object(h.switcher._logger, "warning") as warning:
+            result = h.switcher.switch_to("2", json_output=True)
+
+        assert result["reason"] == "already-active"
+        assert h.active_number() == 1
+        assert ("may go back" in str(warning.call_args_list)) == (
+            why != "session-shell"
+        )
 
     def test_an_api_key_login_is_a_choice(self, temp_home):
         h = self._harness(temp_home)
@@ -10521,30 +10569,14 @@ class TestReturnAfterLogin:
         assert not self._returns(h)
         assert h.switcher.current_account_number() == "2"
 
-    def test_a_dry_run_says_it_would_go_back_and_writes_nothing(self, temp_home):
+    @pytest.mark.parametrize("why", [None, "at-line", "session"])
+    def test_a_dry_run_only_says_what_it_would_do(self, temp_home, why):
         h = self._harness(temp_home)
         h.engine.stop()
         h.engine = h._make_engine(dry_run=True)
         h.tick_with_usage(self._fleet(h))
         # Not saved: a dry run stores nothing, so it does not wait for that.
         self._login(h, 2, saved=False)
-        before = h.switcher.sequence_file.read_text()
-
-        h.tick_with_usage(self._fleet(h))
-
-        [event] = self._returns(h)
-        assert event.dry_run and event.to_ref["number"] == 1
-        assert h.switcher.sequence_file.read_text() == before
-        assert not h.state()
-        assert h.switcher.current_account_number() == "2"
-
-    @pytest.mark.parametrize("why", ["at-line", "session"])
-    def test_a_dry_run_that_goes_on_does_not_go_back_later(self, temp_home, why):
-        h = self._harness(temp_home)
-        h.engine.stop()
-        h.engine = h._make_engine(dry_run=True)
-        h.tick_with_usage(self._fleet(h))
-        self._login(h, 2)
         before = h.switcher.sequence_file.read_text()
         first = (95, 50, 50) if why == "at-line" else (50, 50, 50)
 
@@ -10554,10 +10586,13 @@ class TestReturnAfterLogin:
             lambda num, email: why == "session" and num == "1",
         ):
             h.tick_with_usage(self._fleet(h, pcts=first))
+        # One that went on from the new login does not go back later.
         h.tick_with_usage(self._fleet(h))
 
-        assert not self._returns(h)
+        returned = [(e.dry_run, e.to_ref["number"]) for e in self._returns(h)]
+        assert returned == ([] if why else [(True, 1)] * 2)
         assert h.switcher.sequence_file.read_text() == before
+        assert not h.state()
 
     @pytest.mark.parametrize(
         "refusal", ["invalid_grant", "identity-conflict", "transient"]
@@ -10626,23 +10661,8 @@ class TestReturnAfterLogin:
         assert "Account-1" in error.message
         assert h.active_number() == 2
 
-    def test_a_switch_made_during_the_check_stands(self, temp_home):
-        h = self._harness(temp_home)
-        h.tick_with_usage(self._fleet(h))
-        self._login(h, 2)
-
-        def switched_meanwhile(num, email):
-            h.switcher.switch_to("3", json_output=True)
-            return "ok"
-
-        with patch.object(h.engine, "_freshen_target", switched_meanwhile):
-            h.tick_with_usage(self._fleet(h))
-
-        assert self._reasons(h)[-1] == "active-changed"
-        assert not self._returns(h)
-        assert h.active_number() == 3
-
-    def test_a_switch_still_being_written_stands(self, temp_home):
+    @pytest.mark.parametrize("still_writing", [False, True])
+    def test_a_switch_made_during_the_check_stands(self, temp_home, still_writing):
         # A switch writes the live login first and its record last, under
         # cswap's lock: between the two it looks like a `/login`.
         h = self._harness(temp_home)
@@ -10660,18 +10680,22 @@ class TestReturnAfterLogin:
 
         other = threading.Thread(target=finish_the_switch)
 
-        def switching_meanwhile(num, email):
-            other.start()
-            held.wait()
+        def switched_meanwhile(num, email):
+            if still_writing:
+                other.start()
+                held.wait()
+            else:
+                h.switcher.switch_to("3", json_output=True)
             return "ok"
 
-        with patch.object(h.engine, "_freshen_target", switching_meanwhile):
+        with patch.object(h.engine, "_freshen_target", switched_meanwhile):
             h.tick_with_usage(self._fleet(h))
-        other.join()
+        if still_writing:
+            other.join()
 
         assert not self._returns(h)
         assert self._reasons(h)[-1] == "active-changed"
-        assert h.switcher.current_account_number() == "2"
+        assert h.active_number() == (2 if still_writing else 3)
 
     @pytest.mark.parametrize("live, previous", [(2, "3"), (3, "1")])
     def test_only_an_unmoved_record_and_login_are_recorded(
