@@ -207,8 +207,7 @@ class ActiveCredentials(NamedTuple):
     A degraded credential may be adopted or served, but its refresh token
     must never be consumed — POSTing a superseded one-time rt yields
     invalid_grant and a false dead-token strike on a live account.
-    ``item_behind`` is the Keychain item where ``value`` holds the file's login
-    in its place (``_login_over_item``): Claude Code still reads the item.
+    ``item_behind`` is the item Claude Code reads where ``value`` is the file's.
     """
 
     value: str | None
@@ -217,15 +216,13 @@ class ActiveCredentials(NamedTuple):
     item_behind: str | None = None
 
 
-#: How far apart two `refreshTokenExpiresAt` values may sit and still be one
-#: login. See `_login_over_item` and `_live_is_own_newer_generation`.
+#: The most two `refreshTokenExpiresAt` values of one login differ by.
 _LINEAGE_STAMP_JITTER_MS = 5_000
 
 
 def _login_over_item(item: str, logger: logging.Logger) -> str | None:
-    """The Keychain ``item`` holding the login of ``.credentials.json`` instead
-    of its own, or None to keep the item. Claude Code can store a refresh in
-    the file alone, and blank both tokens of the item once that is refused.
+    """The Keychain ``item`` with the login of ``.credentials.json`` in it, or
+    None to keep it. A refresh can reach the file alone, the item then blanked.
     """
     try:
         text = get_credentials_path().read_text(encoding="utf-8")
@@ -836,10 +833,8 @@ class CredentialStore:
         raw ``sk-ant-…`` string — callers distinguish it via ``looks_like_api_key``.
         Non-mutating.
 
-        A Keychain item that answers is served, unless the file holds a later
-        login of the same sign-in, or a login beside a blanked item (an
-        expired one only where both are dated): then the file's login is served
-        inside the item's object (:func:`_login_over_item`).
+        A Keychain item that answers is served, with the file's login in it
+        where that one is later or the item blanked (:func:`_login_over_item`).
 
         One environment has a last step after those: with ``CLAUDE_CONFIG_DIR``
         naming the default profile, the unsuffixed OAuth item is read when

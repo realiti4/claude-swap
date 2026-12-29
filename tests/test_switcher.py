@@ -45,6 +45,7 @@ from claude_swap.paths import (
 )
 from claude_swap.pin import PIN_DIRNAME, PIN_IDENTITY_FILENAME
 from claude_swap.session import SessionManager, keychain_service_name, mark_session_stale
+from claude_swap.session import session_dir_for
 from claude_swap.settings import set_setting, settings_path
 from claude_swap.credentials import ActiveCredentials, CredentialStore
 from claude_swap.process_detection import ClaudeSession
@@ -21090,11 +21091,22 @@ class TestLoginOnlyInTheCredentialsFile:
         s._usage_store.record({"1": strike}, {"1": (self._E1, "")})
         assert s._slot_token_dead("1", self._E1) is False
 
+    @pytest.mark.parametrize("renewed", [False, True])  # in the session profile
     @pytest.mark.parametrize("preset", [False, True])
-    def test_run_gives_claude_code_the_login_of_the_file(self, monkeypatch, preset):
+    def test_run_gives_claude_code_the_login_of_the_file(
+        self, monkeypatch, preset, renewed
+    ):
         # The stored login has the file's refresh token, not its access token.
         stored = self._login("rt-new", "sk-stored", self._FUTURE)
         s = self._world(item=self._blank, file=self._new, backup=stored)
+        profile = session_dir_for(s.backup_dir, "1", self._E1)
+        if renewed:
+            profile.mkdir(parents=True)
+            later = self._login("rt-later", "sk-later", self._FUTURE)
+            (profile / ".credentials.json").write_text(later)
+            status = {"loggedIn": True, "authMethod": "claude.ai", "email": self._E1}
+            probe = MagicMock(return_value=MagicMock(returncode=0, stdout=json.dumps(status)))
+            monkeypatch.setattr("claude_swap.session.subprocess.run", probe)
         if preset:
             monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(self.home / "other"))
         monkeypatch.setattr("claude_swap.session.shutil.which", lambda name: name)
@@ -21102,9 +21114,10 @@ class TestLoginOnlyInTheCredentialsFile:
         with self._server() as post, pytest.raises(SystemExit), \
              patch.object(manager, "_exec", side_effect=SystemExit) as launch:
             manager.run("1", [])
-        assert "CLAUDE_CONFIG_DIR" not in launch.call_args.kwargs["env"]
-        assert self._held() == "rt-new"
-        assert not manager.sessions_dir.exists()
+        used = launch.call_args.kwargs["env"].get("CLAUDE_CONFIG_DIR")
+        assert used == (str(profile) if renewed else None)
+        assert self._held() == ("" if renewed else "rt-new")
+        assert manager.sessions_dir.exists() == renewed
         post.assert_not_called()
 
     def test_a_custom_profile_is_written_not_the_default_item(self, monkeypatch):

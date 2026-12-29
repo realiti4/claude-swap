@@ -903,9 +903,10 @@ class SessionManager:
             and current == (email, org_uuid)
             and self._default_login_signed_out()
         )
-        if signed_out:
-            # Claude Code reads a blanked Keychain item before the file, which
-            # may still hold this slot's login: write it there and ask again.
+        # Claude Code reads a blanked Keychain item before the file: write the
+        # file's login there, unless a session may have renewed it in its profile.
+        profile = session_dir_for(self.switcher.backup_dir, account_num, email)
+        if signed_out and not _holds_login(profile):
             os.environ.pop("CLAUDE_CONFIG_DIR", None)
             try:
                 self.switcher._reseat_keychain_item(
@@ -1103,8 +1104,7 @@ class SessionManager:
         finally:
             if preset is not None:
                 os.environ["CLAUDE_CONFIG_DIR"] = preset
-        # What plain claude reads: the Keychain item, also where the login
-        # served is the file's.
+        # What plain claude reads: the Keychain item, also behind the file's login.
         value = active.item_behind or active.value
         if value is None or active.keychain_unavailable or active.degraded:
             return False

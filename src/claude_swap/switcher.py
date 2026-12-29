@@ -956,11 +956,8 @@ class ClaudeAccountSwitcher:
         self, *, capture: bool = False
     ) -> ActiveCredentials:
         """The store's read, but beside a blanked Keychain item a ``capture``
-        gets that item. Any other read gets the file's login where both have
-        the same sign-in date. Else it does only if its account ids name no
-        other account and the slot the config names (the recorded active slot
-        while a pin stands) holds the same refresh token, an earlier login or
-        none: once a pin has run, only the same refresh token.
+        gets that item, and any other read gets the file's login only where
+        both have one sign-in date or ``_file_login_may_replace_blank``.
         """
         active = self._store._read_active_credentials()
         item = active.item_behind
@@ -977,9 +974,7 @@ class ClaudeAccountSwitcher:
 
     def _file_login_may_replace_blank(self, login: str) -> bool:
         """The undated case of :meth:`_read_active_credentials`. False on any
-        error.
-
-        Must not read the active login: it runs inside that read.
+        error. Must not read the active login: it runs inside that read.
         """
         try:
             data = self._get_sequence_data() or {}
@@ -6870,9 +6865,7 @@ class ClaudeAccountSwitcher:
                             sentinel=USAGE_FOREIGN_CREDENTIAL, sent=True
                         )
                     if self._active_verdict().item_behind:
-                        self._reseat_keychain_item(
-                            account_num, email, org_uuid, creds
-                        )
+                        self._reseat_keychain_item(account_num, email, org_uuid, creds)
                 return FetchRecord(
                     usage=outcome.usage,
                     error=outcome.error,
@@ -7499,14 +7492,12 @@ class ClaudeAccountSwitcher:
     def _reseat_keychain_item(
         self, account_num: str, email: str, org_uuid: str, login: str
     ) -> None:
-        """Give Claude Code ``login`` where only ``.credentials.json`` holds it
-        and it is the slot's stored one: Claude Code reads the Keychain item
-        first, and stays logged out on a blanked one. Never raises.
+        """Write ``login``, the slot's stored one, to the Keychain item where
+        only ``.credentials.json`` holds it. Never raises.
         """
         fingerprint = oauth.credential_fingerprint(login)
-        # shortcut: one write that worked per login in a process, so an item
-        # Claude Code blanks again is not rewritten on every pass. It then
-        # stays as it is until another login or a restart.
+        # shortcut: one write that worked per login in a process: an item Claude
+        # Code blanks again stays so until another login or a restart.
         if fingerprint in self._reseated:
             return
 
