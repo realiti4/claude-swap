@@ -336,8 +336,8 @@ class AutoScreen(Screen):
     def _candidates_text(
         self, snap: AccountsSnapshot, active_number: str | None
     ) -> Text:
-        """The accounts the engine would switch to, in its own order, then the
-        other switchable ones by headroom against their own switch lines."""
+        """Who would follow, in the engine's own order, then the other
+        switchable ones by headroom against their own switch lines."""
         # The rows' figures read the same window set and lines as the engine:
         # autoswitch.model, each account's own line (its policy threshold, else
         # the session threshold, `_settings` being what `_set_threshold`

@@ -236,11 +236,10 @@ def rank_switch_candidates(
 def _with_active_at_its_line(
     snap: AccountsSnapshot, settings: AutoSwitchSettings, active_number: str
 ) -> AccountsSnapshot:
-    """``snap`` with one window of the active account raised to its line: the
-    binding window if that is the 5h or the 7d one, else the 5h one.
+    """``snap`` with the window binding the active account raised to its line.
 
-    For an account the engine stays on, so every window it reports is under
-    its line and the raise lowers no figure.
+    For an account the engine stays on, so it has such a window, under its
+    line, and the raise lowers no figure.
     """
     active = next(acc for acc in snap.accounts if acc.number == active_number)
     rules = _engine_rules(_models=parse_model_names(settings.model))
@@ -248,16 +247,20 @@ def _with_active_at_its_line(
         settings, policies={active_number: active.policy}
     )[active_number]
     usage = active.usage.last_good
-    if rules._binding(usage, settings, line).label == "7d":
-        key, label = "seven_day", "7d"
-    else:
-        key, label = "five_hour", oauth.FIVE_HOUR_LABEL
-    window = usage.get(key)
-    raised = {
-        **(window if isinstance(window, dict) else {}),
-        "pct": window_line(label, line, settings.weekly_threshold),
-    }
-    entry = replace(active.usage, last_good={**usage, key: raised})
+    label = rules._binding(usage, settings, line).label
+    pct = window_line(label, line, settings.weekly_threshold)
+    key = {oauth.FIVE_HOUR_LABEL: "five_hour", "7d": "seven_day"}.get(label)
+    if key:
+        raised = {key: {**usage[key], "pct": pct}}
+    else:  # a per-model window
+        raised = {"scoped": [
+            {**s, "pct": pct}
+            if isinstance(s, dict) and s.get("name") == label
+            and isinstance(s.get("pct"), (int, float))
+            else s
+            for s in usage["scoped"]
+        ]}
+    entry = replace(active.usage, last_good={**usage, **raised})
     return replace(
         snap,
         accounts=tuple(

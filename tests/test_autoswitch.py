@@ -10263,24 +10263,19 @@ _FOLLOWS = {
     "own-line": ({"weekly_threshold": 95}, 70, (60, 20), (70, 20)),
     "weekly-line": ({"weekly_threshold": 95}, 70, (20, 60), (20, 95)),
     "model-binds-without-a-5h-figure": (
-        {"model": "Fable"}, None, (None, 10, 50), (90, 10, 50)),
+        {"model": "Fable"}, None, (None, 10, 50), (None, 10, 90)),
 }
 
 
-@pytest.mark.parametrize("case", _FOLLOWS)
-@pytest.mark.parametrize(
-    ("strategy", "expected"),
-    [("best", "4"), ("weekly-first", "3"), ("consume-first", "3"),
-     ("priority-consume-first", "3")],
-)
-def test_next_best_names_who_follows(
-    temp_home: Path, strategy: str, expected: str, case: str
-):
-    """While the engine stays, the first row is whom a check takes once the
-    active account is at its line. Under ``best`` the rows go by headroom."""
-    settings, own_line, figures, at_line = _FOLLOWS[case]
+def _who_follows(
+    temp_home: Path, strategy: str, settings: dict, own_line: int | None,
+    figures: tuple, at_line: tuple, peer_figures: tuple,
+) -> tuple[list[str], list[str]]:
+    """``(ordered, picked)``: the screen's rows while "1" stays on ``figures``,
+    and whom a check takes once it reads ``at_line``. The peers are "2" up, and
+    the weekly resets run in number order."""
     h = EngineHarness(temp_home, strategy=strategy, **settings)
-    for num in (1, 2, 3, 4):
+    for num in range(1, len(peer_figures) + 2):
         h.seed(num, f"user{num}@example.com")
     h.make_live("user1@example.com", 1)
     h.engine = h._make_engine(dry_run=True)
@@ -10295,8 +10290,7 @@ def test_next_best_names_who_follows(
             usage["scoped"] = [{"name": "Fable", "pct": fable}]
         return _entry_for(usage, h.clock.now)
 
-    # Weekly resets run 1, 2, 3, 4 and headroom 4, 3, 2. "2" is over its line.
-    peers = {"2": entry(2, 95, 10), "3": entry(3, 40, 20), "4": entry(4, 10, 30)}
+    peers = {str(num): entry(num, *pcts) for num, pcts in enumerate(peer_figures, 2)}
     entries = {"1": entry(1, *figures), **peers}
 
     with patch.object(h.switcher, "_collect_usage_entries", return_value=entries):
@@ -10304,11 +10298,43 @@ def test_next_best_names_who_follows(
     ordered, note = tui_data.rank_switch_candidates(
         snap, h.settings, h.clock.now, snap.active_number, state={},
     )
+    assert note == tui_data.STAYING
     h.tick_with_entries(entries)
     assert not [e for e in h.events if isinstance(e, SwitchEvent)], h.events
     h.tick_with_entries({"1": entry(1, *at_line), **peers})
 
     picked = [str(e.to_ref["number"]) for e in h.events if isinstance(e, SwitchEvent)]
-    assert picked == [expected], h.events
-    assert note == tui_data.STAYING
+    return ordered, picked
+
+
+@pytest.mark.parametrize("case", _FOLLOWS)
+@pytest.mark.parametrize(
+    ("strategy", "expected"),
+    [("best", "4"), ("weekly-first", "3"), ("consume-first", "3"),
+     ("priority-consume-first", "3")],
+)
+def test_next_best_names_who_follows(
+    temp_home: Path, strategy: str, expected: str, case: str
+):
+    """While the engine stays, the first row is whom a check takes once the
+    active account is at its line. Under ``best`` the rows go by headroom."""
+    # Headroom 4, 3, 2. "2" is over its line.
+    ordered, picked = _who_follows(
+        temp_home, strategy, *_FOLLOWS[case], ((95, 10), (40, 20), (10, 30))
+    )
+
+    assert picked == [expected]
     assert ordered[:1] == ([] if strategy == "best" else picked), ordered
+
+
+@pytest.mark.parametrize("strategy", ["consume-first", "weekly-first"])
+def test_next_best_names_who_follows_a_model_window(temp_home: Path, strategy: str):
+    """A per-model window binds the active account under a weekly line, and each
+    peer is over one of its lines with a few points left."""
+    ordered, picked = _who_follows(
+        temp_home, strategy, {"model": "Fable", "weekly_threshold": 97}, None,
+        (10, 20, 80), (10, 20, 97), ((10, 98), (94, 10)),
+    )
+
+    assert picked == ["3"]
+    assert ordered[:1] == picked, ordered
