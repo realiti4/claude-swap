@@ -20860,6 +20860,11 @@ def _timed_login(who: str, generation: int, hours: float, signed: int = 10) -> s
         "refreshTokenExpiresAt": now + signed * 86_400_000}})
 
 
+# What Claude Code leaves in the Keychain item after a refused refresh.
+_EMPTIED_ITEM = json.dumps(
+    {"claudeAiOauth": {"accessToken": "", "refreshToken": "", "expiresAt": 0}})
+
+
 class TestLoginOnlyTheCredentialsFileHolds:
     """macOS: a ``/login`` made while the Keychain is locked writes
     ``.credentials.json`` alone, and the item keeps the older login."""
@@ -20907,7 +20912,8 @@ class TestLoginOnlyTheCredentialsFileHolds:
             {num: (f"{num}@example.com", f"org-{num}")})
 
     @pytest.mark.parametrize("path", ["check", "switch"])
-    @pytest.mark.parametrize("case", ["active", "other", "empty-slot", "unnamed"])
+    @pytest.mark.parametrize(
+        "case", ["active", "other", "empty-slot", "unnamed", "emptied-item"])
     def test_it_is_saved_in_its_accounts_slot(self, mac, case, path):
         who = "2" if case == "other" else "1"
         new = _timed_login(who, 2, 8, signed=30)
@@ -20922,6 +20928,9 @@ class TestLoginOnlyTheCredentialsFileHolds:
             self.kc.data[self.ITEM] = self.stored("1")
         if case == "empty-slot":
             self.switcher()._delete_account_credentials("1", "1@example.com")
+        if case == "emptied-item":
+            self.strike("1")
+            self.kc.data[self.ITEM] = _EMPTIED_ITEM
         item = self.kc.data[self.ITEM]
 
         if path == "check":
@@ -20945,8 +20954,9 @@ class TestLoginOnlyTheCredentialsFileHolds:
         (("2", 2, 8, 30), {"2": ("2", 1, 9, 30)}, None, "2"),
         (("1", 2, -1), {"1": ("1", 1, -2)}, ("1", 1, -2), ""),
         (("4", 2, 8), {}, None, ""),
+        (("1", 2, 4), {"1": ("1", 3, 8)}, _EMPTIED_ITEM, "1"),
     ], ids=["renewed", "renewed-then-refused", "item-later", "later-sign-in",
-            "refused-but-later", "ended", "no-account"])
+            "refused-but-later", "ended", "no-account", "renewed-item-emptied"])
     def test_an_older_or_unplaced_login_takes_no_slot(
         self, mac, login, slots, item, refused
     ):
@@ -20954,7 +20964,8 @@ class TestLoginOnlyTheCredentialsFileHolds:
         for num, held in slots.items():
             self.store(num, _timed_login(*held))
         if item:
-            self.kc.data[self.ITEM] = _timed_login(*item)
+            self.kc.data[self.ITEM] = (
+                item if item == _EMPTIED_ITEM else _timed_login(*item))
         if refused:
             self.strike(refused)
         before = [self.stored(n) for n in "123"]
@@ -20985,16 +20996,21 @@ class TestLoginOnlyTheCredentialsFileHolds:
 
         assert [self.stored(n) for n in "123"] == before
 
-    @pytest.mark.parametrize("live", [False, True], ids=["no-token-pair", "live-one"])
-    def test_a_file_with_no_other_login_is_not_asked_about(self, mac, live):
+    @pytest.mark.parametrize("case", ["no-token-pair", "ended", "live-one"])
+    def test_a_file_with_no_other_login_is_not_asked_about(self, mac, case):
         new = _timed_login("1", 2, 8)  # no slot stores it
         self.kc.data[self.ITEM] = new
-        self.file.write_text(new if live else '{"mcpOAuth": {}}')
+        self.file.write_text({
+            "no-token-pair": '{"mcpOAuth": {}}',
+            "ended": _timed_login("1", 3, -1),
+            "live-one": new,
+        }[case])
         with patch.object(macos_keychain, "get_password",
                           wraps=self.kc.get_password) as read:
             self.switcher()._save_file_login()
 
-        assert (self.asked, read.called) == ([], live)
+        # The Keychain is read only for a file that holds a current login.
+        assert (self.asked, read.called) == ([], case == "live-one")
 
     def test_the_server_is_asked_once_for_a_login(self, mac):
         self.file.write_text(_timed_login("4", 2, 8))  # an account with no slot

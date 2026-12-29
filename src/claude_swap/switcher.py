@@ -7456,8 +7456,9 @@ class ClaudeAccountSwitcher:
 
         With the Keychain locked, as over ssh, a ``/login`` writes the file
         alone, and the item keeps the older login, which is the one a read
-        serves. A login a slot already stores is not asked about. Best effort:
-        it fails no check and no switch.
+        serves. A login whose access token has ended, or that a slot already
+        stores, is not asked about. Best effort: it fails no check and no
+        switch.
         """
         if self.platform != Platform.MACOS:
             return
@@ -7466,7 +7467,11 @@ class ClaudeAccountSwitcher:
             if not path.exists():
                 return
             login = path.read_text(encoding="utf-8")
-            if not self._has_oauth_token_pair(login):
+            # An ended token is the file's ordinary state on a Mac, so it
+            # costs no Keychain read.
+            if not self._has_oauth_token_pair(login) or oauth.is_oauth_token_expired(
+                oauth.extract_oauth_data(login).get("expiresAt")
+            ):
                 return
             live = self._read_active_credentials()
             fingerprint = oauth.credential_fingerprint(login)
@@ -7551,7 +7556,9 @@ class ClaudeAccountSwitcher:
         ``from_file``. That file may also hold what a switch wrote, renewed in
         the Keychain item alone since. So the slot takes it only as a later copy
         (:func:`_is_later_copy`) of its own login, refused or not, and for the
-        recorded active account of the item's login too.
+        recorded active account of the item's login too. One of those without a
+        full token pair, such as an item Claude Code has emptied, orders
+        nothing.
 
         Returns the slot that holds the login afterwards, else None. Raises
         :class:`LockError` while a lock is held elsewhere and
@@ -7615,11 +7622,15 @@ class ClaudeAccountSwitcher:
             ) or self._backup_is_ahead(num, email, current, dated=False):
                 return None
             if from_file:
-                held = [stored] if self._has_oauth_token_pair(stored) else []
+                held = [stored]
                 data = self._get_sequence_data() or {}
                 if str(data.get("activeAccountNumber")) == num:
                     held.append(self._read_credentials() or "")
-                if not all(_is_later_copy(current, login) for login in held):
+                if not all(
+                    _is_later_copy(current, login)
+                    for login in held
+                    if self._has_oauth_token_pair(login)
+                ):
                     return None
             self._write_account_credentials(num, email, current)
             self._logger.info("Saved a new login in account %s's backup.", num)
