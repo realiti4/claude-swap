@@ -625,12 +625,7 @@ def _is_later_copy(stored: str, live: str) -> bool:
 class ClaudeAccountSwitcher:
     """Multi-account switcher for Claude Code."""
 
-    def __init__(
-        self, debug: bool = False, interactive: bool = False, read_only: bool = False
-    ):
-        # read_only: no data migration (the legacy backup directory still moves,
-        # or there is no store to read), and no usage pass renews or saves a login.
-        self._read_only = read_only
+    def __init__(self, debug: bool = False, interactive: bool = False):
         self.home = Path.home()
         self.platform = Platform.detect()
         self.backup_dir = get_backup_root()
@@ -726,8 +721,7 @@ class ClaudeAccountSwitcher:
         # aborts construction. No-op on fresh installs / once recorded.
         from claude_swap.migrations import run_migrations
 
-        if not read_only:
-            run_migrations(self)
+        run_migrations(self)
 
     def _is_running_in_container(self) -> bool:
         """Check if running inside a container."""
@@ -3007,7 +3001,7 @@ class ClaudeAccountSwitcher:
         not get the predecessor's uuid stamped on it). Caller must NOT hold
         ``self.lock_file``.
         """
-        if not uuid or self._read_only:
+        if not uuid:
             return
         with FileLock(self.lock_file):
             data = self._get_sequence_data() or {}
@@ -5177,7 +5171,7 @@ class ClaudeAccountSwitcher:
             "organizationUuid" not in acc
             for acc in data.get("accounts", {}).values()
         )
-        if needs_migration and not self._read_only:
+        if needs_migration:
             self._migrate_org_fields()
             data = self._get_sequence_data()  # Re-read after migration
         return data
@@ -6869,12 +6863,6 @@ class ClaudeAccountSwitcher:
             )
             return FetchRecord(error="store-unmirrored")
 
-        if self._read_only:
-            # All below renews or restores. A refused token is stamped, not
-            # recorded as an error: that backoff would hold up a live run too.
-            stamp = oauth.access_token_fingerprint(creds) if force_refresh else None
-            return FetchRecord(sentinel=USAGE_TOKEN_EXPIRED, sent=sent, rejected_fp=stamp)
-
         # Attribution against the slot's
         # stored backup decides HOW to recover, never whether to give up
         # outright: attributable live → refresh it; unattributable live but
@@ -7538,8 +7526,6 @@ class ClaudeAccountSwitcher:
                         )
                     return
                 self._provenance_warned.discard((account_num, email, "resync"))
-            if self._read_only:
-                return
             with (
                 FileLock(self.lock_file),
                 claude_credentials_lock(),
@@ -7655,17 +7641,6 @@ class ClaudeAccountSwitcher:
         # through the locked-refresh path (refreshes an expired token under
         # Claude Code's own lock protocol, owner or not).
         if is_active:
-            # A read-only switcher cannot renew a refused token, so it does
-            # not ask with it again, unless _fetch_active_usage would not
-            # renew it either and has its own answer.
-            if (
-                self._read_only
-                and rejected_fp
-                and rejected_fp == oauth.access_token_fingerprint(creds)
-                and not self._active_read_degraded
-                and not os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR")
-            ):
-                return FetchRecord(sentinel=USAGE_TOKEN_EXPIRED)
             return self._fetch_active_usage(
                 str(num), email, creds, org_uuid, last_usage
             )
@@ -7716,16 +7691,8 @@ class ClaudeAccountSwitcher:
             # a grant the profile may already have consumed (invalid_grant,
             # and a healthy slot struck), or rotate a family that a claude
             # behind the unreadable record still owns.
-            # A read-only switcher adopts nothing: its profile serves only
-            # where it is ahead of the backup, else the backup does.
             try:
-                if self._read_only:
-                    ahead = self._session_profile_ahead(str(num), email, org_uuid)
-                    adopted = None if ahead else False
-                else:
-                    adopted = self._adopt_session_credential(
-                        str(num), email, org_uuid
-                    )
+                adopted = self._adopt_session_credential(str(num), email, org_uuid)
             except LockError:
                 adopted = None
             except Exception as e:
@@ -7755,10 +7722,8 @@ class ClaudeAccountSwitcher:
                     str(num), email, session_creds, rejected_fp, last_usage
                 )
 
-        if (
-            self._read_only
-            or has_live_session
-            or self._is_default_login_from_another_profile(email, org_uuid)
+        if has_live_session or self._is_default_login_from_another_profile(
+            email, org_uuid
         ):
             # No profile credential to read (wiped under the session, or
             # unreadable): the backup copy serves read-only, and once the
@@ -7805,7 +7770,7 @@ class ClaudeAccountSwitcher:
         rather than failing; the refused token is stamped on the row so no
         pass asks again until the credential has changed. Every other error
         keeps its identity, a 429 above all, since that budget is the
-        account's. A read-only switcher sends idle slots' backups here too."""
+        account's."""
         stamp = oauth.access_token_fingerprint(creds)
         if stamp is not None and stamp == rejected_fp:
             return FetchRecord(sentinel=USAGE_TOKEN_EXPIRED)
@@ -8115,11 +8080,10 @@ class ClaudeAccountSwitcher:
         or carries no finite expiry time, which has nothing to verify with;
         for a degraded read, whose bytes may be a stale copy; and for a strike
         recorded without a fingerprint, which cannot be told apart from the
-        live generation. A read-only switcher saves no login, and a failed
-        attempt would start the row's backoff.
+        live generation.
         """
         _num, _email, _org_name, _org_uuid, is_active, creds, _alias = account_info
-        if not is_active or self._active_read_degraded or self._read_only:
+        if not is_active or self._active_read_degraded:
             return False
         live = oauth.extract_oauth_data(creds)
         if not (live and live.get("accessToken") and live.get("refreshToken")):
@@ -8250,7 +8214,7 @@ class ClaudeAccountSwitcher:
         stays nominated without another look until its worker has run.
         """
         num, email, _org_name, org_uuid, is_active, _creds, _alias = account_info
-        if is_active or self._read_only:
+        if is_active:
             return False
         slot = str(num)
         now = time.monotonic()

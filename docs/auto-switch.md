@@ -78,10 +78,6 @@ Claude Code asks because continuing shares the conversation's history with the a
 
 This behaviour is recent and still changing; Claude Code's [changelog](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md) has the details for your version.
 
-## Dry run
-
-A dry run (`cswap auto --dry-run`) never switches and never changes a login or the account list; it still asks usage and caches the answers, and shows an expired or refused token as expired instead of renewing it. It may therefore report a switch that a live run would not make, because the live run renews the token and stays.
-
 ## Cron and systemd timers
 
 For cron/systemd timers, `--once` reports the outcome in its exit code (`0` switched, `1` error, `2` nothing to do, `3` blocked: no viable target, `130`/`143` check stopped by Ctrl-C/SIGTERM), and `--json` emits one JSON event per line:
