@@ -7,6 +7,7 @@ import json
 import logging
 import shutil
 import sys
+import time
 from importlib.machinery import ModuleSpec
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
@@ -15,10 +16,18 @@ import pytest
 
 from claude_swap import oauth, pin, settings, transfer
 from claude_swap import session as session_mod
+from claude_swap.autoswitch import AutoSwitchEngine
 from claude_swap.credentials import ActiveCredentials
-from claude_swap.exceptions import ClaudeSwitchError, CredentialReadError
+from claude_swap.exceptions import (
+    ClaudeCodeLockTimeout,
+    ClaudeSwitchError,
+    CredentialReadError,
+    SessionError,
+)
+from claude_swap.locking import FileLock
 from claude_swap.paths import get_credentials_path
 from claude_swap.switcher import ClaudeAccountSwitcher
+from claude_swap.usage_store import FetchRecord
 
 SLOTS = {"a": "1", "b": "2", "c": "3"}
 FAR = 99_999_999_000_000
@@ -1368,3 +1377,427 @@ def test_without_a_pin_the_package_is_not_asked(temp_home, monkeypatch, state):
     assert env == {"A": "1"}
     assert not imported
     assert not read.mock_calls
+
+
+# A new login the machine cannot place: the server names its account.
+
+# C signs in anew: a sign-in date that no stored login has.
+NEW = login("c", 2, stamp="c")
+
+
+@pytest.fixture
+def lookups(monkeypatch):
+    """The profile endpoint, counted; the usage endpoint accepts every token."""
+    reading = {"five_hour": {"pct": 1.0}, "seven_day": {"pct": 1.0}}
+    monkeypatch.setattr(oauth, "try_fetch_usage_for_account",
+                        Mock(return_value=oauth.UsageOutcome(reading)))
+    asked = Mock(side_effect=profile_of)
+    monkeypatch.setattr(LOOKUP, asked)
+    return asked
+
+
+def signed_in(config: str, *, pinned: bool = False, live: str = NEW) -> Machine:
+    """A machine whose live login is ``live``, the config naming ``config``."""
+    machine = Machine()
+    if pinned:
+        machine.pin()
+    machine.name_in_config(config)
+    machine.s._write_credentials(live)
+    now = [time.time()]
+    machine.s._usage_store.clock = lambda: now[0]
+    machine.later = lambda by=3600: now.__setitem__(0, now[0] + by)
+    return machine
+
+
+def strike(machine: Machine, who: str, stored: str = "") -> None:
+    """The server has refused the stored login of ``who``."""
+    num = SLOTS[who]
+    fp = oauth.credential_fingerprint(stored or login(who))
+    machine.s._usage_store.record(
+        {num: FetchRecord(error="invalid_grant", struck_fp=fp)},
+        {num: (f"{who}@example.com", f"org-{who}")})
+
+
+def tick(machine: Machine, **options) -> list:
+    events: list = []
+    AutoSwitchEngine(machine.s, settings.AutoSwitchSettings(), events.append,
+                     **options).tick()
+    return events
+
+
+def usage_pass(machine: Machine) -> dict:
+    return machine.s.usage_entries_by_account()
+
+
+# "d" is an account with no slot.
+@pytest.mark.parametrize("check", [tick, usage_pass], ids=["tick", "usage-pass"])
+@pytest.mark.parametrize("config, pinned", [("b", True), ("d", False)],
+                         ids=["pinned", "unmanaged-name"])
+def test_a_login_no_slot_is_active_for_is_saved_in_its_accounts_slot(
+    temp_home, lookups, config, pinned, check
+):
+    machine = signed_in(config, pinned=pinned)
+
+    result = check(machine)
+
+    if check is tick:
+        assert result[0].active["number"] == 3
+    assert machine.holders(NEW) == "3"
+    assert machine.s.current_account_number() == "3"
+    assert machine.s._get_sequence_data()["activeAccountNumber"] == 1
+    assert machine.s._read_credentials() == NEW
+    assert lookups.call_count == 1
+
+
+# A stamp of "a" dates a sign-in before one of "c".
+@pytest.mark.parametrize("config", ["d", "a"], ids=["unmanaged-name", "managed"])
+@pytest.mark.parametrize("stored, live, refused, stays", [
+    (login("c", 5, stamp="a"), NEW, False, True),
+    (login("c", stamp="c"), login("c", 2, stamp="a"), False, False),
+    (login("c", 5, stamp="a"), NEW, True, False),
+], ids=["ends-later", "only-dated-later", "refused"])
+def test_only_a_working_stored_login_that_ends_later_stays(
+    temp_home, lookups, config, stored, live, refused, stays
+):
+    machine = signed_in(config, live=live)
+    machine.store("c", stored)
+    if refused:
+        strike(machine, "c", stored)
+
+    usage_pass(machine)
+
+    assert machine.holders(stored if stays else live) == "3"
+    assert machine.set_aside() == ""
+    renewed = login("c", 6, stamp="c")  # ends later than any above: saved
+    machine.s._write_credentials(renewed)
+    machine.later()
+    usage_pass(machine)
+    assert machine.holders(renewed) == "3"
+
+
+@pytest.mark.parametrize("live, struck", [
+    (NEW, False), (NEW, True), (login("c", 2, ids="c"), False),
+], ids=["working", "struck", "named-by-ids"])
+def test_a_login_the_config_gives_another_account_is_saved_in_its_own(
+    temp_home, lookups, live, struck
+):
+    machine = signed_in("a", live=live)
+    if struck:
+        strike(machine, "c")
+    before = machine.backup("1")
+
+    usage_pass(machine)
+
+    assert machine.holders(live) == "3"
+    assert machine.backup("1") == before
+    assert machine.s._get_sequence_data()["activeAccountNumber"] == 1
+    machine.later()
+    entry = usage_pass(machine)["3"]
+    assert (entry.sentinel, entry.auth_dead_strikes) == (None, 0)
+    assert lookups.call_count == 1
+
+
+@pytest.mark.parametrize("config", ["e", "a"], ids=["unmanaged-name", "managed"])
+def test_a_login_of_an_account_with_no_slot_is_asked_about_once(
+    temp_home, lookups, monkeypatch, config
+):
+    live = login("d", 2)
+    machine = signed_in(config, live=live)
+    before = machine.stored()
+    lock = Mock()
+    monkeypatch.setattr("claude_swap.switcher.claude_credentials_lock", lock)
+
+    for _ in range(3):
+        usage_pass(machine)
+        machine.later()
+
+    assert machine.stored() == before
+    assert lookups.call_count == 1
+    lock.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "config, later", [("d", "d"), ("a", "a"), ("d", "a")],
+    ids=["unmanaged-name", "managed", "named-since"])
+def test_a_login_that_could_not_be_saved_is_saved_later_with_no_request(
+    temp_home, lookups, config, later
+):
+    machine = signed_in(config)
+    with patch("claude_swap.switcher.claude_credentials_lock",
+               side_effect=ClaudeCodeLockTimeout("held")):
+        usage_pass(machine)
+    assert machine.holders(NEW) == ""
+
+    machine.name_in_config(later)
+    machine.later()
+    usage_pass(machine)
+
+    assert machine.holders(NEW) == "3"
+    assert lookups.call_count == 1
+
+
+@pytest.mark.parametrize("case", ["degraded", "expired", "other-store", "placed"])
+def test_a_login_not_to_be_asked_about_is_left_alone(
+    temp_home, lookups, monkeypatch, case
+):
+    live = login("c", 2, stamp="c", expires=1_000) if case == "expired" else NEW
+    live = login("a") if case == "placed" else live
+    machine = signed_in("a" if case == "placed" else "d", live=live)
+    before = machine.stored()
+    if case == "degraded":
+        monkeypatch.setattr(
+            machine.s, "_read_active_credentials",
+            lambda: ActiveCredentials(live, False, True))
+    if case == "other-store":
+        monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", str(temp_home))
+
+    usage_pass(machine)
+
+    assert machine.stored() == before
+    lookups.assert_not_called()
+
+
+@pytest.mark.parametrize("command", [
+    lambda m: tick(m, dry_run=True),
+    lambda m: m.s.usage_entries_by_account(fetch=set()),
+    lambda m: m.s.accounts_snapshot(fetch=set()),
+    lambda m: m.s.switch_to("1", json_output=True),
+], ids=["dry-run", "store-only-pass", "store-only-snapshot", "switch-to"])
+def test_a_dry_run_or_a_command_that_reads_no_usage_saves_no_login(
+    temp_home, lookups, command
+):
+    machine = signed_in("d")
+    held = machine.backup("3")
+
+    command(machine)
+
+    assert machine.backup("3") == held
+    lookups.assert_not_called()
+
+
+def session_login(machine: Machine, generation: int = 5) -> None:
+    """A login in the ``cswap run`` session of C's slot."""
+    folder = machine.s._session_dir("3", "c@example.com")
+    folder.mkdir(parents=True)
+    (folder / ".credentials.json").write_text(login("c", generation, stamp="c"))
+    (folder / ".claude.json").write_text(
+        json.dumps({"oauthAccount": identity("c")}))
+
+
+@pytest.mark.parametrize("change", [
+    session_login,
+    # A strike with no fingerprint condemns the slot and its session.
+    lambda m: (session_login(m), m.s._usage_store.record(
+        {"3": FetchRecord(error="invalid_grant")},
+        {"3": ("c@example.com", "org-c")})),
+    lambda m: set_slot(m, uuid=""),
+    lambda m: m.s._delete_account_credentials("3", "c@example.com"),
+], ids=["session-not-marked", "session-condemned", "no-account-id", "empty"])
+def test_a_slot_that_nothing_protects_takes_its_login(
+    temp_home, lookups, change
+):
+    machine = signed_in("d")
+    change(machine)
+
+    usage_pass(machine)
+
+    assert machine.holders(NEW) == "3"
+
+
+def set_slot(machine: Machine, **changes) -> None:
+    """Change what the account list records about C's slot."""
+    data = machine.s._get_sequence_data()
+    data["accounts"]["3"] |= changes
+    machine.s._write_json(machine.s.sequence_file, data)
+
+
+def add_fourth(machine: Machine, email: str, uuid: str) -> None:
+    """Slot 4, in organisation ``org-d``, holding D's login."""
+    data = machine.s._get_sequence_data()
+    data["accounts"]["4"] = {
+        "email": email, "uuid": uuid, "organizationUuid": "org-d",
+        "organizationName": "Org D",
+    }
+    data["sequence"].append(4)
+    machine.s._write_json(machine.s.sequence_file, data)
+    machine.s._write_account_credentials("4", email, login("d"))
+    config = json.dumps({"oauthAccount": identity("d")})
+    machine.s._write_account_config("4", email, config)
+
+
+def logins_by_organisation(machine: Machine) -> dict:
+    rows, backups, _ = machine.stored()
+    return {rows[n]["organizationUuid"]: b["refreshToken"] for n, b in backups.items()}
+
+
+def once(change):
+    """``change``, made at the first call only."""
+    pending = [change]
+    return lambda: pending and pending.pop()()
+
+
+def at_the_lock_after_the_answer(monkeypatch, machine, lookups, change) -> None:
+    """``change`` lands after the answer, at the account list's next lock."""
+    change = once(change)
+    enter = FileLock.__enter__
+
+    def enter_late(lock):
+        if lookups.called and lock.lock_path == machine.s.lock_file:
+            change()
+        return enter(lock)
+
+    monkeypatch.setattr(FileLock, "__enter__", enter_late)
+
+
+@pytest.mark.parametrize("config", ["e", "a"], ids=["unmanaged-name", "managed"])
+def test_a_swap_while_the_account_id_is_recorded_crosses_no_logins(
+    temp_home, lookups, monkeypatch, config
+):
+    machine = signed_in(config)
+    add_fourth(machine, "d@example.com", "uuid-d")
+    set_slot(machine, uuid="")
+    swap = once(lambda: machine.s.swap_accounts("3", "4"))
+    record = machine.s.backfill_account_uuid
+    monkeypatch.setattr(
+        machine.s, "backfill_account_uuid",
+        lambda *args, **kwargs: (swap(), record(*args, **kwargs)))
+
+    usage_pass(machine)
+
+    assert logins_by_organisation(machine)["org-d"] == "rt-d-1"
+
+
+@pytest.mark.parametrize("config", ["e", "a"], ids=["unmanaged-name", "managed"])
+def test_a_swap_between_the_match_and_the_write_crosses_no_logins(
+    temp_home, lookups, monkeypatch, config
+):
+    """One email in two organisations: one backup name per slot number."""
+    machine = signed_in(config)
+    add_fourth(machine, "c@example.com", "uuid-c")
+    at_the_lock_after_the_answer(
+        monkeypatch, machine, lookups,
+        lambda: machine.s.swap_accounts("3", "4"))
+
+    usage_pass(machine)
+
+    held = logins_by_organisation(machine)
+    assert held["org-d"] == "rt-d-1"
+    assert held["org-c"] in ("rt-c-1", "rt-c-2")
+
+
+@pytest.mark.parametrize("config", ["d", "a"], ids=["unmanaged-name", "managed"])
+@pytest.mark.parametrize("blank", ["answer", "slot"])
+def test_a_login_not_named_by_organisation_on_both_sides_is_not_saved(
+    temp_home, lookups, config, blank
+):
+    machine = signed_in(config)
+    if blank == "answer":
+        lookups.side_effect = lambda token: {
+            **profile_of(token), "organizationUuid": None}
+    else:
+        set_slot(machine, organizationUuid="")
+    before = machine.stored()
+
+    usage_pass(machine)
+
+    assert machine.stored() == before
+    if blank == "answer":  # that answer is not reused: the next one saves
+        assert config == "a" or not machine.s._login_owners
+        lookups.side_effect = profile_of
+        machine.name_in_config("d")
+        machine.later()
+        usage_pass(machine)
+        assert machine.holders(NEW) == "3"
+
+
+SETUP_TOKEN = json.dumps({"claudeAiOauth": {"accessToken": "at-c-setup"}})
+
+
+@pytest.mark.parametrize("kept, generation", [
+    (API_KEY, 0), (SETUP_TOKEN, 0), (login("c"), 5), (login("c"), 0),
+], ids=["api-key", "setup-token", "session-login", "session-unreadable"])
+def test_what_lands_in_the_slot_before_the_lock_is_kept(
+    temp_home, lookups, monkeypatch, kept, generation
+):
+    machine = signed_in("d")
+    seed = machine.s._session_dir("3", "c@example.com") / ".credentials.json"
+    change = lambda: machine.store("c", kept)
+    if kept == login("c"):  # marked; generation 0 is older than the stored login
+        strike(machine, "c")
+        change = lambda: session_login(machine, generation)
+        if not generation:  # and on macOS the profile's Keychain item is locked
+            keychain = session_mod.macos_keychain
+            item = session_mod.keychain_service_name(seed.parent)
+            read = keychain.get_password
+            locked = Mock(side_effect=keychain.KeychainError("locked"))
+            monkeypatch.setattr(keychain, "get_password", lambda name, account: (
+                locked if name == item else read)(name, account))
+            monkeypatch.setattr(
+                session_mod.Platform, "detect", lambda: session_mod.Platform.MACOS)
+    at_the_lock_after_the_answer(monkeypatch, machine, lookups, change)
+
+    usage_pass(machine)
+
+    assert machine.s._read_account_credentials("3", "c@example.com") == kept
+    assert seed.exists() == (kept == login("c"))
+    assert not session_mod.is_session_stale(seed.parent)
+
+
+def test_a_failing_lookup_is_not_repeated_on_every_pass(temp_home, lookups):
+    machine = signed_in("d")
+    lookups.side_effect = silent
+
+    for _ in range(200):  # ten minutes of passes three seconds apart
+        usage_pass(machine)
+        machine.later(3)
+
+    assert 1 < lookups.call_count <= 5
+    lookups.side_effect = profile_of
+    machine.later()
+    usage_pass(machine)
+    assert machine.holders(NEW) == "3"
+
+
+@pytest.mark.parametrize("why", ["busy", "unreadable", "lost", "replaced", "unread"])
+def test_the_tick_takes_no_slot_for_a_login_it_could_not_save(
+    temp_home, lookups, monkeypatch, caplog, why
+):
+    machine = signed_in("d")
+    before = machine.stored()[1]
+    if why == "busy":
+        monkeypatch.setattr("claude_swap.switcher.claude_credentials_lock", Mock(
+            side_effect=ClaudeCodeLockTimeout("held")))
+    elif why == "unreadable":
+        monkeypatch.setattr(machine.s, "_backup_is_ahead", Mock(
+            side_effect=CredentialReadError("locked")))
+    elif why == "lost":  # the stored login cannot be read for the session check
+        strike(machine, "c")
+        monkeypatch.setattr(machine.s, "_session_profile_ahead", Mock(
+            side_effect=SessionError("locked")))
+    elif why == "unread":  # the read under the locks fails
+        monkeypatch.setattr(machine.s, "_read_credentials", lambda: None)
+    else:
+        at_the_lock_after_the_answer(
+            monkeypatch, machine, lookups,
+            lambda: machine.s._write_credentials(login("d", 2)))
+
+    events = tick(machine)
+
+    assert machine.stored()[1] == before
+    assert events[0].active is None
+    assert events[1].reason == "unmanaged-active-account"
+    assert "Saving a new login failed" not in caplog.text
+
+
+def test_a_config_that_names_no_account_is_left_to_the_user(temp_home, lookups):
+    machine = signed_in("d")
+    machine.s._get_claude_config_path().write_text("{}")
+    before = machine.stored()
+
+    events = tick(machine)
+    usage_pass(machine)
+
+    assert events[0].active is None
+    assert events[1].reason == "no-active-account"
+    assert machine.stored() == before
+    lookups.assert_not_called()
