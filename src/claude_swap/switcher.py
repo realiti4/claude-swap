@@ -7501,8 +7501,8 @@ class ClaudeAccountSwitcher:
 
         Returns the slot that holds the login afterwards, else None. Raises
         :class:`LockError` while a lock is held elsewhere and
-        :class:`CredentialReadError` while the stored login or the session
-        profile's Keychain item cannot be read.
+        :class:`CredentialReadError` while the stored login, or for a refused
+        one the session profile's Keychain item, cannot be read.
         """
         uuid, org = profile["uuid"], profile.get("organizationUuid")
         if not org:
