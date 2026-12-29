@@ -247,8 +247,7 @@ def _login_over_item(item: str, logger: logging.Logger) -> str | None:
             item_ends = oauth.access_token_expiry_ms(item)
             if not (dated and item_ends is not None and ends > item_ends):
                 return None
-        # A blank item says nothing about generations. Dated, the two are one
-        # sign-in, so an expired login is still the one to renew.
+        # Dated, the two are one sign-in: an expired login is still to be renewed.
         elif not dated and oauth.is_oauth_token_expired(ends):
             return None
         # The item's other keys (mcpOAuth) are the live ones.
@@ -833,8 +832,9 @@ class CredentialStore:
         raw ``sk-ant-…`` string — callers distinguish it via ``looks_like_api_key``.
         Non-mutating.
 
-        A Keychain item that answers is served, with the file's login in it
-        where that one is later or the item blanked (:func:`_login_over_item`).
+        A Keychain item that answers is served, with the file's login in it where
+        that one is a later login of the same sign-in, or where the item is blanked
+        and the file's may still be used (:func:`_login_over_item`).
 
         One environment has a last step after those: with ``CLAUDE_CONFIG_DIR``
         naming the default profile, the unsuffixed OAuth item is read when
