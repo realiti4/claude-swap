@@ -1,5 +1,7 @@
 import json
+import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -105,6 +107,36 @@ def test_ensure_notes_a_failed_restart_and_the_give_up(home, monkeypatch):
     lines = (df.state_dir() / "ensure.log").read_text(encoding="utf-8").splitlines()
     assert f"restart 1 of {df._GIVE_UP_AFTER} failed: no mitmdump" in lines[0]
     assert "gave up" in lines[-1]
+
+
+def test_a_second_ensure_leaves_the_repair_to_the_run_that_has_it(home, monkeypatch):
+    """The task, the band and the CLI overlap; two restarts at once kill each other's proxy."""
+    df.save_state({"enabled": True, "port": 9})
+    monkeypatch.setattr(df, "proxy_alive", lambda port: False)
+    started = []
+
+    def start(port):
+        started.append(port)
+        assert df.ensure() == "busy"  # a run that starts while this one repairs
+
+    monkeypatch.setattr(df, "stop_proxy", lambda: None)
+    monkeypatch.setattr(df, "start_proxy", start)
+    assert df.ensure() == "restarted"
+    assert started == [9]
+    assert not (df.state_dir() / "ensure.lock").exists()
+    assert df.load_state().get("failures") is None
+
+
+def test_an_ensure_lock_of_a_dead_run_is_taken_over(home, monkeypatch):
+    df.save_state({"enabled": True, "port": 9})
+    df.state_dir().mkdir(parents=True, exist_ok=True)
+    lock = df.state_dir() / "ensure.lock"
+    lock.write_text("")
+    old = time.time() - df._ENSURE_LOCK_STALE_S - 10
+    os.utime(lock, (old, old))
+    monkeypatch.setattr(df, "proxy_alive", lambda port: True)
+    monkeypatch.setattr(df, "proxy_responsive", lambda port, timeout=3.0: True)
+    assert df.ensure() == "ok"
 
 
 def test_a_healthy_proxy_leaves_no_note(home, monkeypatch):

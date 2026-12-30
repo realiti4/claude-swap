@@ -323,13 +323,22 @@ def stop_proxy() -> None:
         if isinstance(pid, int) and pid > 0:
             subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], **quiet)
         port = load_state().get("port") or DEFAULT_PORT
-        subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
-             "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*mitmdump*' "
-             f"-and $_.CommandLine -like '*--listen-port {int(port)} *' -and $_.CommandLine -like '*desktop-follow*' }} "
-             "| ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"],
-            timeout=30, **quiet,
-        )
+        try:
+            subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                 "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*mitmdump*' "
+                 f"-and $_.CommandLine -like '*--listen-port {int(port)} *' -and $_.CommandLine -like '*desktop-follow*' }} "
+                 "| ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"],
+                timeout=30, **quiet,
+            )
+        except subprocess.TimeoutExpired:
+            # WMI is slow while the machine is busy; the recorded pid is already killed, and the
+            # start below says so if the port is still taken.
+            pass
+        # The port is released a moment after the process ends; a start in that gap exits at once.
+        deadline = time.monotonic() + 5
+        while proxy_alive(port) and time.monotonic() < deadline:
+            time.sleep(0.2)
     marker_path().unlink(missing_ok=True)
 
 
@@ -675,17 +684,62 @@ def _step(step) -> None:
         _note(f"{step.__name__} failed: {e!r}")
 
 
+_ENSURE_LOCK_STALE_S = 300.0
+
+
+@contextlib.contextmanager
+def _ensure_lock():
+    """Yield True when this run owns the right to repair the proxy, False when another run does.
+
+    The task, the band (one per Claude session) and the CLI all call ``ensure``. Without a lock
+    they restart the proxy at the same moment, each one killing the proxy another just started,
+    and every failed start counts towards giving the wiring up. A lock older than
+    ``_ENSURE_LOCK_STALE_S`` belongs to a run that died and is taken over."""
+    state_dir().mkdir(parents=True, exist_ok=True)
+    lock = state_dir() / "ensure.lock"
+    owned = False
+    for _ in range(2):
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            owned = True
+            break
+        except FileExistsError:
+            try:
+                if time.time() - lock.stat().st_mtime < _ENSURE_LOCK_STALE_S:
+                    break
+                lock.unlink()
+            except OSError:
+                break
+        except OSError:
+            break
+    try:
+        yield owned
+    finally:
+        if owned:
+            try:
+                lock.unlink()
+            except OSError:
+                pass
+
+
 def ensure(*, port: int | None = None) -> str:
     """Bring a wanted proxy back; give the wiring up when it cannot be.
 
-    Returns ``"off"`` (not turned on), ``"ok"``, ``"restarted"``, ``"retry"``
-    (a restart failed; the next run tries again) or ``"healed"`` (the variables
-    were taken out so sessions go direct). Never raises.
+    Returns ``"off"`` (not turned on), ``"busy"`` (another run is repairing the proxy),
+    ``"ok"``, ``"restarted"``, ``"retry"`` (a restart failed; the next run tries again) or
+    ``"healed"`` (the variables were taken out so sessions go direct). Never raises.
 
     The machine wakes from sleep with a dead or wedged proxy and a slow start,
     so a single failed restart is not a reason to give the wiring up: only
     ``_GIVE_UP_AFTER`` failed runs in a row are.
     """
+    with _ensure_lock() as owned:
+        if not owned:
+            return "busy"
+        return _ensure(port=port)
+
+
+def _ensure(*, port: int | None = None) -> str:
     state = load_state()
     if not state.get("enabled"):
         _step(repoint_tool_venvs)
