@@ -85,11 +85,18 @@ MIN_INTERVAL_S = 180.0
 # per window rather than on the binding max: a 5h window closing on its line
 # under a flat, higher weekly window is exactly the burn a max-only rule is
 # blind to. Bounded by construction: either the line is crossed (the engine
-# switches away) or the rise stops (the next poll decays back to
-# MIN_INTERVAL_S) — worst case margin/movement-delta ≈ 15 polls per episode,
-# inside the measured ~28-30 request rolling-hour window; overshoot on top of
-# steady traffic is absorbed by the post-429 floor below.
+# switches away) or the rise stops (the next poll backs off, see
+# WEEKLY_NEAR_FULL_PCT) — worst case margin/movement-delta ≈ 15 polls per
+# episode, inside the measured ~28-30 request rolling-hour window; overshoot on
+# top of steady traffic is absorbed by the post-429 floor below.
 URGENT_INTERVAL_S = 60.0
+
+# An unmoved interval backs off from at least MIN_INTERVAL_S. With a weekly
+# (7d or per-model) window of the active account this high, and its 5h window
+# outside the escalation band, it backs off from URGENT_INTERVAL_S instead: the
+# endpoint reports whole percents, so a flat reading between two rises is
+# normal, and one long gap can use up what is left of the window.
+WEEKLY_NEAR_FULL_PCT = 97.0
 
 # Decay ceilings for an account whose usage is not moving: the active account
 # stays reasonably fresh, an idle alternate drifts out to ten minutes.
@@ -283,7 +290,8 @@ def plan_after_fetch(
     ``URGENT_INTERVAL_S`` when one of the active account's windows rose by
     that much into the escalation band under its own line (``threshold`` for
     the 5h window, ``weekly_threshold`` when set for the weekly ones). No
-    movement backs off ×1.5 toward the account's ceiling;
+    movement backs off ×1.5 toward the account's ceiling, floored as
+    ``WEEKLY_NEAR_FULL_PCT`` describes;
     unknown utilization uses the default. A recent 429 on this token floors
     the cadence at ``POST_429_MIN_INTERVAL_S`` (and suppresses urgent mode)
     until ``RECENT_429_WINDOW_S`` has passed. The scheduled time gets
@@ -305,10 +313,21 @@ def plan_after_fetch(
         interval = max(MIN_INTERVAL_S, base / 2)
     else:
         # Floored so a sub-floor base (urgent mode's 60s) snaps straight back
-        # to the normal cadence once movement stops, instead of decaying
-        # through 90s/135s polls that the budget never intended.
+        # to the normal cadence once movement stops, instead of spending budget
+        # on 90s/135s polls, except near a full week (WEEKLY_NEAR_FULL_PCT).
         moving = False
-        interval = min(ceiling, max(MIN_INTERVAL_S, base * 1.5))
+        weekly = {
+            label: pct for label, pct, _ in oauth.relevant_windows(new_usage, models)
+        }
+        five_hour = weekly.pop(oauth.FIVE_HOUR_LABEL, None)
+        near_full_week = (
+            is_active
+            and not recent_429
+            and any(pct >= WEEKLY_NEAR_FULL_PCT for pct in weekly.values())
+            and (five_hour is None or five_hour < threshold - ESCALATION_MARGIN_PCT)
+        )
+        floor = URGENT_INTERVAL_S if near_full_week else MIN_INTERVAL_S
+        interval = min(ceiling, max(floor, base * 1.5))
     # Per window, by label, rising only: the window that matters for a switch
     # may not be the max (5h climbing under a flat higher 7d), and a window
     # that just dropped into the band is a rollover, not a burn.

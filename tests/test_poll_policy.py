@@ -435,6 +435,59 @@ class TestPerWindowUrgency:
         )
 
 
+class TestNearFullWeek:
+    """An unmoved active account with a nearly full weekly window backs off
+    from the urgent floor, while the 5h window is outside its own band."""
+
+    def _flat(self, usage, **overrides):
+        kwargs = dict(
+            prev_interval_s=60.0,
+            prev_usage=usage,
+            new_usage=usage,
+            is_active=True,
+            threshold=90.0,
+        )
+        kwargs.update(overrides)
+        return _plan(**kwargs)[1]
+
+    @staticmethod
+    def _scoped(pct5, fable):
+        return {
+            "five_hour": {"pct": pct5},
+            "seven_day": {"pct": 10.0},
+            "scoped": [{"name": "Fable", "pct": fable}],
+        }
+
+    def test_a_flat_weekly_window_at_the_line_backs_off_from_the_urgent_floor(self):
+        usage = _usage7(10, 97)
+        assert self._flat(usage) == 90.0
+        assert self._flat(usage, prev_interval_s=90.0) == 135.0
+
+    def test_a_counted_per_model_window_counts_as_weekly(self):
+        usage = self._scoped(10.0, 97.0)
+        assert self._flat(usage, models=("Fable",)) == 90.0
+        assert self._flat(usage, models=("Fable",), prev_interval_s=90.0) == 135.0
+
+    @pytest.mark.parametrize(
+        ("usage", "overrides"),
+        [
+            pytest.param(_usage7(10, 96), {}, id="weekly-below-the-line"),
+            pytest.param(_usage7(97, 10), {"threshold": 99.0}, id="only-the-5h-is-high"),
+            pytest.param(_usage7(75, 97), {}, id="5h-in-its-band"),
+            pytest.param(_scoped(10.0, 97.0), {}, id="uncounted-per-model"),
+            pytest.param(_usage7(10, 97), {"is_active": False}, id="candidate"),
+        ],
+    )
+    def test_otherwise_the_normal_floor_holds(self, usage, overrides):
+        assert self._flat(usage, **overrides) == poll_policy.MIN_INTERVAL_S
+
+    def test_recent_429_keeps_its_floor(self):
+        assert (
+            self._flat(_usage7(10, 97), recent_429=True)
+            == poll_policy.POST_429_MIN_INTERVAL_S
+        )
+
+
 class TestScopedProbePause:
     """When the header probe may ask about a spent per-model bucket again."""
 
