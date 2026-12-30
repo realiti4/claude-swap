@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from claude_swap import menubar, oauth, usage_rows, usage_store
+from claude_swap import json_output, menubar, oauth, usage_rows, usage_store
 from claude_swap.tui import widgets
 from claude_swap.usage_store import (
     BACKOFF_BASE_S,
@@ -2447,10 +2447,17 @@ class TestRefusalWithoutFigures:
         assert oauth.account_headroom(entry.decision_value()) == 50
         assert "rejected" in _row(store)["lastGood"]
 
-    def test_an_ended_one_alone_reads_as_unknown(self, store, clock):
-        self._refuse(store, _bare(clock, None))
-        clock.advance(usage_store.REFUSAL_S)
+    @pytest.mark.parametrize("probed", [False, True])
+    def test_an_ended_one_alone_reads_as_unknown(self, store, clock, probed):
+        if probed:  # A header probe's own reading, which names its source.
+            reading = {**_bare(clock, 60.0), "source": oauth.USAGE_SOURCE_HEADERS}
+            store.record({"1": FetchRecord(usage=reading)}, IDENT)
+            clock.advance(60.0)
+        else:
+            self._refuse(store, _bare(clock, None))
+            clock.advance(usage_store.REFUSAL_S)
         entry = store.entries(IDENT)["1"]
+        assert json_output.usage_fields(entry.decision_value())[0] != "ok"
         assert entry.last_good is None
         assert entry.decision_value() is None
         assert widgets.usage_rows(entry.last_good, clock.now) == []

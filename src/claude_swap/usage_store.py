@@ -624,12 +624,14 @@ def _refusal_runs(usage: object, now: float) -> bool:
 
 def _without_ended_refusal(usage: object, now: float) -> dict | None:
     """A stored reading less a ``rejected`` entry that has ended, or None where
-    that leaves nothing. Its end is no window's reset."""
+    that leaves no figures. Its end is no window's reset."""
     if not isinstance(usage, dict):
         return None
     if not oauth.window_reset_passed(usage.get("rejected"), now):
         return usage
-    return {k: v for k, v in usage.items() if k != "rejected"} or None
+    if _refusal_alone(usage):
+        return None
+    return {k: v for k, v in usage.items() if k != "rejected"}
 
 
 def _refusal_end(usage: object, now: float) -> float | None:
@@ -642,7 +644,7 @@ def _refusal_end(usage: object, now: float) -> float | None:
 
 
 def _refusal_alone(usage: dict) -> bool:
-    """Whether a handed-over reading is a refusal without any figures."""
+    """Whether a reading is a refusal without any figures."""
     figures = {"five_hour", "seven_day", "scoped", "spend"}
     return isinstance(usage.get("rejected"), dict) and not figures & usage.keys()
 
