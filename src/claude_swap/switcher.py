@@ -707,10 +707,9 @@ class ClaudeAccountSwitcher:
         self._probe_verdicts: dict[
             tuple[str, str, str, str, str, str], bool
         ] = {}
-        # When an ownership request about a lineage last settled nothing, on
-        # the monotonic clock, keyed like ``_probe_verdicts``.
-        # See _resync_put_off_login.
-        self._unsettled_probes: dict[tuple[str, str, str, str, str, str], float] = {}
+        # When _resync_put_off_login last tried each login, by fingerprint, on
+        # the monotonic clock.
+        self._put_off_tries: dict[str, float] = {}
         # Fingerprints already logged by `_log_ignored_degraded_login`.
         self._ignored_logins: set[str | None] = set()
 
@@ -7494,9 +7493,6 @@ class ClaudeAccountSwitcher:
                     oauth.extract_access_token(creds) or ""
                 )
                 if resolved is None:
-                    self._unsettled_probes[
-                        self._lineage_key(account_num, email, fp)
-                    ] = time.monotonic()
                     self._logger.debug(
                         "Ownership probe for account %s's drifted live "
                         "credential failed; resync skipped this pass.",
@@ -7507,9 +7503,6 @@ class ClaudeAccountSwitcher:
                     account_num, resolved
                 )
                 if match is None:
-                    self._unsettled_probes[
-                        self._lineage_key(account_num, email, fp)
-                    ] = time.monotonic()
                     self._logger.debug(
                         "Ownership of account %s's drifted live credential "
                         "is unverifiable (no stored uuid, partial profile); "
@@ -7874,26 +7867,27 @@ class ClaudeAccountSwitcher:
         is held or in backoff. That can last for days, in which Claude Code
         renews its login and the fetch that would resync the backup never runs.
 
-        An ownership request that settled nothing is not repeated for the same
-        login until ``PROFILE_RETRY_S`` is over.
+        A login is tried once per ``PROFILE_RETRY_S``, whatever comes of it, so
+        a try that wrote nothing is not repeated at every tick.
         """
         from claude_swap.autoswitch import PROFILE_RETRY_S
 
         num, email, _org_name, org_uuid, _active, creds, _alias = account_info
-        login = oauth.extract_oauth_data(creds)
+        expires_at = (oauth.extract_oauth_data(creds) or {}).get("expiresAt")
         # A degraded read may be a stale copy, and the request would be
         # refused for an expired token.
         if (
             self._active_read_degraded
-            or not login
-            or oauth.is_oauth_token_expired(login.get("expiresAt"))
+            or not isinstance(expires_at, (int, float))
+            or not math.isfinite(expires_at)
+            or oauth.is_oauth_token_expired(expires_at)
         ):
             return
-        asked = self._unsettled_probes.get(self._lineage_key(
-            str(num), email, oauth.credential_fingerprint(creds) or ""
-        ))
-        if asked is not None and time.monotonic() - asked < PROFILE_RETRY_S:
+        fingerprint = oauth.credential_fingerprint(creds) or ""
+        tried = self._put_off_tries.get(fingerprint)
+        if tried is not None and time.monotonic() - tried < PROFILE_RETRY_S:
             return
+        self._put_off_tries[fingerprint] = time.monotonic()
         self._resync_rotated_backup(str(num), email, org_uuid, creds)
 
     def _collect_usage_entries(
@@ -8027,17 +8021,15 @@ class ClaudeAccountSwitcher:
         # toward a spurious failover (Finding 2). When the gate lifts, the
         # fetch path refreshes the token and the sentinel clears itself.
         now = store.clock()
-        # An empty ``fetch`` that is not the engine's schedule only reads the
-        # store: it sends nothing and takes no lock.
-        store_only = fetch is not None and not fetch and not scheduled
         for num, info in info_by_num.items():
             if num in sentinels or not info[4]:  # info[4] = is_active
                 continue
             if num in claims:
                 continue  # the fetch path will handle (or sentinel) it now
-            # A quarantined slot's new login is left to its paced attempt
+            # Only the auto engine's scheduled pass does this. A quarantined
+            # slot's new login is left to its paced attempt
             # (_save_active_login).
-            if not (store_only or num in relogged) and (
+            if scheduled and num not in relogged and (
                 entries[num].held(now) or entries[num].in_backoff(now)
             ):
                 self._resync_put_off_login(info)
