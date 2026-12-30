@@ -803,8 +803,8 @@ def unexplained_refusal(
     """The reading's ``rejected`` entry where no window says why, else None.
 
     A full window (:func:`window_full`) explains the refusal by itself. Whether
-    the refusal has ended is not asked: decisions count the entry until the
-    next reading, so the views show it as long."""
+    the refusal has ended is not asked: the store's readers
+    (``UsageStore.entries``) are handed none that has."""
     rejected = usage.get("rejected") if isinstance(usage, dict) else None
     if not isinstance(rejected, dict):
         return None

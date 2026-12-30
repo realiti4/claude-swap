@@ -622,6 +622,16 @@ def _refusal_runs(usage: object, now: float) -> bool:
     return isinstance(rejected, dict) and not oauth.window_reset_passed(rejected, now)
 
 
+def _without_ended_refusal(usage: object, now: float) -> dict | None:
+    """A stored reading less a ``rejected`` entry that has ended, or None where
+    that leaves nothing. Its end is no window's reset."""
+    if not isinstance(usage, dict):
+        return None
+    if not oauth.window_reset_passed(usage.get("rejected"), now):
+        return usage
+    return {k: v for k, v in usage.items() if k != "rejected"} or None
+
+
 def _refusal_end(usage: object, now: float) -> float | None:
     """When a reading's refusal ends, where it names a moment still ahead."""
     rejected = usage.get("rejected") if isinstance(usage, dict) else None
@@ -1020,7 +1030,7 @@ class UsageStore:
             fetched_at = row.get("fetchedAt")
             if not isinstance(fetched_at, (int, float)):
                 fetched_at = None
-            last_good = row.get("lastGood")
+            last_good = _without_ended_refusal(row.get("lastGood"), now)
             age_s = (now - fetched_at) if fetched_at is not None else None
             consecutive_failures = int(row.get("consecutiveFailures") or 0)
             next_poll_at = _num_or_none(row.get("nextPollAt"))
@@ -1045,10 +1055,7 @@ class UsageStore:
             # holds, so it always uses the general ceiling.
             if row.get("lastError") == "http-429":
                 within_ceiling = _rate_limited_trust_ok(
-                    last_good if isinstance(last_good, dict) else None,
-                    age_s,
-                    now,
-                    models,
+                    last_good, age_s, now, models
                 )
             else:
                 within_ceiling = age_s is not None and age_s <= TRUST_MAX_AGE_S
@@ -1075,7 +1082,7 @@ class UsageStore:
                 )
             )
             out[num] = UsageEntry(
-                last_good=last_good if isinstance(last_good, dict) else None,
+                last_good=last_good,
                 fetched_at=fetched_at,
                 age_s=age_s,
                 last_attempt_at=last_attempt_at,
@@ -1489,7 +1496,9 @@ class UsageStore:
             # Every scoped window, not only the models this machine watches:
             # the store does not know them, and a hold lifted early costs one
             # fetch at most.
-            reset_at = _earliest_reset(row.get("lastGood"), ("all",))
+            reset_at = _earliest_reset(
+                _without_ended_refusal(row.get("lastGood"), now), ("all",)
+            )
             if reset_at is not None:
                 held_until = min(held_until, reset_at)
             if held_until > now:

@@ -2423,6 +2423,47 @@ class TestRefusalWithoutFigures:
         clock.advance(1)
         assert store.entries(IDENT)["1"].decision_value() is None
 
+    @pytest.mark.parametrize(
+        "error, retry_after", [("http-429", 3600.0), ("timeout", None)]
+    )
+    def test_an_ended_one_leaves_the_figures_to_decide(
+        self, store, clock, error, retry_after
+    ):
+        figures = {
+            "five_hour": _window(clock, 50.0, 10_800.0),
+            "seven_day": _window(clock, 40.0, 259_200.0),
+        }
+        store.record({"1": FetchRecord(usage=figures)}, IDENT)
+        self._refuse(store, _bare(clock, None))
+        assert self._check(
+            store, FetchRecord(error=error, retry_after_s=retry_after)
+        )
+        value = store.entries(IDENT)["1"].decision_value()
+        assert oauth.account_headroom(value) == 0
+        clock.advance(usage_store.REFUSAL_S)
+        entry = store.entries(IDENT)["1"]
+        assert STALE_OK_S < entry.age_s < usage_store.RATE_LIMIT_TRUST_MAX_AGE_S
+        assert entry.decision_value() == figures
+        assert oauth.account_headroom(entry.decision_value()) == 50
+        assert "rejected" in _row(store)["lastGood"]
+
+    def test_an_ended_one_alone_reads_as_unknown(self, store, clock):
+        self._refuse(store, _bare(clock, None))
+        clock.advance(usage_store.REFUSAL_S)
+        entry = store.entries(IDENT)["1"]
+        assert entry.last_good is None
+        assert entry.decision_value() is None
+        assert widgets.usage_rows(entry.last_good, clock.now) == []
+
+    def test_an_ended_one_lifts_no_hold(self, store, clock):
+        figures = _room(clock)
+        store.record({"1": FetchRecord(usage=figures)}, IDENT)
+        self._refuse(store, _bare(clock, 300.0))
+        clock.advance(300.0)
+        # The stored figures handed over again: not newer, so only held.
+        self._refuse(store, figures, age_s=300.0, hold_s=600.0)
+        assert store.entries(IDENT)["1"].held_until == clock.now + 600.0
+
     def test_a_past_reset_counts_like_none(self, store, clock):
         self._old_figures(store, clock)
         self._refuse(store, _bare(clock, -60.0), age_s=100.0)
