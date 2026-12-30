@@ -707,6 +707,9 @@ class ClaudeAccountSwitcher:
         self._probe_verdicts: dict[
             tuple[str, str, str, str, str, str], bool
         ] = {}
+        # When _resync_put_off_login last tried each login, by fingerprint, on
+        # the monotonic clock.
+        self._put_off_tries: dict[str, float] = {}
         # Fingerprints already logged by `_log_ignored_degraded_login`.
         self._ignored_logins: set[str | None] = set()
 
@@ -7857,6 +7860,36 @@ class ClaudeAccountSwitcher:
                 executor.map(self._with_active_verdict(fetch_one), enumerate(infos))
             )
 
+    def _resync_put_off_login(
+        self, account_info: tuple[int, str, str, str, bool, str, str]
+    ) -> None:
+        """:meth:`_resync_rotated_backup` for an active slot whose usage check
+        is held or in backoff. That can last for days, in which Claude Code
+        renews its login and the fetch that would resync the backup never runs.
+
+        A login is tried once per ``PROFILE_RETRY_S``, whatever comes of it, so
+        a try that wrote nothing is not repeated at every tick.
+        """
+        from claude_swap.autoswitch import PROFILE_RETRY_S
+
+        num, email, _org_name, org_uuid, _active, creds, _alias = account_info
+        expires_at = (oauth.extract_oauth_data(creds) or {}).get("expiresAt")
+        # A degraded read may be a stale copy, and the request would be
+        # refused for an expired token.
+        if (
+            self._active_read_degraded
+            or not isinstance(expires_at, (int, float))
+            or not math.isfinite(expires_at)
+            or oauth.is_oauth_token_expired(expires_at)
+        ):
+            return
+        fingerprint = oauth.credential_fingerprint(creds) or ""
+        tried = self._put_off_tries.get(fingerprint)
+        if tried is not None and time.monotonic() - tried < PROFILE_RETRY_S:
+            return
+        self._put_off_tries[fingerprint] = time.monotonic()
+        self._resync_rotated_backup(str(num), email, org_uuid, creds)
+
     def _collect_usage_entries(
         self,
         accounts_info: list[tuple[int, str, str, str, bool, str, str]],
@@ -7993,6 +8026,13 @@ class ClaudeAccountSwitcher:
                 continue
             if num in claims:
                 continue  # the fetch path will handle (or sentinel) it now
+            # Only the auto engine does this: its passes are scheduled or name
+            # slots to fetch. A quarantined slot's new login is left to its
+            # paced attempt (_save_active_login).
+            if (scheduled or fetch) and num not in relogged and (
+                entries[num].held(now) or entries[num].in_backoff(now)
+            ):
+                self._resync_put_off_login(info)
             if entries[num].held(now):
                 # Held for another machine's reading (``cswap import-usage``):
                 # that reading, not this token's refresh, is what the row is
