@@ -625,6 +625,21 @@ def _profile_seed_snapshot(
     return True, creds_bytes, read_session_identity(session_dir)
 
 
+def _profile_has_credentials(session_dir: Path) -> bool:
+    """Whether ``session_dir`` still holds credential material (or a locked
+    Keychain that may hold one).
+
+    False only when neither Keychain nor ``.credentials.json`` has credentials,
+    such as when another process invalidated the profile while an unlocked
+    ``claude auth status`` probe was running.
+    """
+    try:
+        creds = read_config_dir_credentials(str(session_dir), strict_keychain=True)
+    except CredentialReadError:
+        return True
+    return bool(creds and creds.strip())
+
+
 def session_identity_drifted(session_dir: Path, email: str, org_uuid: str) -> bool:
     """Whether the profile is logged in as a *different* account than its slot.
 
@@ -1559,6 +1574,7 @@ class SessionManager:
                     recheck_valid
                     and not newly_dropped
                     and not profile_removed
+                    and _profile_has_credentials(session_dir)
                     and not session_identity_drifted(session_dir, email, org_uuid)
                 ):
                     # Valid, but possibly not on the generation WE just paid for.
