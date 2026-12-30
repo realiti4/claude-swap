@@ -392,7 +392,11 @@ class AutoScreen(Screen):
                     entry.append(
                         f" (line {pct_label(binding.line)}%)", style=palette.muted
                     )
-                ranked.append((-binding.line_headroom, acc.number))
+                # A spent account is no target: behind every account with room.
+                spent = oauth.account_headroom(acc.usage.last_good, models) <= 0
+                ranked.append(
+                    (100.0 if spent else -binding.line_headroom, acc.number)
+                )
             lines[acc.number] = (acc, head, entry)
 
         text = Text()

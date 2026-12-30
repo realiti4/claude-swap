@@ -1506,8 +1506,8 @@ FIVE_HOUR_LABEL = "5h"
 REJECTED_LABEL = "rejected"
 
 
-# A weekly window counts as spent from here: usage readings are whole percents,
-# so this is the last one before the limit.
+# A weekly window counts as spent from here: the usage API reports whole
+# percents, so this is the last one before the limit.
 WEEKLY_SPENT_PCT = 99.0
 
 

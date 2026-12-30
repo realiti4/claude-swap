@@ -10312,8 +10312,8 @@ def _seed_org_twin(h, num, email, org):
 
 
 class TestSpentWeeklyWindow:
-    """A weekly window at 99% is spent: readings are whole percents, so the next
-    one is the limit."""
+    """A weekly window at 99% is spent: the usage API reports whole percents, so
+    the next one is the limit."""
 
     # A weekly line above 99 keeps a 99% account "under its line"; it acts at 99.
     _HIGH_LINE = {"weekly_threshold": 99.5}
