@@ -125,7 +125,7 @@ def reset_text(window: dict | None, now: float) -> str | None:
     return f"resets {format_duration(remaining)}"
 
 
-def chip_label(label: str, reset: str | None, pct: float | None = None) -> str:
+def chip_label(label: str, reset: str | None, pct: float) -> str:
     """``7d(⟳3d04h):`` from ``reset_text``'s answer, in one width. ``?`` is an
     unknown reset, but an unused 5h window has its whole length left."""
     if not reset:
@@ -134,11 +134,8 @@ def chip_label(label: str, reset: str | None, pct: float | None = None) -> str:
     if countdown != "now":
         units = {unit: int(n) for n, unit in re.findall(r"(\d+)([dhms])", countdown)}
         days, hours = units.get("d", 0), units.get("h", 0)
-        countdown = (
-            f"{days}d{hours:02d}h"
-            if days or hours >= 10
-            else f"{hours}h{units.get('m', 0):02d}m"
-        )
+        countdown = (f"{days}d{hours:02d}h" if days or hours >= 10
+                     else f"{hours}h{units.get('m', 0):02d}m")
     return f"{label}(⟳{countdown}):"
 
 

@@ -524,9 +524,8 @@ class CswapApp(App):
         self.notify("Account rows: " + ("short" if self.rows_form == "short" else "full, where they fit"))
 
     def check_action(self, action: str, parameters: tuple) -> bool | None:
-        if action == "toggle_rows":  # only these screens draw the one-line rows
-            return isinstance(self.screen, (DashboardScreen, AutoScreen))
-        return True
+        # Only these two screens draw the one-line rows.
+        return action != "toggle_rows" or isinstance(self.screen, (DashboardScreen, AutoScreen))
 
     def action_toggle_theme(self) -> None:
         order = ("dark", "light", "auto")

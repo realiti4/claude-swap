@@ -2802,12 +2802,15 @@ def _mark_accounts() -> list[AccountSnapshot]:
     rows = [
         ("kim@example.com", used(1, 1)),
         ("dev@example.com", used(12, 41, Sonnet=8, Fable=7)),
-        ("dev@example.com", used(4, 20, Fable=100)),
+        ("dev@example.com", _entry(**used(4, 20, Fable=100).last_good, rejected=_window(100, 200))),
         ("billing@example.com", UsageEntry(sentinel=USAGE_RELOGIN_REQUIRED)),
         ("research@example.org", dataclasses.replace(used(33, 50), last_error=NO_PLAN_ERROR)),
         ("token@example.com", _entry(rejected=_window(100, 200))),
         ("idle@example.com", _entry(five_hour=ended, seven_day=_window(9, 3180),
                                     scoped=[{"name": "Sonnet", **ended}, {"name": "Fable", **ended}])),
+        ("token@example.org", _entry(five_hour=_window(3, 200), seven_day=_window(40, 3180),
+                                     scoped=[{"name": "Fable", **ended}], rejected=_window(100, 200))),
+        ("token@example.net", _entry(seven_day=_window(100, 3180), rejected=_window(100, 200))),
     ]
     accounts = [make_account(n, active=n == 1, email=email, entry=usage)
                 for n, (email, usage) in enumerate(rows, 1)]
@@ -2908,19 +2911,23 @@ class TestRowForms:
         app = _rows_app(tmp_path, "full", accounts=accounts, model="sonnet")
         dashboard, next_best = await _both_lists(app, 170)
         assert dashboard[0] == [
-            " 2  work (dev@example.com)  [Acme]      5h(⟳3h20m): 12%  7d(⟳2d05h): 41%  Sonnet(⟳2d05h):  8%                                                th 75% · Team",
-            " 3  dev@example.com         [personal]  5h(⟳3h20m):  4%  7d(⟳2d05h): 20%                       Fable(⟳2d05h):100% (!)                        ○ cloud (disabled)",
+            " 2  work (dev@example.com)  [Acme]      5h(⟳3h20m): 12%  7d(⟳2d05h): 41%  Sonnet(⟳2d05h):  8%                          th 75% · Team",
+            " 3  dev@example.com         [personal]  5h(⟳3h20m):  4%  7d(⟳2d05h): 20%                       Fable(⟳2d05h):100% (!)  ○ cloud (disabled)",
             " 4  billing@example.com                 re-login needed \u2014 refresh token dead; run: cswap login 4",
             " 5  research@example.org                5h(⟳3h20m): 33%  7d(⟳2d05h): 50%",
-            " 6  token@example.com                                                                                                  rejected(⟳3h20m) (!)",
+            " 6  token@example.com                   usage unknown                                                                  refused",
             " 7  idle@example.com                    5h    ?          7d(⟳2d05h):  9%  Sonnet    ?",
+            " 8  token@example.org                   5h(⟳3h20m):  3%  7d(⟳2d05h): 40%                                               refused",
+            " 9  token@example.net                                    7d(⟳2d05h):100%",
         ]
         assert next_best[0] == [
-            "   3  dev@example.com       5h(⟳3h20m):  4% · 7d(⟳2d05h): 20% · Fable(⟳2d05h):100% (!)",
-            "   2  dev@example.com       5h(⟳3h20m): 12% · 7d(⟳2d05h): 41%                          · Sonnet(⟳2d05h):  8%                         (line 75%)",
+            "   2  dev@example.com       5h(⟳3h20m): 12% · 7d(⟳2d05h): 41% · Sonnet(⟳2d05h):  8%                           (line 75%)",
             "   5  research@example.org  5h(⟳3h20m): 33% · 7d(⟳2d05h): 50%",
-            "   6  token@example.com                                                                                        rejected(⟳3h20m) (!)",
-            "   7  idle@example.com      5h    ?         · 7d(⟳2d05h):  9%                          · Sonnet    ?",
+            "   3  dev@example.com       5h(⟳3h20m):  4% · 7d(⟳2d05h): 20%                       · Fable(⟳2d05h):100% (!)",
+            "   6  token@example.com     usage unknown                                                                     refused",
+            "   7  idle@example.com      5h    ?         · 7d(⟳2d05h):  9% · Sonnet    ?",
+            "   8  token@example.org     5h(⟳3h20m):  3% · 7d(⟳2d05h): 40%                                                 refused",
+            "   9  token@example.net                       7d(⟳2d05h):100%",
             "   4  billing@example.com   re-login needed \u2014 refresh token dead; run: cswap login 4",
         ]
         # The login command is whole above, and no other row moves for it.
@@ -2930,8 +2937,7 @@ class TestRowForms:
         few = [accounts[0], accounts[3], accounts[4]]  # the 5h and 7d columns alone
         rows = (await _both_lists(_rows_app(tmp_path, "full", accounts=few), 120))[0][0]
         assert rows[0].endswith("refresh token dead; run: cswap login 4")
-        cloud = _full_marks(accounts[2], False, Palette.DARK).spans
-        assert {span.style for span in cloud} == {Palette.DARK.muted}
+        assert {s.style for s in _full_marks(accounts[2], False, Palette.DARK).spans} == {Palette.DARK.muted}
         ended, now = [accounts[3]], time.time()  # its note: muted in "Next best", as its short row
         drawn = (full_minis(ended, now, 170, palette=Palette.DARK, tag_shown=bool, models=()),
                  _full_candidates(ended, {}, (), now, 170, Palette.DARK))

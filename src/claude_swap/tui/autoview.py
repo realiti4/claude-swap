@@ -79,13 +79,13 @@ def _full_candidates(
     now: float, width: int, palette: Palette,
 ) -> list[Text] | None:
     """The full "Next best" rows, None where ``width`` has no room for them."""
-    usage = [_full_usage(acc, now, palette, models)[:2] for acc in accs]
-    bodies = full_bodies(usage, Text(" · ", style=palette.muted))
+    usage = [_full_usage(acc, now, palette, models) for acc in accs]
+    bodies = full_bodies([entry[:2] for entry in usage], Text(" · ", style=palette.muted))
     rows = [FullRow(acc, Text(acc.number, style=palette.foreground),
                     Text(acc.email, style=palette.foreground),
                     body if note is None else Text(note.plain, style=palette.muted),  # muted, as when short
-                    marks.get(acc.number, Text()), free=note is not None)
-            for acc, body, (_chips, note) in zip(accs, bodies, usage)]
+                    Text(" ").join(filter(None, (mark, marks.get(acc.number)))), free=note is not None)
+            for acc, body, (_chips, note, _ahead, mark) in zip(accs, bodies, usage)]
     return full_rows(rows, width, now=now, palette=palette, login_sep=Text("  "), indent="  ")
 
 
