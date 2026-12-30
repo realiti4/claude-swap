@@ -1506,6 +1506,19 @@ FIVE_HOUR_LABEL = "5h"
 REJECTED_LABEL = "rejected"
 
 
+# A weekly window counts as spent from here: usage readings are whole percents,
+# so this is the last one before the limit.
+WEEKLY_SPENT_PCT = 99.0
+
+
+def window_spent(label: str, pct: float) -> bool:
+    """Whether a window :func:`relevant_windows` yields leaves no room to use:
+    a weekly one from ``WEEKLY_SPENT_PCT``, the 5h and a refusal at 100%."""
+    if label in (FIVE_HOUR_LABEL, REJECTED_LABEL):
+        return pct >= 100.0
+    return pct >= WEEKLY_SPENT_PCT
+
+
 def _header_reading_complete(usage: dict, models: Sequence[str]) -> bool:
     """Whether a header-probe reading carries every window a decision needs.
 
@@ -1596,15 +1609,20 @@ def account_headroom(
     ``scoped`` window (see :func:`relevant_windows`) is folded in too: a model
     maxed at 100% blocks that model's work even with 5h/7d headroom, so for
     someone pinned to that model it binds just as hard. Returns the headroom
-    of the *binding* window (``100 - max(pct)``), so ``<= 0`` means the
-    account is at or over a limit. Returns ``None`` when usage is unavailable
-    or carries no window data, which callers treat as "unknown" (never
-    auto-skipped).
+    of the *binding* window (``100 - max(pct)``), never above 0 once any of
+    those windows is spent (:func:`window_spent`), so ``<= 0`` means the
+    account is not to be used further. A measured figure for display is the
+    window's own ``pct``, never ``100 - headroom``. Returns ``None`` when
+    usage is unavailable or carries no window data, which callers treat as
+    "unknown" (never auto-skipped).
     """
-    pcts = [pct for _, pct, _ in relevant_windows(usage, models)]
-    if not pcts:
+    windows = relevant_windows(usage, models)
+    if not windows:
         return None
-    return 100.0 - max(pcts)
+    headroom = 100.0 - max(pct for _, pct, _ in windows)
+    if any(window_spent(label, pct) for label, pct, _ in windows):
+        return min(headroom, 0.0)
+    return headroom
 
 
 @dataclass(frozen=True)
@@ -1629,9 +1647,11 @@ def account_availability(
     """When the account behind ``usage`` can serve requests again.
 
     Judged over the windows :func:`relevant_windows` yields, so it agrees
-    with :func:`account_headroom` on which windows count. A window at 100%
-    blocks until its reset, and an account with several of them is usable
-    again only once the last one resets. A window whose reset has already
+    with :func:`account_headroom` on which windows count, not on when one is
+    full: a weekly window at 99% is spent there (:func:`window_spent`) and can
+    still serve requests here. A window at 100% blocks until its reset, and an
+    account with several of them is usable again only once the last one
+    resets. A window whose reset has already
     passed blocks nothing: the reading predates the reset, and the figure
     describes the window that ended (:func:`window_reset_passed`). A full
     window with no readable reset keeps the account blocked with no known

@@ -20,8 +20,9 @@ makes the macOS ~30s Keychain cache latency harmless). Candidates must sit
 below every one of their lines and beat the active account by
 ``hysteresis_pct`` points so two accounts hovering at a line never
 ping-pong, and a ``cooldown_seconds`` floor bounds the switch rate (bypassed
-only when the active account is hard at its limit). Physical questions —
-exhausted, at its limit, when does quota return — read the raw percentages. Before
+only when the active account is hard at its limit). Physical questions
+(exhausted, at its limit, when does quota return) read the raw percentages
+(``oauth.window_spent``: a weekly window is spent from 99%). Before
 activation the target's token is *freshened* (refreshed if it expires within
 10 minutes — twice Claude Code's refresh buffer, so a running Claude Code's
 under-lock re-read sees a fresh token and aborts its own refresh); a target
@@ -1616,7 +1617,8 @@ class AutoSwitchEngine:
             active_binding = self._binding(
                 usage.get(current), settings, thresholds[current]
             )
-            below = (
+            # A spent window is never below, whatever line sits above it.
+            below = active_headroom > 0 and (
                 not active_binding.over
                 if active_binding is not None
                 else (100.0 - active_headroom) < thresholds[current]
@@ -2845,7 +2847,9 @@ class AutoSwitchEngine:
         # failover cannot read it at all, so for them the candidates alone
         # decide.
         over_by_account = {
-            num: (b.over if b is not None else None) for num, b in bindings.items()
+            # A spent account counts as over, whatever line sits above it.
+            num: (b.over or headroom.get(num) == 0) if b is not None else None
+            for num, b in bindings.items()
         }
         if trigger in ("at-limit", "failover"):
             all_above = _every_candidate_above_threshold(
@@ -3146,9 +3150,13 @@ class AutoSwitchEngine:
         # reading that cannot move. The tick reads the landings itself once
         # it may leave (`_tick_inner`), so refreshing every peer on each
         # waiting tick would only spend their request budgets.
-        waiting_blind = _active_reading_blind(entries.get(current), now) and not any(
-            pct >= window_line(label, threshold, weekly_threshold)
-            for label, pct, _ in active_windows
+        waiting_blind = (
+            _active_reading_blind(entries.get(current), now)
+            and active_headroom != 0  # spent: it leaves now, whatever its lines
+            and not any(
+                pct >= window_line(label, threshold, weekly_threshold)
+                for label, pct, _ in active_windows
+            )
         )
         escalate = bool(candidates) and not waiting_blind and (
             (active_headroom is None and active_value != USAGE_TOKEN_EXPIRED)
@@ -3366,7 +3374,7 @@ class AutoSwitchEngine:
         """Earliest moment any account becomes usable again (UTC), or None
         when that moment can't be proven.
 
-        Per account that's the *latest* reset among its ≥100% relevant
+        Per account that's the *latest* reset among its spent relevant
         windows — an account blocked on both 5h and a scoped weekly limit
         isn't usable when the 5h rolls over — then the minimum across
         accounts, the active one included (its recovery also ends the
@@ -3382,8 +3390,8 @@ class AutoSwitchEngine:
                 continue
             blocked = [
                 resets_at
-                for _, pct, resets_at in oauth.relevant_windows(value, self._models)
-                if pct >= 100.0
+                for label, pct, resets_at in oauth.relevant_windows(value, self._models)
+                if oauth.window_spent(label, pct)
             ]
             if not blocked:
                 continue  # not exhausted — doesn't gate the blocked state

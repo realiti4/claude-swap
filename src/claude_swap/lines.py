@@ -9,8 +9,9 @@ engine judges every window against its own.
 
 Three quantities per account, in the engine's vocabulary:
 
-* RAW headroom (``oauth.account_headroom``, ``100 - max pct``) — physical:
-  can the account serve requests, is it exhausted. Untouched by lines.
+* RAW headroom (``oauth.account_headroom``, ``100 - max pct``, never above 0
+  once a window is spent): how much is left to use, is it exhausted.
+  Untouched by lines.
 * ``line_headroom`` per window — policy distance on the 5h scale. A window at
   its line scores ``100 - threshold`` whatever its line, an exhausted one 0,
   and each side of the line is linear in between (three anchors: 0% -> 100,

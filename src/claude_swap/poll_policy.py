@@ -180,7 +180,8 @@ SCOPED_PROBE_MAX_PAUSE_S = 7 * 86400.0
 
 
 def binding_pct(usage: dict | None, models: tuple[str, ...] = ()) -> float | None:
-    """Utilization of the binding (worst) relevant window, or None."""
+    """Utilization of the binding (worst) relevant window, at least 100 once
+    one is spent (``oauth.window_spent``), or None. Not a figure to display."""
     headroom = oauth.account_headroom(usage, models)
     return None if headroom is None else 100.0 - headroom
 
@@ -188,11 +189,11 @@ def binding_pct(usage: dict | None, models: tuple[str, ...] = ()) -> float | Non
 def limiting_reset_ts(
     usage: dict | None, models: tuple[str, ...] = ()
 ) -> float | None:
-    """Epoch when the last of the ≥100% relevant windows resets (account
-    usable again)."""
+    """Epoch when the last of the spent relevant windows
+    (``oauth.window_spent``) resets (account usable again)."""
     latest: float | None = None
-    for _, pct, resets_at in oauth.relevant_windows(usage, models):
-        if pct < 100.0:
+    for label, pct, resets_at in oauth.relevant_windows(usage, models):
+        if not oauth.window_spent(label, pct):
             continue
         ts = parse_reset_ts(resets_at)
         if ts is not None and (latest is None or ts > latest):

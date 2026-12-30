@@ -10309,3 +10309,126 @@ def _seed_org_twin(h, num, email, org):
     d = h.switcher._get_sequence_data()
     d["accounts"][str(num)]["organizationUuid"] = org
     h.switcher._write_json(h.switcher.sequence_file, d)
+
+
+class TestSpentWeeklyWindow:
+    """A weekly window at 99% is spent: readings are whole percents, so the next
+    one is the limit."""
+
+    # A weekly line above 99 keeps a 99% account "under its line"; it acts at 99.
+    _HIGH_LINE = {"weekly_threshold": 99.5}
+
+    _harness = TestModelAwareSwitch._seed  # three accounts, the first one live
+
+    @pytest.mark.parametrize(
+        "strategy, room_pct",
+        # An escape lands over a line rather than stay at the limit;
+        # priority-consume-first never does, so its spare account is under.
+        [("best", 95), ("weekly-first", 95), ("consume-first", 95),
+         ("priority-consume-first", 50)],
+    )
+    def test_lands_on_the_account_with_room(self, temp_home, strategy, room_pct):
+        h = self._harness(temp_home, strategy=strategy, **self._HIGH_LINE)
+        outcome = h.tick_with_usage({
+            "1": _usage7(100, 20, _R_LATEST),
+            "2": _usage7(0, 99, _R_SOON),
+            "3": _usage7(room_pct, 20, _R_LATER),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    @pytest.mark.parametrize(
+        "strategy",
+        ["best", "weekly-first", "consume-first", "priority-consume-first"],
+    )
+    def test_never_moves_onto_an_account_at_99(self, temp_home, strategy):
+        line = self._HIGH_LINE if strategy == "priority-consume-first" else {}
+        h = self._harness(temp_home, strategy=strategy, **line)
+        outcome = h.tick_with_usage({
+            "1": _usage7(100, 20, _R_LATEST),
+            "2": _usage7(0, 99, _R_SOON),
+            "3": _usage7(0, 99, _R_LATER),
+        })
+        assert outcome is TickOutcome.BLOCKED
+        assert h.active_number() == 1
+
+    @pytest.mark.parametrize(
+        "five_h, seven_d, moves", [(5, 99, True), (99, 5, False)]
+    )
+    def test_only_the_weekly_99_ends_the_cooldown(
+        self, temp_home, five_h, seven_d, moves
+    ):
+        h = self._harness(temp_home)
+        h.tick_with_usage({
+            "1": _usage7(95, 5), "2": _usage7(5, 5), "3": _usage7(50, 5),
+        })
+        assert h.active_number() == 2
+        h.events.clear()
+        outcome = h.tick_with_usage({
+            "1": _usage7(95, 5),
+            "2": _usage7(five_h, seven_d),
+            "3": _usage7(5, 5),
+        })
+        if not moves:
+            assert outcome is TickOutcome.NO_ACTION
+            assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)] == [
+                "cooldown"
+            ]
+            return
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+        switch = next(e for e in h.events if isinstance(e, SwitchEvent))
+        assert switch.trigger == "at-limit"
+        text = "\n".join(e.human() for e in h.events)
+        assert "7d 99% used" in text
+        assert "100%" not in text
+
+    @pytest.mark.parametrize("model, moves", [("Fable", True), (None, False)])
+    def test_a_model_window_at_99_is_spent_only_when_counted(
+        self, temp_home, model, moves
+    ):
+        h = self._harness(temp_home, model=model, **self._HIGH_LINE)
+        outcome = h.tick_with_usage({
+            "1": _model_usage(5, 99),
+            "2": _model_usage(5, 30),
+            "3": _model_usage(5, 60),
+        })
+        assert (outcome is TickOutcome.SWITCHED) is moves
+        assert h.active_number() == (2 if moves else 1)
+
+    def test_a_fleet_at_99_waits_for_the_earliest_reset(self, temp_home):
+        h = self._harness(temp_home)
+        outcome = h.tick_with_usage({
+            "1": _usage7(5, 99, _R_LATER),
+            "2": _usage7(5, 99, _R_SOON),
+            "3": _usage7(5, 99, _R_LATEST),
+        })
+        assert outcome is TickOutcome.BLOCKED
+        event = next(e for e in h.events if isinstance(e, AllExhaustedEvent))
+        assert event.earliest_reset_at == _R_SOON
+
+    def test_a_spent_account_counts_as_over_its_lines(self, temp_home):
+        # Everyone over a line: move to the most room. The 99% account must not
+        # read as "one is still under its lines" and hold the engine.
+        h = self._harness(temp_home, **self._HIGH_LINE)
+        outcome = h.tick_with_usage({
+            "1": _usage7(95, 5),
+            "2": _usage7(5, 99),
+            "3": _usage7(91, 5),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    def test_a_blind_active_at_99_reads_its_peers_before_leaving(self, temp_home):
+        h = self._harness(temp_home, **self._HIGH_LINE)
+        now = h.clock.now
+        entries = {
+            "1": TestActiveStaleLanding._blind(_usage7(5, 99), now),
+            "2": TestActiveStaleLanding._read(_usage7(5, 5), now),
+            "3": TestActiveStaleLanding._read(_usage7(50, 5), now),
+        }
+        with patch.object(
+            h.switcher, "usage_entries_by_account", return_value=entries
+        ) as read:
+            h.engine.tick()
+        assert call(fetch={"1", "2", "3"}) in read.call_args_list

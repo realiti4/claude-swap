@@ -311,11 +311,11 @@ def last_seen_note(entry: UsageEntry) -> str | None:
     """
     if entry.last_good is None or entry.fetched_at is None:
         return None
-    headroom = oauth.account_headroom(entry.last_good)
-    if headroom is None:
+    windows = oauth.relevant_windows(entry.last_good)
+    if not windows:
         return None
     return (
-        f"last seen {100 - headroom:.0f}% used · "
+        f"last seen {max(pct for _, pct, _ in windows):.0f}% used · "
         f"{format_age(int(entry.fetched_at * 1000))}"
     )
 
@@ -8566,7 +8566,8 @@ class ClaudeAccountSwitcher:
         # max() keeps the first maximal element; `known` preserves rotation
         # order, so ties resolve to the earliest slot.
         best_headroom, best_num = max(known, key=lambda t: t[0])
-        if best_headroom > current_headroom:
+        # A spent account (<= 0) is no target, even from one read over its limit.
+        if best_headroom > max(current_headroom, 0.0):
             return best_num, ""
 
         # Current is at least as good as every account we can measure. Stay —
@@ -9560,7 +9561,7 @@ class ClaudeAccountSwitcher:
                             for name, pct, _ in oauth.relevant_windows(
                                 usage.get(candidate), models
                             )
-                            if pct >= 100.0
+                            if oauth.window_spent(name, pct)
                         ]
                         if at:
                             label = "/".join(at)

@@ -148,7 +148,7 @@ class TestBindingWindow:
             found = _binding(pct5, pct7, threshold)
             assert found.pct == max(pct5, pct7)
             assert found.label == ("5h" if pct5 >= pct7 else "7d")
-            assert found.line_headroom == oauth.account_headroom(_usage7(pct5, pct7))
+            assert found.line_headroom == 100.0 - max(pct5, pct7)
             assert found.over == (max(pct5, pct7) >= threshold)
 
     def test_over_matches_any_window_and_headroom_matches_the_minimum(self):

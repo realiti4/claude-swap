@@ -187,6 +187,10 @@ class TestAccountHeadroom:
     def test_at_limit_is_zero_headroom(self):
         assert oauth.account_headroom({"five_hour": {"pct": 100.0}}) == 0.0
 
+    def test_a_weekly_window_is_spent_at_99_and_the_5h_one_is_not(self):
+        assert oauth.account_headroom({"seven_day": {"pct": 99.0}}) == 0.0
+        assert oauth.account_headroom({"five_hour": {"pct": 99.0}}) == 1.0
+
     def test_spend_is_ignored(self):
         # Pay-as-you-go credits must not drive rate-limit headroom.
         usage = {"spend": {"pct": 99.0}, "five_hour": {"pct": 10.0}}
