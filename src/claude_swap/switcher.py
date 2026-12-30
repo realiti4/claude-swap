@@ -707,6 +707,10 @@ class ClaudeAccountSwitcher:
         self._probe_verdicts: dict[
             tuple[str, str, str, str, str, str], bool
         ] = {}
+        # When an ownership request about a lineage last settled nothing, on
+        # the monotonic clock, keyed like ``_probe_verdicts``.
+        # See _resync_put_off_login.
+        self._unsettled_probes: dict[tuple[str, str, str, str, str, str], float] = {}
         # Fingerprints already logged by `_log_ignored_degraded_login`.
         self._ignored_logins: set[str | None] = set()
 
@@ -7490,6 +7494,9 @@ class ClaudeAccountSwitcher:
                     oauth.extract_access_token(creds) or ""
                 )
                 if resolved is None:
+                    self._unsettled_probes[
+                        self._lineage_key(account_num, email, fp)
+                    ] = time.monotonic()
                     self._logger.debug(
                         "Ownership probe for account %s's drifted live "
                         "credential failed; resync skipped this pass.",
@@ -7500,6 +7507,9 @@ class ClaudeAccountSwitcher:
                     account_num, resolved
                 )
                 if match is None:
+                    self._unsettled_probes[
+                        self._lineage_key(account_num, email, fp)
+                    ] = time.monotonic()
                     self._logger.debug(
                         "Ownership of account %s's drifted live credential "
                         "is unverifiable (no stored uuid, partial profile); "
@@ -7857,6 +7867,35 @@ class ClaudeAccountSwitcher:
                 executor.map(self._with_active_verdict(fetch_one), enumerate(infos))
             )
 
+    def _resync_put_off_login(
+        self, account_info: tuple[int, str, str, str, bool, str, str]
+    ) -> None:
+        """:meth:`_resync_rotated_backup` for an active slot whose usage check
+        is held or in backoff. That can last for days, in which Claude Code
+        renews its login and the fetch that would resync the backup never runs.
+
+        An ownership request that settled nothing is not repeated for the same
+        login until ``PROFILE_RETRY_S`` is over.
+        """
+        from claude_swap.autoswitch import PROFILE_RETRY_S
+
+        num, email, _org_name, org_uuid, _active, creds, _alias = account_info
+        login = oauth.extract_oauth_data(creds)
+        # A degraded read may be a stale copy, and the request would be
+        # refused for an expired token.
+        if (
+            self._active_read_degraded
+            or not login
+            or oauth.is_oauth_token_expired(login.get("expiresAt"))
+        ):
+            return
+        asked = self._unsettled_probes.get(self._lineage_key(
+            str(num), email, oauth.credential_fingerprint(creds) or ""
+        ))
+        if asked is not None and time.monotonic() - asked < PROFILE_RETRY_S:
+            return
+        self._resync_rotated_backup(str(num), email, org_uuid, creds)
+
     def _collect_usage_entries(
         self,
         accounts_info: list[tuple[int, str, str, str, bool, str, str]],
@@ -7988,11 +8027,20 @@ class ClaudeAccountSwitcher:
         # toward a spurious failover (Finding 2). When the gate lifts, the
         # fetch path refreshes the token and the sentinel clears itself.
         now = store.clock()
+        # An empty ``fetch`` that is not the engine's schedule only reads the
+        # store: it sends nothing and takes no lock.
+        store_only = fetch is not None and not fetch and not scheduled
         for num, info in info_by_num.items():
             if num in sentinels or not info[4]:  # info[4] = is_active
                 continue
             if num in claims:
                 continue  # the fetch path will handle (or sentinel) it now
+            # A quarantined slot's new login is left to its paced attempt
+            # (_save_active_login).
+            if not (store_only or num in relogged) and (
+                entries[num].held(now) or entries[num].in_backoff(now)
+            ):
+                self._resync_put_off_login(info)
             if entries[num].held(now):
                 # Held for another machine's reading (``cswap import-usage``):
                 # that reading, not this token's refresh, is what the row is
