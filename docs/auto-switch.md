@@ -17,6 +17,8 @@ A cooldown (default 5 min) and a hysteresis margin stop it flip-flopping near th
 
 Under `consume-first` the margin (10 points by default, `autoswitch.hysteresisPct`) is instead the room a landing needs. A move made below the threshold only lands on an account with at least that many points left under every one of its lines, each window against its own line: the cooldown that move starts would otherwise hold it on an account that crosses its line minutes later. Setting the margin to 0 removes that bar. A move forced by the active account's line prefers targets with that room, under `weekly-first` too, and still takes the soonest reset when none has it. An at-limit or failover escape lands on an account below its lines before one over them under every strategy; under `consume-first` it keeps the soonest-reset order only among accounts with that room, and otherwise takes the one with the most quota left.
 
+A weekly window (7-day, or a per-model one counted with `--model`) that reads 99% or more counts as spent, under every strategy and for `cswap switch --strategy`: the usage API reports whole percents, so the next one is the limit. So a weekly line above 99 acts at 99. The 5-hour window is spent at 100%. Switching to a named account is not restricted.
+
 ## A separate line for the weekly windows
 
 Set with `--weekly-threshold 97`, or `cswap config set autoswitch.weeklyThreshold 97`.

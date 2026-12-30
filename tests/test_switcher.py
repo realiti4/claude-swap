@@ -53,6 +53,7 @@ from claude_swap.switcher import (
     SETUP_TOKEN_SCOPES,
     _format_usage_lines,
     _usage_entry_lines,
+    last_seen_note,
 )
 
 
@@ -9988,6 +9989,49 @@ class TestUsageAwareSwitch:
         out = capsys.readouterr().out
         assert "Skipping Account-2 (at 5h/7d limit)" in out
         assert s._get_sequence_data()["activeAccountNumber"] == 3
+
+    def test_next_available_skips_a_weekly_window_at_99(
+        self, temp_home: Path, capsys
+    ):
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com")
+        self._seed(s, 3, "c@example.com")
+        self._make_live(temp_home, "a@example.com", 1)
+
+        spent = {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 99.0}}
+        usage = {"1": self._usage(0), "2": spent, "3": self._usage(20)}
+        with patch.object(s, "_usage_by_account", return_value=usage), \
+             patch.object(s, "list_accounts"):
+            s.switch(strategy="next-available", models=("Fable",))
+
+        assert "Skipping Account-2 (at 7d limit)" in capsys.readouterr().out
+        assert s._get_sequence_data()["activeAccountNumber"] == 3
+
+    def test_best_does_not_pick_a_weekly_window_at_99(
+        self, temp_home: Path, capsys
+    ):
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com")
+        self._make_live(temp_home, "a@example.com", 1)
+
+        usage = {
+            "1": self._usage(105),  # over the limit is still no reason to
+            "2": {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 99.0}},
+        }
+        with patch.object(s, "_usage_by_account", return_value=usage), \
+             patch.object(s, "list_accounts"):
+            s.switch(strategy="best")
+
+        assert "All accounts are at their 5h/7d limit" in capsys.readouterr().out
+        assert s._get_sequence_data()["activeAccountNumber"] == 1
+
+    def test_last_seen_note_keeps_the_measured_figure(self):
+        entry = UsageEntry(
+            last_good={"seven_day": {"pct": 99.0}}, fetched_at=time.time()
+        )
+        assert last_seen_note(entry).startswith("last seen 99% used · ")
 
     @staticmethod
     def _model_usage(five_h: float, fable: float) -> dict:

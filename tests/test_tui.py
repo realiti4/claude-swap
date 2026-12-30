@@ -2222,6 +2222,35 @@ class TestAutoScreen:
             assert "threshold 85%" in summary and "weekly 97%" in summary
             assert app.weekly_threshold_pct == 97.0
 
+    async def test_candidates_list_a_spent_account_after_one_with_room(
+        self, tmp_path, fake_engine
+    ):
+        """Under a weekly line above 99, a 7d 99% account scores more policy
+        points than a 5h 95% one, but it is spent and no switch lands on it."""
+        import json as _json
+
+        (tmp_path / "settings.json").write_text(_json.dumps({
+            "schemaVersion": 1,
+            "autoswitch": {"threshold": 90, "weeklyThreshold": 99.5},
+        }))
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True, entry=make_entry(91.0, 20.0)),
+                make_account(2, entry=make_entry(0.0, 99.0)),
+                make_account(3, entry=make_entry(95.0, 20.0)),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            from textual.widgets import Static
+
+            plain = app.screen.query_one("#candidates", Static).render().plain
+            assert plain.index("user3@example.com") < plain.index("user2@example.com")
+            assert "7d  99% used (line 99.5%)" in plain
+
     async def test_candidates_follow_a_session_threshold_adjust(
         self, tmp_path, fake_engine
     ):

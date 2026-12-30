@@ -104,7 +104,7 @@ def test_multiple_priority_tiers_and_near_line_target(temp_home):
 
 def test_weekly_exhausted_primary_and_fallback_are_skipped(temp_home):
     h = fleet(temp_home)
-    values = usage(h, pcts=(90, 0, 0, 0), weekly=(60, 100, 99.8, 100))
+    values = usage(h, pcts=(90, 0, 0, 0), weekly=(60, 100, 98, 100))
     assert h.tick_with_usage(values) is TickOutcome.SWITCHED
     assert h.active_number() == 3
 
@@ -224,7 +224,7 @@ def test_stale_priority_target_never_activates(temp_home, active_pct, expected):
 def test_required_priority_move_skips_stale_targets(
     temp_home, departure, stale_targets, expected_target,
 ):
-    h = fleet(temp_home, unhealthy_ticks=1, model="Fable")
+    h = fleet(temp_home, unhealthy_ticks=1, model="Fable", weekly_threshold=95)
     h.switcher.set_account_priority("2", 200)
     values = usage(h, pcts=(0, 10, 30, 40))
     if departure == "five-hour":
@@ -232,12 +232,12 @@ def test_required_priority_move_skips_stale_targets(
     elif departure == "hard-limit":
         values["1"]["five_hour"]["pct"] = 100
     elif departure == "weekly":
-        values["1"]["seven_day"]["pct"] = 99.9
+        values["1"]["seven_day"]["pct"] = 95
     elif departure == "override":
         h.switcher.set_account_threshold("1", 80)
         values["1"]["five_hour"]["pct"] = 80
     elif departure == "model":
-        values["1"]["scoped"] = [{"name": "Fable", "pct": 99.9}]
+        values["1"]["scoped"] = [{"name": "Fable", "pct": 95}]
     else:
         values["1"] = None
     entries = {n: _entry_for(v, h.clock.now) for n, v in values.items()}
