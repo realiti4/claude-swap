@@ -1392,7 +1392,8 @@ class UsageStore:
         joins the stored figures, keeping their date. One older than them, or
         ended, is dropped; one they already cover (:func:`_covers`) changes
         nothing in the row. With ``hold_s`` None, one to be checked also holds
-        the slot, for at most ``REFUSAL_S``.
+        the slot, for at most ``REFUSAL_S``, never shortening a hold. While
+        the stored refusal runs, figures must also be newer than it.
 
         A refusal can have several reasons, so it proves no figure: a running
         one that no window explains (:func:`oauth.unexplained_refusal`) stamps
@@ -1418,8 +1419,14 @@ class UsageStore:
                 named = _refusal_end(usage, now)
                 end = named or fetched_at + REFUSAL_S
                 take = end > now and (stored is None or fetched_at >= stored)
-                seen = self.entries({num: identities[num]})[num].decision_value()
-                if take and _covers(seen, named, now):
+                # Covered only if trusted also with every per-model window,
+                # as the reader may watch any of them.
+                one = {num: identities[num]}
+                seen, strict = (
+                    self.entries(one, models)[num].decision_value()
+                    for models in ((), ("all",))
+                )
+                if take and strict is not None and _covers(seen, named, now):
                     adopted.add(num)
                     take = False
                 elif take:
@@ -1428,7 +1435,14 @@ class UsageStore:
                         stamp = datetime.fromtimestamp(end, timezone.utc)
                         rejected = {**rejected, "resets_at": stamp.isoformat()}
                     usage = {**(last or usage), "rejected": rejected}
+                    # The refusal's own moment: the figures keep their date.
+                    row["rejectedAt"] = max(
+                        _num_or_none(row.get("rejectedAt")) or 0.0, fetched_at
+                    )
                     fetched_at = fetched_at if stored is None else stored
+            elif take and _refusal_runs(last, now):
+                # Figures from before a running refusal say nothing about it.
+                take = fetched_at > (_num_or_none(row.get("rejectedAt")) or 0.0)
             if take:
                 if (
                     oauth.unexplained_refusal(usage, now) is None
@@ -1449,12 +1463,16 @@ class UsageStore:
                     if alone and hold_s is None:
                         # Outlasts the check: a reading with room must not
                         # bring the account back minutes after its refusal.
-                        row["heldUntil"] = min(now + REFUSAL_S, end)
+                        row["heldUntil"] = max(
+                            _num_or_none(row.get("heldUntil")) or 0.0,
+                            min(now + REFUSAL_S, end),
+                        )
                 row["lastGood"] = usage
                 row["fetchedAt"] = fetched_at
                 stored = fetched_at
                 adopted.add(num)
-                deadline = _rejection_deadline(usage, now)
+                # As handed over: an end filled in here is no server deadline.
+                deadline = _rejection_deadline(readings[num][0], now)
                 current = _num_or_none(row.get("backoffUntil"))
                 if deadline is not None and (current is None or deadline > current):
                     row["backoffUntil"] = deadline

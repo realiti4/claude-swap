@@ -2398,6 +2398,17 @@ class TestImportUsage:
         assert after.last_good["five_hour"] == before.last_good["five_hour"]
         assert after.last_good["rejected"]["resets_at"] == "2099-01-01T00:00:00+00:00"
 
+    def test_an_ended_refusal_is_not_called_older(self, temp_home: Path, capsys):
+        s = _linux_switcher(temp_home)
+        _seed_account(s, 2, "bob@example.com")
+        row = _usage_row("bob@example.com", age_s=900.0)
+        row["usage"] = {"rejected": {}}
+        self._import(s, temp_home, _usage_document(row))
+
+        err = capsys.readouterr().err
+        assert "Kept slot 2 as it is for bob@example.com: nothing newer to take" in err
+        assert "Done: 0 adopted, 1 kept, 0 skipped" in err
+
     def test_a_held_account_is_not_fetched(self, temp_home: Path):
         """Through the real collector: after a hand-over with a hold,
         ``list --json`` serves the adopted reading and sends no request for

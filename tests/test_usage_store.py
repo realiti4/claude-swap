@@ -2516,6 +2516,73 @@ class TestRefusalWithoutFigures:
         clock.advance(held_for)
         assert self._check(store, FetchRecord(usage=_room(clock)))
 
+    @pytest.mark.parametrize(
+        "beside", ["a check owed", "a sentinel check", "a full window"]
+    )
+    def test_figures_from_before_a_running_refusal_are_ignored(
+        self, store, clock, beside
+    ):
+        five_hour = 100.0 if beside == "a full window" else 99.0
+        store.record({"1": FetchRecord(usage=_room(clock, five_hour))}, IDENT)
+        clock.advance(5400.0)
+        self._refuse(store, _bare(clock), age_s=30.0)
+        if beside == "a sentinel check":
+            assert self._check(store, FetchRecord(sentinel="token expired"))
+        clock.advance(10)
+        before = _row(store)
+        assert self._refuse(store, _room(clock), age_s=60.0) == set()
+        assert _row(store) == before
+        # Measured after the refusal: taken.
+        after = _room(clock)
+        assert self._refuse(store, after, age_s=35.0) == {"1"}
+        assert store.entries(IDENT)["1"].last_good == after
+
+    def test_an_older_refusal_does_not_move_that_moment_back(self, store, clock):
+        self._old_figures(store, clock)
+        self._refuse(store, _bare(clock, 1800.0))
+        clock.advance(20)
+        self._refuse(store, _bare(clock, 3600.0), age_s=50.0)
+        assert self._refuse(store, _room(clock), age_s=30.0) == set()
+
+    def test_once_it_ends_the_figures_date_alone_decides(self, store, clock):
+        self._old_figures(store, clock)
+        self._refuse(store, _bare(clock, 300.0))
+        clock.advance(300)
+        assert self._refuse(store, _room(clock), age_s=400.0) == {"1"}
+
+    def test_a_longer_hold_is_not_shortened(self, store, clock):
+        store.adopt({"1": (_room(clock), 0.0)}, IDENT, hold_s=3600.0)
+        held_until = store.entries(IDENT)["1"].held_until
+        self._refuse(store, _bare(clock, 300.0))
+        assert store.entries(IDENT)["1"].held_until == held_until
+
+    def test_a_full_window_no_longer_trusted_for_a_model_does_not_cover(
+        self, store, clock
+    ):
+        figures = _room(
+            clock, scoped=[{"name": "Fable", **_window(clock, 10.0, 2400.0)}]
+        )
+        figures["five_hour"] = _window(clock, 100.0, 9600.0)
+        store.record({"1": FetchRecord(usage=figures)}, IDENT)
+        clock.advance(2401.0)
+        store.record({"1": FetchRecord(error="http-429")}, IDENT)
+        assert store.entries(IDENT, ("Fable",))["1"].decision_value() is None
+        refused = _bare(clock)
+        assert self._refuse(store, refused) == {"1"}
+        entry = store.entries(IDENT, ("Fable",))["1"]
+        assert entry.decision_value() == {**figures, **refused}
+
+    @pytest.mark.parametrize("ahead", [None, 1800.0])
+    def test_only_a_named_end_is_a_retry_after_deadline(self, store, clock, ahead):
+        self._old_figures(store, clock)
+        reading = _bare(clock, ahead)
+        reading["rejected"]["retry_after_s"] = 30
+        self._refuse(store, reading)
+        until = None if ahead is None else clock.now + ahead
+        assert store.entries(IDENT)["1"].backoff_until == until
+        checked = self._check(store, FetchRecord(usage=_room(clock)))
+        assert checked is (ahead is None)
+
 
 class TestAttemptLedger:
     """The hourly attempt cap: refuses reserve() outright, in every caller
