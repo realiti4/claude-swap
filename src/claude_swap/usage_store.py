@@ -637,10 +637,10 @@ def _refusal_alone(usage: dict) -> bool:
     return isinstance(usage.get("rejected"), dict) and not figures & usage.keys()
 
 
-def _covers(seen: object, end: float | None, now: float) -> bool:
+def _covers(seen: object, end: float | None, now: float, models: tuple) -> bool:
     """Whether the reading decisions see already keeps the account out until
     ``end``, the end a new refusal names (None: it names none)."""
-    known = oauth.account_availability(seen, now).resets_ts
+    known = oauth.account_availability(seen, now, models).resets_ts
     return known is not None and (end is None or known >= end - RESET_SLACK_S)
 
 
@@ -1419,14 +1419,13 @@ class UsageStore:
                 named = _refusal_end(usage, now)
                 end = named or fetched_at + REFUSAL_S
                 take = end > now and (stored is None or fetched_at >= stored)
-                # Covered only if trusted also with every per-model window,
-                # as the reader may watch any of them.
+                # Covered only if it is without and with every per-model
+                # window, as the reader may watch any of them.
                 one = {num: identities[num]}
-                seen, strict = (
-                    self.entries(one, models)[num].decision_value()
-                    for models in ((), ("all",))
-                )
-                if take and strict is not None and _covers(seen, named, now):
+                if take and all(
+                    _covers(self.entries(one, m)[num].decision_value(), named, now, m)
+                    for m in ((), ("all",))
+                ):
                     adopted.add(num)
                     take = False
                 elif take:

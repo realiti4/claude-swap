@@ -2572,6 +2572,17 @@ class TestRefusalWithoutFigures:
         entry = store.entries(IDENT, ("Fable",))["1"]
         assert entry.decision_value() == {**figures, **refused}
 
+    def test_a_probe_reading_unknown_for_a_model_does_not_cover(self, store, clock):
+        figures = _room(clock, 100.0, source=oauth.USAGE_SOURCE_HEADERS)
+        store.record({"1": FetchRecord(usage=figures)}, IDENT)
+        read_at = clock.now
+        refused = _bare(clock)
+        assert self._refuse(store, refused) == {"1"}
+        entry = store.entries(IDENT, ("Fable",))["1"]
+        assert oauth.account_headroom(entry.decision_value(), ("Fable",)) == 0
+        assert entry.last_good == {**figures, **refused}
+        assert entry.fetched_at == read_at
+
     @pytest.mark.parametrize("ahead", [None, 1800.0])
     def test_only_a_named_end_is_a_retry_after_deadline(self, store, clock, ahead):
         self._old_figures(store, clock)
