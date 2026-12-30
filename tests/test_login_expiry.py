@@ -301,6 +301,9 @@ async def _dashboard(tmp_path, accounts, size):
         await _workers_done(pilot)
         await pilot.pause()
         panel = app.screen.query_one(AccountsPanel)
+        for _ in range(10):  # a first layout can measure at 80 columns; a later one corrects it
+            if panel.size.height != len(panel.render().plain.splitlines()):
+                await pilot.pause()
         menu = app.screen.query_one("#menu", ListView)
         shown = sum(1 for item in menu.query(MenuItem) if menu.region.contains_region(item.region))
         return panel.render().plain.splitlines(), panel.size, shown
