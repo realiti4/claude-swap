@@ -4819,7 +4819,8 @@ class TestActiveAccountRefresh:
             ("held", _TICK, _PROFILE_SELF, 1, True),
             ("backoff", _TICK, _PROFILE_SELF, 1, True),
             ("backoff", {"fetch": {"1"}, "scheduled": True}, _PROFILE_SELF, 1, True),
-            # Every other pass sends and writes nothing.
+            # A pass that is neither scheduled nor names a slot sends and writes
+            # nothing.
             ("held", {}, _PROFILE_SELF, 0, False),
             ("backoff", {}, _PROFILE_SELF, 0, False),
             ("held", {"fetch": set()}, _PROFILE_SELF, 0, False),
