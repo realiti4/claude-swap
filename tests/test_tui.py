@@ -1211,6 +1211,30 @@ class TestDashboard:
         assert rows[0].endswith("user3@example.com  5h  80% used")
         assert rows[1].endswith(f"user2@example.com  {told}")
 
+    async def test_a_refused_next_best_row_prints_the_line_of_the_window_it_names(
+        self, tmp_path, fake_engine
+    ):
+        (tmp_path / "settings.json").write_text(json.dumps(
+            {"schemaVersion": 1, "autoswitch": {"threshold": 85, "weeklyThreshold": 97}}
+        ))
+        made = make_entry(25.0, 10.0)
+        made.last_good["rejected"] = {"retry_after_s": None, "resets_at": _iso_in(1800)}
+        fake = FakeSwitcher(
+            [make_account(1, active=True), make_account(2, entry=made)], tmp_path
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            await pilot.press("g")
+            await settle(pilot)
+            from textual.widgets import Static
+
+            plain = app.screen.query_one("#candidates", Static).render().plain
+        # The refusal is judged on the weekly line; the 5h window is not.
+        assert plain.splitlines()[1].endswith(
+            "user2@example.com  5h  25% used (line 85%) · rejected (!)"
+        )
+
     async def test_menu_is_default_navigation_and_nests(self, tmp_path):
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
         app = make_app(fake)
