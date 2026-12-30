@@ -481,6 +481,43 @@ class TestWindowResetPassed:
         assert not oauth.window_reset_passed(window)
 
 
+class TestUnexplainedRefusal:
+    """A refusal is worded, and asked about, only where nothing explains it."""
+
+    NOW = 1_000_000.0
+
+    def _window(self, pct: float, ahead: float | None = 3600.0) -> dict:
+        if ahead is None:
+            return {"pct": pct}
+        stamp = datetime.fromtimestamp(self.NOW + ahead, tz=timezone.utc)
+        return {"pct": pct, "resets_at": stamp.isoformat()}
+
+    def _usage(self, ends_in: float = 1800.0, **windows) -> dict:
+        rejected = {"retry_after_s": None, **self._window(0.0, ends_in)}
+        return {"five_hour": self._window(20.0), "rejected": rejected, **windows}
+
+    @pytest.mark.parametrize("ends_in", [1800.0, 0.0])
+    def test_a_refusal_beside_room_is_returned_ended_or_not(self, ends_in):
+        # Decisions count the entry until the next reading, so views show it.
+        usage = self._usage(ends_in=ends_in, seven_day=self._window(99.9))
+        assert oauth.unexplained_refusal(usage, self.NOW) is usage["rejected"]
+
+    def test_a_window_that_has_reset_explains_nothing(self):
+        usage = self._usage(seven_day=self._window(100.0, -1.0))
+        assert oauth.unexplained_refusal(usage, self.NOW) is usage["rejected"]
+
+    @pytest.mark.parametrize("key", ["five_hour", "seven_day", "scoped"])
+    @pytest.mark.parametrize("ahead", [3600.0, None])
+    def test_a_full_window_explains_it(self, key, ahead):
+        window = self._window(100.0, ahead)
+        usage = self._usage(**{key: [window] if key == "scoped" else window})
+        assert oauth.unexplained_refusal(usage, self.NOW) is None
+
+    def test_no_refusal(self):
+        assert oauth.unexplained_refusal(None, self.NOW) is None
+        assert oauth.unexplained_refusal({"rejected": "yes"}, self.NOW) is None
+
+
 class TestFetchUsage:
     """Test fetch_usage."""
 

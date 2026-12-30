@@ -357,10 +357,10 @@ def usage_summary(
     if now is None:
         now = time.time()
     parts: list[str] = []
-    rejected = usage.get("rejected")
-    if isinstance(rejected, dict):
-        # A refused setup-token probe leads the row: the account is at its
-        # limit until the refusal ends, however low the windows below read.
+    rejected = oauth.unexplained_refusal(usage, now)
+    if rejected is not None:
+        # A refusal no window explains leads the row: the account is at its
+        # limit until it ends, however low the windows below read.
         seg = "rejected (!)"
         countdown = _live_countdown(rejected, now)
         if countdown:
@@ -493,18 +493,21 @@ def format_title(
     segments: list[str] = []
     if settings.show_account_name:
         segments.append(alias if alias else _local_part(active_email))
-    if isinstance(active_usage, dict) and isinstance(active_usage.get("rejected"), dict):
-        segments.append("rejected (!)")
+    lead = len(segments)
     windows = active_usage if isinstance(active_usage, dict) else {}
+    printed: list[dict | None] = []
     for key, shown_in in (("five_hour", ("5h", "both")), ("seven_day", ("7d", "both"))):
         if settings.title_pct in shown_in:
             figure = _title_figure(windows.get(key), now)
             if figure is not None:
                 segments.append(figure)
+                printed.append(windows.get(key))
             elif key == "seven_day" and not settings.title_scoped:
                 fallback = _scoped_weekly_stand_in(windows, now)
                 if fallback is not None:
                     segments.append(fallback)
+                    # It is the fullest one, so a full window is this one.
+                    printed += windows["scoped"]
     if settings.title_scoped:
         # Per-model weekly limits (e.g. Fable), same shape as the dropdown
         # rows; named so multiple scoped models stay distinguishable.
@@ -512,6 +515,12 @@ def format_title(
             figure = _title_figure(window, now)
             if figure is not None and window.get("name"):
                 segments.append(f"{window['name']} {figure}")
+                printed.append(window)
+    # The word goes only where the title itself shows why.
+    if isinstance(windows.get("rejected"), dict) and not any(
+        oauth.window_full(w, now) for w in printed
+    ):
+        segments.insert(lead, "rejected (!)")
     if not segments:
         return icon
     return f"{icon} " + " · ".join(segments)

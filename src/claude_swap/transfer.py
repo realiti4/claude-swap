@@ -792,7 +792,7 @@ def import_usage(
         if num in adopted:
             _eprint(f"Adopted usage for {email} → slot {num}")
         else:
-            _eprint(f"Kept slot {num}'s own reading for {email}: it is newer")
+            _eprint(f"Kept slot {num} as it is for {email}: nothing newer to take")
     summary = (
         f"Done: {len(adopted)} adopted, {len(readings) - len(adopted)} kept, "
         f"{skipped} skipped"

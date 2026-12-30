@@ -10,10 +10,11 @@ entries) and ``cswap auto`` (scheduled polling), so each learns from the
 other's fetches.
 
 The store persists only *measurements* (``lastGood``) and *fetch state*
-(failures, backoff, poll schedule). Sentinel states ("api key",
-"token expired", ...) are derived fresh by the collector on every pass and
-overlaid on the read model (``UsageEntry.sentinel``) — never written to disk,
-so a stale sentinel can't outlive the condition that produced it.
+(failures, backoff, poll schedule, a refusal still to be checked). Sentinel
+states ("api key", "token expired", ...) are derived fresh by the collector on
+every pass and overlaid on the read model (``UsageEntry.sentinel``). They are
+never written to disk, so a stale sentinel can't outlive the condition that
+produced it.
 
 Locking protocol (never holds the lock across network I/O):
 (a) lock → read, decide/claim the fetch set (stamp ``claimUntil``) → unlock;
@@ -34,6 +35,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 from claude_swap.locking import FileLock
@@ -69,6 +71,9 @@ STALE_OK_S = 300.0  # trusted for switch decisions; older → headroom unknown
 # polling interval.
 CLAIM_TTL_S = 90.0  # in-flight claim window: skip just-claimed accounts
 LEGACY_CLAIM_TTL_S = 10.0  # additive-schema overlap with older collectors
+# How long an adopted refusal counts when it names no reset still to come, and
+# the longest hold one without figures sets (``UsageStore.adopt``).
+REFUSAL_S = 900.0
 
 
 def _live_claim(
@@ -95,7 +100,8 @@ def _live_claim(
 # account must eventually read as unknown so the unknown-path machinery
 # (escalate-all, unhealthy ticks, verified failover) takes back over. The
 # ceiling deliberately overrides even a Retry-After longer than itself —
-# trust must never be server-controlled and unbounded.
+# trust must never be server-controlled and unbounded. A refusal with its end
+# still ahead is the exception: it only ever reads as at the limit.
 TRUST_MAX_AGE_S = 3600.0
 
 # A usage-endpoint 429 is a polling throttle, not a change in the account's
@@ -317,8 +323,8 @@ class UsageEntry:
     # Staleness past STALE_OK_S is still decision-trusted when it is
     # *deliberate*: the server is refusing fresher data (failure state), or the
     # scheduler itself chose the cadence (within nextPollAt, or the due poll
-    # not yet attempted). Capped at TRUST_MAX_AGE_S. Computed by
-    # UsageStore.entries().
+    # not yet attempted). Capped at TRUST_MAX_AGE_S. A refusal with its end
+    # still ahead extends it too, uncapped. Computed by UsageStore.entries().
     trust_extended: bool = False
     # Appended to preserve positional compatibility for the older read-model
     # fields while exposing whether a fetch lease is currently live.
@@ -332,6 +338,9 @@ class UsageEntry:
     # import-usage``) keeps every collector off this slot. Appended for the
     # same positional compatibility as ``claim_until``.
     held_until: float | None = None
+    # When an adopted refusal that no window explains arrived, while no fetch
+    # has answered it yet (``UsageStore.adopt``).
+    refused_at: float | None = None
 
     def fresh(self, now: float, ttl: float = SERVE_TTL_S) -> bool:
         return self.fetched_at is not None and (now - self.fetched_at) <= ttl
@@ -461,9 +470,10 @@ def due_candidates(
 
     Due = past its ``nextPollAt``, and not sentinelled, in backoff, held
     (``UsageStore.adopt``), at its hourly attempt cap or struck: ``reserve()``
-    would refuse it. ``token_dead()`` is asked unbound (no ``stored_fp``), since
-    the collector has already healed or sentinelled what it could decide. The
-    auto engine polls every due alternate once per pass.
+    would refuse it. A refusal still to be checked (``refused_at``) makes the
+    row due whatever its hold and plan. ``token_dead()`` is asked unbound (no
+    ``stored_fp``), since the collector has already healed or sentinelled what
+    it could decide. The auto engine polls every due alternate once per pass.
     """
     due: list[tuple[float, str]] = []
     for num in candidates:
@@ -479,10 +489,11 @@ def due_candidates(
             continue  # quarantined
         if entry.in_backoff(now):
             continue
-        if entry.held(now):
+        if entry.refused_at is None and entry.held(now):
             continue
         if (
-            entry.next_poll_at is not None
+            entry.refused_at is None
+            and entry.next_poll_at is not None
             and now < entry.next_poll_at
             and not plan_oversleeps_interval(entry, now)
         ):
@@ -603,6 +614,55 @@ def _rejection_deadline(usage: dict | None, now: float) -> float | None:
     if ts is None or ts <= now:
         return None
     return min(ts, now + RETRY_AFTER_FLOOR_CAP_S)
+
+
+def _refusal_runs(usage: object, now: float) -> bool:
+    """Whether a reading carries a refusal that has not ended."""
+    rejected = usage.get("rejected") if isinstance(usage, dict) else None
+    return isinstance(rejected, dict) and not oauth.window_reset_passed(rejected, now)
+
+
+def _without_ended_refusal(usage: object, now: float) -> dict | None:
+    """A stored reading less a ``rejected`` entry that has ended, or None where
+    that leaves no figures. Its end is no window's reset."""
+    if not isinstance(usage, dict):
+        return None
+    if not oauth.window_reset_passed(usage.get("rejected"), now):
+        return usage
+    if _refusal_alone(usage):
+        return None
+    return {k: v for k, v in usage.items() if k != "rejected"}
+
+
+def _refusal_end(usage: object, now: float) -> float | None:
+    """When a reading's refusal ends, where it names a moment still ahead."""
+    rejected = usage.get("rejected") if isinstance(usage, dict) else None
+    if not isinstance(rejected, dict):
+        return None
+    ts = parse_reset_ts(rejected.get("resets_at"))
+    return ts if ts is not None and ts > now else None
+
+
+def _refusal_alone(usage: dict) -> bool:
+    """Whether a reading is a refusal without any figures."""
+    figures = {"five_hour", "seven_day", "scoped", "spend"}
+    return isinstance(usage.get("rejected"), dict) and not figures & usage.keys()
+
+
+def _covers(known: float | None, end: float | None) -> bool:
+    """Whether an account known to be out until ``known`` is already out until
+    ``end``, the end a new refusal names (None: it names none)."""
+    return known is not None and (end is None or known >= end - RESET_SLACK_S)
+
+
+def _keep_refusal(usage: dict | None, stored: object, now: float) -> dict | None:
+    """A fetched ``usage`` with the ``stored`` reading's ``rejected`` entry
+    while that refusal runs and the new reading reports none of its own. The
+    check ends no running refusal, whatever it reads: room, a full window the
+    engine may not count, a served one-token probe, or nothing."""
+    if not _refusal_runs(stored, now) or (usage and "rejected" in usage):
+        return usage
+    return {**(usage or {}), "rejected": stored["rejected"]}
 
 
 def _failure_backoff_s(
@@ -972,7 +1032,7 @@ class UsageStore:
             fetched_at = row.get("fetchedAt")
             if not isinstance(fetched_at, (int, float)):
                 fetched_at = None
-            last_good = row.get("lastGood")
+            last_good = _without_ended_refusal(row.get("lastGood"), now)
             age_s = (now - fetched_at) if fetched_at is not None else None
             consecutive_failures = int(row.get("consecutiveFailures") or 0)
             next_poll_at = _num_or_none(row.get("nextPollAt"))
@@ -997,10 +1057,7 @@ class UsageStore:
             # holds, so it always uses the general ceiling.
             if row.get("lastError") == "http-429":
                 within_ceiling = _rate_limited_trust_ok(
-                    last_good if isinstance(last_good, dict) else None,
-                    age_s,
-                    now,
-                    models,
+                    last_good, age_s, now, models
                 )
             else:
                 within_ceiling = age_s is not None and age_s <= TRUST_MAX_AGE_S
@@ -1015,7 +1072,8 @@ class UsageStore:
                 and now < next_poll_at + poll_grace_s
                 and (last_attempt_at is None or last_attempt_at < next_poll_at)
             )
-            trust_extended = (
+            # A refusal binds until its end, however old the figures beside it.
+            trust_extended = _refusal_end(last_good, now) is not None or (
                 within_ceiling
                 and (
                     consecutive_failures > 0
@@ -1026,7 +1084,7 @@ class UsageStore:
                 )
             )
             out[num] = UsageEntry(
-                last_good=last_good if isinstance(last_good, dict) else None,
+                last_good=last_good,
                 fetched_at=fetched_at,
                 age_s=age_s,
                 last_attempt_at=last_attempt_at,
@@ -1043,6 +1101,7 @@ class UsageStore:
                 claim_until=claim_until,
                 attempts_in_window=len(_pruned_attempts(row, now)),
                 held_until=held_until,
+                refused_at=_num_or_none(row.get("refusedAt")),
             )
         return out
 
@@ -1105,8 +1164,9 @@ class UsageStore:
         ``CLAIM_TTL_S``, not already holding ``ATTEMPTS_PER_HOUR_MAX``
         attempts inside the trailing ``ATTEMPT_WINDOW_S`` (the row's own
         ``attempts`` ledger, pruned and stamped with ``now`` here on a win;
-        binds in every caller mode below, forced or scheduled), and then by
-        caller mode:
+        binds in every caller mode below, forced or scheduled). A row with a
+        refusal still to be checked (``refusedAt``) that passes those gates
+        is eligible, held or not. Any other goes by caller mode:
 
         - ``respect_plans=True`` (on-demand callers: list/status/switch,
           dashboards): the entry must be stale (older than ``SERVE_TTL_S``)
@@ -1179,6 +1239,14 @@ class UsageStore:
         back from the hourly ledger. Unfenced callers
         (no ``claims``) defer to a live lease but never to an expired one.
         Returns the accepted slots.
+
+        While a row has a refusal to check (``refusedAt``), a success keeps
+        the running ``rejected`` entry (see :func:`_keep_refusal`). It is the
+        check only if its fetch began after the refusal arrived, and then
+        ``refusalChecked`` marks the streak as asked about, until an ordinary
+        success replaces the reading. A sentinel of such a fetch read nothing:
+        the hold counts again and a later refusal may ask once more. A failure
+        leaves the check to the next fetch.
         """
         if not outcomes:
             return set()
@@ -1190,7 +1258,13 @@ class UsageStore:
             rec = outcomes[num]
             row["claimId"] = None
             row["claimUntil"] = 0.0
+            began = _num_or_none(row.get("lastAttemptAt"))  # reserve()'s stamp
+            refused_at = _num_or_none(row.get("refusedAt"))
+            # Whether this fetch began late enough to be a refusal's check.
+            is_check = None not in (began, refused_at) and began >= refused_at
             if rec.sentinel is not None:
+                if is_check:
+                    del row["refusedAt"]
                 if rec.rejected_fp is not None:
                     row["rejectedFingerprint"] = rec.rejected_fp
                 # The cap is on requests. A fenced outcome that sent none
@@ -1204,7 +1278,15 @@ class UsageStore:
                 return
             row["lastAttemptAt"] = now
             if rec.error is None:
-                row["lastGood"] = rec.usage
+                usage = rec.usage
+                if refused_at is None:
+                    row.pop("refusalChecked", None)
+                else:
+                    usage = _keep_refusal(usage, row.get("lastGood"), now)
+                    if is_check:
+                        del row["refusedAt"]
+                        row["refusalChecked"] = True
+                row["lastGood"] = usage
                 row["fetchedAt"] = now
                 # Replace the old, possibly due plan in the outcome transaction
                 # so no collector can slip into a record→replan gap.
@@ -1283,7 +1365,8 @@ class UsageStore:
         identities: dict[str, Identity],
         hold_s: float | None = None,
     ) -> set[str]:
-        """Merge measurements another machine took for the same accounts.
+        """Merge measurements another process or machine hands over for the
+        same accounts.
 
         ``readings`` maps slot → ``(usage, age_s)``: the usage dict in the
         shape :func:`oauth.build_usage_result` produces, and how old that
@@ -1310,7 +1393,25 @@ class UsageStore:
         too old to act on, and a producer that stops renewing it gets ordinary
         collection back when it lapses. The latest hold replaces an earlier
         one, so ``hold_s`` 0 lifts it; ``None`` leaves it as it is. Returns
-        the slots whose ``lastGood`` was replaced.
+        the slots whose reading was taken.
+
+        A ``usage`` with ``rejected`` and no figures reports a refusal ``age_s``
+        ago: it lasts to a ``resets_at`` still ahead, else ``REFUSAL_S``, and
+        joins the stored figures, keeping their date. One older than them, or
+        ended, is dropped; one the running stored refusal or their full windows
+        already cover (:func:`_covers`) changes nothing in the row, so a
+        refusal only moves a stored end later. With ``hold_s`` None, one to be
+        checked also holds the slot, for at most ``REFUSAL_S``, never
+        shortening a hold. While the stored refusal runs, figures must also be
+        newer than it.
+
+        A refusal can have several reasons, so it proves no figure: a running
+        one that no window explains (:func:`oauth.unexplained_refusal`) stamps
+        ``refusedAt``, and the slot is fetched once more in spite of a hold.
+        While the stored refusal runs, one already stamped, or checked with no
+        full window to explain it, is the same streak and asks nothing again.
+        An adopted reading without a refusal, or with a window that explains
+        it, ends the matter.
         """
         if not readings:
             return set()
@@ -1321,22 +1422,85 @@ class UsageStore:
             usage, age_s = readings[num]
             fetched_at = now - max(0.0, age_s)
             stored = _num_or_none(row.get("fetchedAt"))
-            if stored is None or fetched_at > stored:
+            last = row.get("lastGood")
+            take = stored is None or fetched_at > stored
+            alone = _refusal_alone(usage)
+            if alone:
+                named = _refusal_end(usage, now)
+                end = named or fetched_at + REFUSAL_S
+                take = end > now and (stored is None or fetched_at >= stored)
+                # The running stored refusal covers by itself: every reader
+                # sees it. Windows cover only if they do without and with
+                # every per-model one, as the reader may watch any of them.
+                one = {num: identities[num]}
+                by_windows = (
+                    oauth.account_availability(
+                        self.entries(one, m)[num].decision_value(), now, m
+                    ).resets_ts
+                    for m in ((), ("all",))
+                )
+                if take and (
+                    _covers(_refusal_end(last, now), named)
+                    or all(_covers(known, named) for known in by_windows)
+                ):
+                    adopted.add(num)
+                    take = False
+                elif take:
+                    rejected = usage["rejected"]
+                    if named is None:
+                        stamp = datetime.fromtimestamp(end, timezone.utc)
+                        rejected = {**rejected, "resets_at": stamp.isoformat()}
+                    usage = {**(last or usage), "rejected": rejected}
+                    # The refusal's own moment: the figures keep their date.
+                    row["rejectedAt"] = max(
+                        _num_or_none(row.get("rejectedAt")) or 0.0, fetched_at
+                    )
+                    fetched_at = fetched_at if stored is None else stored
+            elif take and _refusal_runs(last, now):
+                # Figures from before a running refusal say nothing about it.
+                take = fetched_at > (_num_or_none(row.get("rejectedAt")) or 0.0)
+            if take:
+                if (
+                    oauth.unexplained_refusal(usage, now) is None
+                    or not _refusal_runs(usage, now)
+                ):
+                    row.pop("refusedAt", None)
+                    row.pop("refusalChecked", None)
+                elif not _refusal_runs(last, now) or not (
+                    "refusedAt" in row
+                    or (
+                        "refusalChecked" in row
+                        and oauth.unexplained_refusal(last, now) is not None
+                    )
+                ):
+                    # Never moved forward: a fetch under way would stop counting.
+                    row["refusedAt"] = now
+                    row.pop("refusalChecked", None)
+                    if alone and hold_s is None:
+                        # Outlasts the check: a reading with room must not
+                        # bring the account back minutes after its refusal.
+                        row["heldUntil"] = max(
+                            _num_or_none(row.get("heldUntil")) or 0.0,
+                            min(now + REFUSAL_S, end),
+                        )
                 row["lastGood"] = usage
                 row["fetchedAt"] = fetched_at
                 stored = fetched_at
                 adopted.add(num)
-                deadline = _rejection_deadline(usage, now)
+                # As handed over: an end filled in here is no server deadline.
+                deadline = _rejection_deadline(readings[num][0], now)
                 current = _num_or_none(row.get("backoffUntil"))
                 if deadline is not None and (current is None or deadline > current):
                     row["backoffUntil"] = deadline
-            if hold_s is None:
+            if hold_s is None or stored is None:  # None: nothing to hold
                 return
             held_until = min(now + hold_s, stored + TRUST_MAX_AGE_S)
             # Every scoped window, not only the models this machine watches:
             # the store does not know them, and a hold lifted early costs one
             # fetch at most.
-            reset_at = _earliest_reset(row.get("lastGood"), ("all",))
+            reset_at = _earliest_reset(
+                _without_ended_refusal(row.get("lastGood"), now), ("all",)
+            )
             if reset_at is not None:
                 held_until = min(held_until, reset_at)
             if held_until > now:
@@ -1496,8 +1660,9 @@ def _row_eligible(
     backoff_until = _num_or_none(row.get("backoffUntil"))
     if backoff_until is not None and now < backoff_until:
         return False
+    refused = _num_or_none(row.get("refusedAt")) is not None
     held_until = _num_or_none(row.get("heldUntil"))
-    if held_until is not None and now < held_until:
+    if not refused and held_until is not None and now < held_until:
         return False
     if _live_claim(
         _num_or_none(row.get("claimUntil")),
@@ -1505,6 +1670,8 @@ def _row_eligible(
         now,
     ):
         return False
+    if refused:
+        return True  # to be checked: hold, plan and age aside
     fetched_at = _num_or_none(row.get("fetchedAt"))
     stale = fetched_at is None or (now - fetched_at) > SERVE_TTL_S
     next_poll_at = _num_or_none(row.get("nextPollAt"))

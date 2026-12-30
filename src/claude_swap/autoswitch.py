@@ -3077,6 +3077,7 @@ class AutoSwitchEngine:
             or active_pre.age_s is None
             or stale_candidate_plan
             or overslept_plan
+            or active_pre.refused_at is not None
             or (
                 active_pre.next_poll_at is not None
                 and now >= active_pre.next_poll_at

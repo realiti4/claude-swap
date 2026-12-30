@@ -358,12 +358,8 @@ class AutoScreen(Screen):
             line = (
                 acc.policy.threshold if acc.policy.threshold is not None else threshold
             )
-            binding = binding_window(
-                oauth.relevant_windows(acc.usage.last_good, models),
-                line,
-                weekly,
-                scale=threshold,
-            )
+            windows = oauth.relevant_windows(acc.usage.last_good, models)
+            binding = binding_window(windows, line, weekly, scale=threshold)
             head, entry = Text(), Text()
             head.append(f"\n  {acc.number:>2}  ", style=palette.foreground)
             head.append(acc.email, style=palette.foreground)
@@ -383,14 +379,28 @@ class AutoScreen(Screen):
             else:
                 # The raw pct of the window that binds, and — only once the
                 # lines differ, globally or for this account — the line it is
-                # judged against.
-                entry.append(
-                    f"  {binding.label} {binding.pct:3.0f}% used",
-                    style=palette.severity(binding.pct),
-                )
-                if weekly is not None or acc.policy.threshold is not None:
+                # judged against. A refusal proves no figure: it counts in the
+                # ranking, while the row names the window that binds without it
+                # and words the refusal unless that window is full.
+                read = [w for w in windows if w[0] != oauth.REJECTED_LABEL]
+                named = binding_window(read, line, weekly, scale=threshold)
+                full = False
+                if named is not None:
+                    full = oauth.window_full(
+                        {"pct": named.pct, "resets_at": named.resets_at}
+                    )
                     entry.append(
-                        f" (line {pct_label(binding.line)}%)", style=palette.muted
+                        f"  {named.label} {named.pct:3.0f}% used",
+                        style=palette.severity(named.pct),
+                    )
+                    if weekly is not None or acc.policy.threshold is not None:
+                        entry.append(
+                            f" (line {pct_label(named.line)}%)", style=palette.muted
+                        )
+                if len(read) < len(windows) and not full:
+                    entry.append(
+                        " · rejected (!)" if read else "  rejected (!)",
+                        style=palette.sev_crit,
                     )
                 ranked.append((-binding.line_headroom, acc.number))
             lines[acc.number] = (acc, head, entry)
