@@ -745,11 +745,11 @@ def _parked_exhausted(
     now: float,
 ) -> bool:
     """Whether a spent account is parked on its exhausted-cadence plan. Until
-    its reset it cannot be a target, so a read that ignores plans (escalation,
-    the ``active-stale`` landing) would only spend its request budget. A wider
-    plan (a recent 429) is kept past the reset too. A plan due within
-    ``RESET_SLACK_S`` counts as due, so that the ten-minute wake of a spent
-    fleet reads a plan that jitter put just after it."""
+    its reset it cannot be a target for work, so a read that ignores plans
+    (escalation, the ``active-stale`` landing) would only spend its request
+    budget. A wider plan (a recent 429) is kept past the reset too. A plan due
+    within ``RESET_SLACK_S`` counts as due, so that the ten-minute wake of a
+    spent fleet reads a plan that jitter put just after it."""
     usage = value if isinstance(value, dict) else None
     headroom = oauth.account_headroom(usage, models)
     reset_ts = _limiting_reset_ts(usage, models)
@@ -867,8 +867,8 @@ class AutoSwitchEngine:
         self._refused_fp: str | None = None
         self._set_aside_fp: str | None = None
         # Both set per tick: a known-reset sleep target, and whether a BLOCKED
-        # outcome is static enough (truly exhausted / no candidates / a refused
-        # place to wait) to wait longer than the normal interval.
+        # outcome is static enough (truly exhausted / no candidates) to wait
+        # longer than the normal interval.
         self._sleep_until_ts: float | None = None
         self._blocked_wait_long = False
         # Idle-hold: when the active token expired while Claude Code owns it
@@ -2133,8 +2133,9 @@ class AutoSwitchEngine:
                 # Between candidates: each freshen can take a refresh POST.
                 raise _EngineStopped()
             email = self.switcher.account_email(num)
-            # A place to wait is exempt: an account at its limit is not read
-            # again before its reset.
+            # A place to wait is exempt: a spent account is kept out of the
+            # escalation fetch (`_parked_exhausted`), so its reading is usually
+            # older than `fresh()` allows.
             if trigger == "consume-first" or (
                 priority_mode and num in oauth_candidates and not waiting
             ):
@@ -2233,8 +2234,10 @@ class AutoSwitchEngine:
             if not waiting:
                 return TickOutcome.ERROR
         if waiting:
-            # Refused: stay, and ask again after the sleep, not at every tick.
-            self._arm_reset_sleep(usage)
+            # Refused: stay. With every account read, ask again after the
+            # sleep, not at every tick; an unread one may be healthy.
+            if all(headroom.get(n) is not None for n in oauth_candidates):
+                self._arm_reset_sleep(usage)
             return stay()
         self._emit(NoSwitchEvent(reason="no-viable-target"))
         return TickOutcome.BLOCKED
@@ -2721,8 +2724,12 @@ class AutoSwitchEngine:
 
         def back(num: str) -> float | None:
             value = usage.get(num)
+            if not isinstance(value, dict):
+                return None
+            # A refused probe's date says when to ask again, not when a limit
+            # resets: only the reported windows decide.
             return oauth.account_availability(
-                value if isinstance(value, dict) else None, now, self._models
+                {**value, "rejected": None}, now, self._models
             ).resets_ts
 
         mine = back(current)
@@ -3205,9 +3212,10 @@ class AutoSwitchEngine:
             escalation_fetch = {current, *candidates}
             # Escalation may beat ordinary candidate plans to obtain a fresh
             # switch decision, but a decision-trusted exhausted row short of
-            # its reset cannot be a target. Preserve any plan at or beyond the
-            # all-exhausted wake cadence (``plan_after_fetch`` plans an
-            # exhausted row at that or wider) instead of refetching that token.
+            # its reset cannot be a target for work. Preserve any plan at or
+            # beyond the all-exhausted wake cadence (``plan_after_fetch``
+            # plans an exhausted row at that or wider) instead of refetching
+            # that token.
             for num in tuple(escalation_fetch):
                 if _parked_exhausted(
                     entries.get(num), usage.get(num), self._models, now

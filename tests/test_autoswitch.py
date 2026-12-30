@@ -10323,6 +10323,12 @@ def _spent(resets_in: float | None) -> dict:
     return _usage(100, at)
 
 
+def _refused(resets_in: float) -> dict:
+    """A refused header probe whose Retry-After ends ``resets_in`` seconds from
+    the start of the clock."""
+    return {"resets_at": _iso_at(_SPENT_NOW + resets_in)}
+
+
 class TestEveryAccountSpent:
     """With no quota left anywhere, the engine waits on the account whose limit
     resets first."""
@@ -10372,10 +10378,19 @@ class TestEveryAccountSpent:
             (_spent(10800), _spent(None)),
             (_spent(10800), {**_spent(3600), "seven_day": {"pct": 100.0}}),
             (_spent(None), _spent(3600)),
+            (
+                _spent(10800),
+                _header_usage(seven_day={"pct": 5.0}, rejected=_refused(600)),
+            ),
+            (
+                _header_usage(seven_day={"pct": 5.0}, rejected=_refused(10800)),
+                _spent(3600),
+            ),
         ],
         ids=[
             "back-later", "within-five-minutes", "no-reset",
             "one-full-window-with-no-reset", "own-reset-unknown",
+            "only-a-refused-probe-date", "own-only-a-refused-probe-date",
         ],
     )
     def test_stays_unless_the_peer_is_known_to_be_back_sooner(
@@ -10385,6 +10400,12 @@ class TestEveryAccountSpent:
         assert h.tick_with_usage({"1": mine, "2": peer}) is TickOutcome.BLOCKED
         assert h.active_number() == 1
         outcome = h.tick_with_usage({"1": _spent(10800), "2": _spent(10499)})
+        assert outcome is TickOutcome.SWITCHED
+
+    def test_a_real_limit_decides_over_a_refused_probe(self, temp_home):
+        h = self._harness(temp_home, accounts=2)
+        peer = _header_usage(**_spent(3600), rejected=_refused(14400))
+        outcome = h.tick_with_usage({"1": _spent(10800), "2": peer})
         assert outcome is TickOutcome.SWITCHED
 
     def test_an_unread_account_does_not_hold_the_move(self, temp_home):
@@ -10430,3 +10451,16 @@ class TestEveryAccountSpent:
         assert outcome is TickOutcome.BLOCKED
         assert h.active_number() == 1
         assert h.engine._next_delay(outcome) == MAX_SLEEP_S
+
+    @pytest.mark.parametrize("strategy", ["best", "priority-consume-first"])
+    def test_a_refused_move_keeps_polling_with_an_account_unread(
+        self, temp_home, strategy
+    ):
+        h = self._harness(temp_home, strategy=strategy)
+        with patch.object(
+            h.engine, "_freshen_target", return_value="transient"
+        ) as refused:
+            outcome = h.tick_with_usage({"1": _spent(10800), "2": _spent(3600)})
+        assert refused.called
+        assert outcome is TickOutcome.BLOCKED
+        assert h.engine._next_delay(outcome) <= h.settings.interval_seconds * 1.1
