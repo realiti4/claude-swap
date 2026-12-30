@@ -714,9 +714,9 @@ def _active_reading_blind(entry: UsageEntry | None, now: float) -> bool:
 
     One 429 starts the count. A ``Retry-After: 3600`` is honored as a
     75-minute backoff (``usage_store._failure_backoff_s``), so waiting for a
-    second refusal would wait that long. Where the one refusal is retried soon
-    and the reading is far below every line, the move waits for that retry
-    (``_awaiting_first_retry``).
+    second refusal would wait that long. Where it is the first failed check in
+    a row, its backoff is short and the reading is far below every line, the
+    move waits for the retry (``_awaiting_first_retry``).
 
     A reading another machine hands over (``cswap import-usage``) is being
     refreshed there, so it is not blind. A failure other than a 429 keeps the
@@ -735,12 +735,16 @@ def _awaiting_first_retry(
     entry: UsageEntry, room: float | None, read_at: float, now: float
 ) -> bool:
     """Whether a blind active account stays for its retry, whatever the count:
-    one refusal only, far below every line (``room``, ``lines.line_room``), and
-    a near retry. A retry that fell due after ``read_at``, the start of this
-    tick's usage read, has not been sent yet."""
+    its first failed check in a row, far below every line (``room``,
+    ``lines.line_room``), and a backoff that is short over its whole length, not
+    only in what is left of it. A retry that fell due after ``read_at``, the
+    start of this tick's usage read, has not been sent yet."""
     return (
         entry.consecutive_failures == 1
         and entry.backoff_until is not None
+        and entry.last_attempt_at is not None
+        and entry.backoff_until - entry.last_attempt_at <= EDGE_BACKOFF_S
+        # Bounded against ``now`` too, for a clock that jumped back.
         and read_at < entry.backoff_until <= now + EDGE_BACKOFF_S
         and room is not None
         and room > ESCALATION_MARGIN_PCT
@@ -1665,7 +1669,7 @@ class AutoSwitchEngine:
             ):
                 left = max(0.0, active_entry.backoff_until - now)
                 due = f"{round(left)}s" if left < 60 else f"{round(left / 60)}m"
-                waiting = f"waiting for the next usage check, due in {due}"
+                waiting = f"usage can be asked again in {due}"
             if waiting is not None:
                 self._emit(
                     NoSwitchEvent(

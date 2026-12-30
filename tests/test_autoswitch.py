@@ -1565,8 +1565,8 @@ class TestAdaptiveScheduler:
         assert stale[1].detail.endswith(
             "; 2/3 before moving to an account with a recent reading"
         )
-        assert stale[2].detail.endswith("; waiting for the next usage check, due in 3m")
-        assert stale[4].detail.endswith("; waiting for the next usage check, due in 1m")
+        assert stale[2].detail.endswith("; usage can be asked again in 3m")
+        assert stale[4].detail.endswith("; usage can be asked again in 1m")
         h.events.clear()
         errors = {"1": "http-429"} if retry == "refused" else None
         outcome = self._tick(h, counts, usage, errors)
@@ -1578,6 +1578,27 @@ class TestAdaptiveScheduler:
             assert outcome is TickOutcome.NO_ACTION
             assert h.engine._unhealthy_ticks == 0
             assert self._reasons(h) == ["below-threshold"]
+
+    def test_the_end_of_a_long_backoff_is_not_waited_out(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(temp_home, monkeypatch, accounts=2)
+        usage = {"1": _usage(50), "2": _usage(10)}
+        unreadable = {"2": "http-500"}
+        counts: dict[str, int] = {}
+        self._tick(h, counts, usage, unreadable)
+        h.clock.advance(400)
+        self._refuse(h, "1")  # Retry-After: 3600, a 75 minute backoff
+        for _ in range(3):
+            self._tick(h, counts, usage, unreadable)
+            h.clock.advance(60)
+        assert self._reasons(h)[-1] == "no-verified-target"
+        h.clock.advance(4300 - 180)  # 200s of the backoff are left
+        h.switcher._usage_store.record(
+            {"2": FetchRecord(usage=usage["2"])}, {"2": (self._EMAILS["2"], "")}
+        )
+        assert self._tick(h, counts, usage) is TickOutcome.SWITCHED
+        assert self._switches(h) == [(1, 2, "active-stale")]
 
     @pytest.mark.parametrize("unsent", ["planned later", "at the hourly cap"])
     def test_a_retry_that_cannot_be_sent_ends_the_wait(
@@ -1653,6 +1674,10 @@ class TestAdaptiveScheduler:
         for _ in range(unhealthy_ticks - 1):
             self._tick(h, counts, usage)
         h.clock.advance(290)
+        h.switcher._usage_store.set_poll_plan(
+            {"2": (h.clock.now, 300.0)}, {"2": (self._EMAILS["2"], "")}
+        )
+        read_before = counts["2"]
         fetch = self._counting_fetch(counts, usage)
 
         def slow(*args, **kwargs):
@@ -1661,7 +1686,7 @@ class TestAdaptiveScheduler:
 
         with patch("claude_swap.oauth.try_fetch_usage_for_account", side_effect=slow):
             assert h.engine.tick() is TickOutcome.NO_ACTION
-        assert counts == {"1": 1, "2": 2}
+        assert counts == {"1": 1, "2": read_before + 1}  # the slow read ran
         assert self._switches(h) == []
 
     @pytest.mark.parametrize(
