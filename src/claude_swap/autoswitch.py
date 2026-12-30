@@ -745,11 +745,11 @@ def _parked_exhausted(
     now: float,
 ) -> bool:
     """Whether a spent account is parked on its exhausted-cadence plan. Until
-    its reset it cannot be a target, so a read that ignores plans (escalation,
-    the ``active-stale`` landing) would only spend its request budget. A wider
-    plan (a recent 429) is kept past the reset too. A plan due within
-    ``RESET_SLACK_S`` counts as due, so that the ten-minute wake of a spent
-    fleet reads a plan that jitter put just after it."""
+    its reset it cannot be a target for work, so a read that ignores plans
+    (escalation, the ``active-stale`` landing) would only spend its request
+    budget. A wider plan (a recent 429) is kept past the reset too. A plan due
+    within ``RESET_SLACK_S`` counts as due, so that the ten-minute wake of a
+    spent fleet reads a plan that jitter put just after it."""
     usage = value if isinstance(value, dict) else None
     headroom = oauth.account_headroom(usage, models)
     reset_ts = _limiting_reset_ts(usage, models)
@@ -2011,7 +2011,17 @@ class AutoSwitchEngine:
             # nudge — those API-key accounts have no weekly window to consume.
             ordered = api_key_candidates
 
-        if not ordered:
+        # Nothing left to switch to for work: move where it can resume first,
+        # so that Claude Code shows that reset.
+        waiting = False
+        if not ordered and trigger == "at-limit":
+            ordered = self._back_sooner(
+                oauth_candidates, current, usage, headroom, decided_now
+            )
+            waiting = bool(ordered)
+
+        def stay() -> TickOutcome:
+            """The end of a tick that has nowhere to go."""
             if priority_active_ready:
                 self._emit(NoSwitchEvent(
                     reason="already-consuming-priority",
@@ -2086,10 +2096,7 @@ class AutoSwitchEngine:
                     )
                 )
                 return TickOutcome.BLOCKED
-            self._blocked_wait_long = True
-            earliest = self._earliest_recovery(usage)
-            if earliest is not None:
-                self._sleep_until_ts = earliest.timestamp() + RESET_SLACK_S
+            earliest = self._arm_reset_sleep(usage)
             self._emit(
                 AllExhaustedEvent(
                     earliest_reset_at=(
@@ -2100,6 +2107,9 @@ class AutoSwitchEngine:
                 )
             )
             return TickOutcome.BLOCKED
+
+        if not ordered:
+            return stay()
 
         # -- freshen + switch ----------------------------------------------
         # The departure snapshot of the account we are leaving, taken from the
@@ -2123,7 +2133,12 @@ class AutoSwitchEngine:
                 # Between candidates: each freshen can take a refresh POST.
                 raise _EngineStopped()
             email = self.switcher.account_email(num)
-            if trigger == "consume-first" or (priority_mode and num in oauth_candidates):
+            # A place to wait is exempt: a spent account is kept out of the
+            # escalation fetch (`_parked_exhausted`), so its reading is usually
+            # older than `fresh()` allows.
+            if trigger == "consume-first" or (
+                priority_mode and num in oauth_candidates and not waiting
+            ):
                 # The phase-2 refetch is best-effort: the collector refuses
                 # accounts in failure backoff or claimed by a concurrent
                 # poller, which then serve their stored entries. Consume-first
@@ -2216,7 +2231,14 @@ class AutoSwitchEngine:
                     transient=True,
                 )
             )
-            return TickOutcome.ERROR
+            if not waiting:
+                return TickOutcome.ERROR
+        if waiting:
+            # Refused: stay. With every account read, ask again after the
+            # sleep, not at every tick; an unread one may be healthy.
+            if all(headroom.get(n) is not None for n in oauth_candidates):
+                self._arm_reset_sleep(usage)
+            return stay()
         self._emit(NoSwitchEvent(reason="no-viable-target"))
         return TickOutcome.BLOCKED
 
@@ -2688,6 +2710,37 @@ class AutoSwitchEngine:
             _seven_day_reset_ts(usage.get(current), now),
         )
 
+    def _back_sooner(
+        self, candidates: list[str], current: str,
+        usage: dict[str, dict | str | None],
+        headroom: dict[str, float | None], now: float,
+    ) -> list[str]:
+        """The ``candidates`` at their limit that can serve again more than
+        ``RECOVERY_HYSTERESIS_S`` before ``current`` can, soonest first. None
+        while any of them has quota left, and none that cannot be told: an
+        unread account or reset is never a place to wait."""
+        if any((headroom.get(n) or 0.0) > 0 for n in candidates):
+            return []
+
+        def back(num: str) -> float | None:
+            value = usage.get(num)
+            if not isinstance(value, dict):
+                return None
+            # A refused probe's date says when to ask again, not when a limit
+            # resets: only the reported windows decide.
+            return oauth.account_availability(
+                {**value, "rejected": None}, now, self._models
+            ).resets_ts
+
+        mine = back(current)
+        if mine is None:
+            return []
+        dates = {
+            n: ts for n in candidates
+            if (ts := back(n)) is not None and ts < mine - RECOVERY_HYSTERESIS_S
+        }
+        return sorted(dates, key=dates.__getitem__)
+
     def _stay_blind(
         self, binding: BindingWindow | None, entry: UsageEntry | None
     ) -> TickOutcome:
@@ -2821,7 +2874,8 @@ class AutoSwitchEngine:
         # real room. Measured over 32h of a 28-account fleet: every one of 18
         # switches onto a target already at 95% or more came through that
         # ranking. A reset only breaks an exact room tie. When every
-        # candidate is exhausted nothing qualifies, and the all-exhausted
+        # candidate is exhausted nothing qualifies here (an active account
+        # at its limit may still move, see `_back_sooner`), and the all-exhausted
         # sleep wakes at the earliest reset, where that account has the most
         # room.
         #
@@ -3158,9 +3212,10 @@ class AutoSwitchEngine:
             escalation_fetch = {current, *candidates}
             # Escalation may beat ordinary candidate plans to obtain a fresh
             # switch decision, but a decision-trusted exhausted row short of
-            # its reset cannot be a target. Preserve any plan at or beyond the
-            # all-exhausted wake cadence (``plan_after_fetch`` plans an
-            # exhausted row at that or wider) instead of refetching that token.
+            # its reset cannot be a target for work. Preserve any plan at or
+            # beyond the all-exhausted wake cadence (``plan_after_fetch``
+            # plans an exhausted row at that or wider) instead of refetching
+            # that token.
             for num in tuple(escalation_fetch):
                 if _parked_exhausted(
                     entries.get(num), usage.get(num), self._models, now
@@ -3395,6 +3450,17 @@ class AutoSwitchEngine:
         if earliest is None:
             return None
         return datetime.fromtimestamp(earliest, tz=timezone.utc)
+
+    def _arm_reset_sleep(
+        self, usage: dict[str, dict | str | None]
+    ) -> datetime | None:
+        """Have this BLOCKED tick wait for the first account to be back, and
+        return that moment (None when it cannot be told)."""
+        self._blocked_wait_long = True
+        earliest = self._earliest_recovery(usage)
+        if earliest is not None:
+            self._sleep_until_ts = earliest.timestamp() + RESET_SLACK_S
+        return earliest
 
     def _emit(self, event: AutoSwitchEvent) -> None:
         try:
