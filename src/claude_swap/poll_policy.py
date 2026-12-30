@@ -91,11 +91,13 @@ MIN_INTERVAL_S = 180.0
 # top of steady traffic is absorbed by the post-429 floor below.
 URGENT_INTERVAL_S = 60.0
 
-# An unmoved interval backs off from at least MIN_INTERVAL_S. With a weekly
-# (7d or per-model) window of the active account this high, and its 5h window
-# outside the escalation band, it backs off from URGENT_INTERVAL_S instead: the
+# An unmoved interval backs off from at least MIN_INTERVAL_S. While the only
+# windows of the active account inside their escalation band are weekly ones (7d
+# or per-model) this high, it backs off from URGENT_INTERVAL_S instead: the
 # endpoint reports whole percents, so a flat reading between two rises is
-# normal, and one long gap can use up what is left of the window.
+# normal, and one long gap can use up what is left of the window. With any other
+# window in its band, that one's rises between the flat readings would use up
+# the hourly attempts.
 WEEKLY_NEAR_FULL_PCT = 97.0
 
 # Decay ceilings for an account whose usage is not moving: the active account
@@ -305,6 +307,11 @@ def plan_after_fetch(
     base = prev_interval_s or default
     prev_pct = binding_pct(prev_usage, models)
     new_pct = binding_pct(new_usage, models)
+    in_band = [
+        (label, pct)
+        for label, pct, _ in oauth.relevant_windows(new_usage, models)
+        if pct >= window_line(label, threshold, weekly_threshold) - ESCALATION_MARGIN_PCT
+    ]
     if prev_pct is None or new_pct is None:
         moving = False
         interval = default
@@ -316,15 +323,13 @@ def plan_after_fetch(
         # to the normal cadence once movement stops, instead of spending budget
         # on 90s/135s polls, except near a full week (WEEKLY_NEAR_FULL_PCT).
         moving = False
-        weekly = {
-            label: pct for label, pct, _ in oauth.relevant_windows(new_usage, models)
-        }
-        five_hour = weekly.pop(oauth.FIVE_HOUR_LABEL, None)
         near_full_week = (
             is_active
-            and not recent_429
-            and any(pct >= WEEKLY_NEAR_FULL_PCT for pct in weekly.values())
-            and (five_hour is None or five_hour < threshold - ESCALATION_MARGIN_PCT)
+            and bool(in_band)
+            and all(
+                label != oauth.FIVE_HOUR_LABEL and pct >= WEEKLY_NEAR_FULL_PCT
+                for label, pct in in_band
+            )
         )
         floor = URGENT_INTERVAL_S if near_full_week else MIN_INTERVAL_S
         interval = min(ceiling, max(floor, base * 1.5))
@@ -335,10 +340,8 @@ def plan_after_fetch(
         label: pct for label, pct, _ in oauth.relevant_windows(prev_usage, models)
     }
     rising_in_band = any(
-        label in prev_pcts
-        and pct - prev_pcts[label] >= MOVEMENT_DELTA_PCT
-        and pct >= window_line(label, threshold, weekly_threshold) - ESCALATION_MARGIN_PCT
-        for label, pct, _ in oauth.relevant_windows(new_usage, models)
+        label in prev_pcts and pct - prev_pcts[label] >= MOVEMENT_DELTA_PCT
+        for label, pct in in_band
     )
     if is_active and rising_in_band and not recent_429:
         interval = URGENT_INTERVAL_S
