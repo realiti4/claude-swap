@@ -7531,6 +7531,36 @@ class TestBootstrapDoesNotHoldAccountLockAcrossSlowSteps:
         assert session_dir.exists()
         assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
 
+    def test_failed_post_bootstrap_probe_does_not_delete_when_keychain_locked(
+        self, manager, seeded_switcher, gate, monkeypatch
+    ):
+        """If the macOS Keychain is unreadable when cleanup checks whether the
+        profile still holds our seed, cleanup must fail closed instead of
+        falling back to `.credentials.json` and deleting a peer's Keychain
+        credential."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        calls = {"n": 0}
+        real_read = session_mod.read_config_dir_credentials
+
+        def fail_on_strict_cleanup(config_dir: str, *, strict_keychain: bool = False, **kwargs):
+            if strict_keychain and calls["n"] >= 3:
+                raise CredentialReadError("Keychain locked")
+            return real_read(config_dir, strict_keychain=strict_keychain, **kwargs)
+
+        def fail_post_probe(_self, sdir: Path, email: str, org_uuid: str) -> str:
+            calls["n"] += 1
+            return "invalid"
+
+        monkeypatch.setattr(session_mod, "read_config_dir_credentials", fail_on_strict_cleanup)
+        monkeypatch.setattr(SessionManager, "_session_validity", fail_post_probe)
+
+        with pytest.raises(SessionError, match="failed validation"):
+            manager.setup_session(ACCOUNT_NUM, share=False)
+
+        assert session_dir.exists()
+
     def test_peer_bootstrapping_while_waiting_for_lock_is_reused(
         self, manager, seeded_switcher, auth_status_reads_profile, gate, monkeypatch
     ):

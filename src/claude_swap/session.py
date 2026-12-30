@@ -1532,7 +1532,6 @@ class SessionManager:
         seeded_creds: str | None = None
         for attempt in range(2):
             self._resolve_expecting(account_num, identity)
-            before_dir_existed = session_dir.is_dir()
             before_seed = _profile_seed_snapshot(session_dir)
             recheck_valid = self._is_session_valid(session_dir, email, org_uuid)
             with FileLock(self.switcher.lock_file, timeout=_BOOTSTRAP_LOCK_TIMEOUT):
@@ -1555,7 +1554,7 @@ class SessionManager:
                     dropped = True
                     newly_dropped = True
                 after_seed = _profile_seed_snapshot(session_dir)
-                profile_removed = before_dir_existed and not session_dir.is_dir()
+                profile_removed = not session_dir.is_dir()
                 if (
                     recheck_valid
                     and not newly_dropped
@@ -1609,7 +1608,12 @@ class SessionManager:
                     session_dir, account_num, email, org_uuid
                 )
                 self._bootstrap(session_dir, account_num, email, org_uuid)
-                seeded_creds = read_session_credentials(session_dir)
+                try:
+                    seeded_creds = (session_dir / ".credentials.json").read_text(
+                        encoding="utf-8"
+                    )
+                except (OSError, ValueError):
+                    seeded_creds = None
                 break
 
         # Sharing (including history migration, which takes MIGRATION_LOCK for
@@ -1656,18 +1660,30 @@ class SessionManager:
                 # Re-verify under the lock before deleting the profile: another
                 # command may have swapped/moved the slot, started a live Claude
                 # session here, or re-seeded a newer credential while the probe ran.
+                # Use strict Keychain reads so a locked macOS Keychain never
+                # falls back to a stale `.credentials.json` and deletes a peer's
+                # rotated Keychain credential.
                 self._resolve_expecting(account_num, identity)
-                current_creds = read_session_credentials(session_dir)
-                current_fp = (
-                    _oauth.credential_fingerprint(current_creds)
-                    if current_creds is not None
-                    else None
-                )
-                same_seed = (
-                    current_fp == seeded_fp
-                    if seeded_fp is not None
-                    else current_creds == seeded_creds
-                )
+                if seeded_creds is None:
+                    same_seed = False
+                else:
+                    try:
+                        current_creds = read_config_dir_credentials(
+                            str(session_dir), strict_keychain=True
+                        )
+                    except CredentialReadError:
+                        same_seed = False
+                    else:
+                        current_fp = (
+                            _oauth.credential_fingerprint(current_creds)
+                            if current_creds is not None
+                            else None
+                        )
+                        same_seed = (
+                            current_fp == seeded_fp
+                            if seeded_fp is not None
+                            else current_creds == seeded_creds
+                        )
                 if profile_is_quiescent(session_dir) and same_seed:
                     self._cleanup_failed_session(session_dir)
             raise SessionError(
