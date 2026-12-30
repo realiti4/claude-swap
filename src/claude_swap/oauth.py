@@ -787,6 +787,33 @@ def fresh_reset_strings(window: dict) -> tuple[str, str] | None:
     return None
 
 
+def window_full(window: dict | None, now: float | None = None) -> bool:
+    """Whether a usage window is at 100% or more, its reset ahead or unknown."""
+    return (
+        isinstance(window, dict)
+        and isinstance(window.get("pct"), (int, float))
+        and window["pct"] >= 100
+        and not window_reset_passed(window, now)
+    )
+
+
+def unexplained_refusal(
+    usage: dict | None, now: float | None = None
+) -> dict | None:
+    """The reading's ``rejected`` entry where no window says why, else None.
+
+    A full window (:func:`window_full`) explains the refusal by itself. Whether
+    the refusal has ended is not asked: decisions count the entry until the
+    next reading, so the views show it as long."""
+    rejected = usage.get("rejected") if isinstance(usage, dict) else None
+    if not isinstance(rejected, dict):
+        return None
+    windows = (usage.get("five_hour"), usage.get("seven_day"))
+    if any(window_full(w, now) for w in (*windows, *(usage.get("scoped") or []))):
+        return None
+    return rejected
+
+
 def window_reset_passed(window: dict | None, now: float | None = None) -> bool:
     """Whether a usage window's recorded reset has come.
 

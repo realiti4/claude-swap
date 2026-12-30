@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import logging
+import time
+from datetime import datetime, timezone
 
 import pytest
 
-from claude_swap import oauth, usage_store
+from claude_swap import menubar, oauth, usage_rows, usage_store
+from claude_swap.tui import widgets
 from claude_swap.usage_store import (
     BACKOFF_BASE_S,
     BACKOFF_CAP_S,
@@ -23,6 +26,7 @@ from claude_swap.usage_store import (
     due_candidates,
     with_sentinel,
 )
+from tests.test_tui import make_account
 
 IDENT = {"1": ("a@x.com", ""), "2": ("b@x.com", "org-2")}
 USAGE = {"five_hour": {"pct": 25.0}, "seven_day": {"pct": 10.0}}
@@ -2061,6 +2065,297 @@ class TestAdopt:
         store.adopt({"2": (USAGE, 0.0)}, IDENT)
         row = json.loads(store.path.read_text(encoding="utf-8"))["accounts"]["2"]
         assert (row["email"], row["organizationUuid"]) == IDENT["2"]
+
+
+# The three ways a collector asks ``reserve`` for a row.
+MODES = (
+    {"respect_plans": True},
+    {"respect_plans": False},
+    {"respect_plans": False, "repair_overslept": True},
+)
+
+
+def _window(clock, pct: float, ahead: float = 86_400.0) -> dict:
+    stamp = datetime.fromtimestamp(clock.now + ahead, tz=timezone.utc)
+    return {"pct": pct, "resets_at": stamp.isoformat()}
+
+
+def _room(clock, five_hour: float = 25.0, **extra) -> dict:
+    return {
+        "five_hour": _window(clock, five_hour),
+        "seven_day": _window(clock, 10.0),
+        **extra,
+    }
+
+
+def _refused(clock, **extra) -> dict:
+    """A handed-over reading that reports a refusal ending in half an hour."""
+    rejected = {
+        "retry_after_s": None,
+        "resets_at": _window(clock, 0.0, 1800.0)["resets_at"],
+    }
+    return _room(clock, rejected=rejected, **extra)
+
+
+class TestRefusedReading:
+    """An adopted refusal proves no figure: the account is read once more."""
+
+    def _adopt(self, store, reading, hold_s=600.0):
+        store.adopt({"1": (reading, 0.0)}, IDENT, hold_s=hold_s)
+
+    def _check(self, store, outcome, **mode) -> bool:
+        """Fetch slot 1 if the store lets a collector, recording ``outcome``."""
+        claims = store.reserve(["1"], IDENT, **(mode or {"respect_plans": True}))
+        if claims:
+            store.record({"1": outcome}, IDENT, claims)
+        return bool(claims)
+
+    @pytest.mark.parametrize("mode", MODES)
+    def test_it_is_due_at_once_despite_hold_and_plan(self, store, clock, mode):
+        store.record({"1": FetchRecord(usage=_room(clock))}, IDENT)
+        store.set_poll_plan({"1": (clock.now + 600.0, 600.0)}, IDENT)
+        clock.advance(1)
+        self._adopt(store, _refused(clock))
+        entry = store.entries(IDENT)["1"]
+        assert entry.refused_at == clock.now
+        assert due_candidates(["1"], {"1": entry}, clock.now) == ["1"]
+        full = FetchRecord(usage=_room(clock, 100.0))
+        assert self._check(store, full, **mode)
+        entry = store.entries(IDENT)["1"]
+        assert entry.refused_at is None
+        assert entry.last_good["five_hour"] == full.usage["five_hour"]
+
+    def test_a_reading_with_room_keeps_the_account_out(self, store, clock):
+        refused = _refused(clock)
+        self._adopt(store, refused)
+        assert self._check(store, FetchRecord(usage=_room(clock, 40.0)))
+        entry = store.entries(IDENT)["1"]
+        assert entry.refused_at is None
+        assert entry.last_good["five_hour"]["pct"] == 40.0
+        assert entry.last_good["rejected"] == refused["rejected"]
+        assert oauth.account_headroom(entry.last_good) == 0.0
+        assert entry.backoff_until is None
+        clock.advance(SERVE_TTL_S + 1)  # stale, the hold still running
+        assert due_candidates(["1"], store.entries(IDENT), clock.now) == []
+        for mode in MODES:
+            assert store.reserve(["1"], IDENT, **mode) == {}
+        clock.advance(600.0)
+        later = _room(clock)
+        assert self._check(store, FetchRecord(usage=later))
+        assert store.entries(IDENT)["1"].last_good == later
+
+    def test_a_failed_check_is_retried_after_its_backoff(self, store, clock):
+        refused = _refused(clock)
+        self._adopt(store, refused)
+        assert self._check(store, FetchRecord(error="timeout"))
+        entry = store.entries(IDENT)["1"]
+        assert entry.last_good == refused
+        assert entry.refused_at == clock.now
+        assert entry.held(clock.now)
+        assert not self._check(store, FetchRecord(usage=_room(clock)))
+        assert due_candidates(["1"], {"1": entry}, clock.now) == []
+        clock.advance(BACKOFF_BASE_S + 1)
+        assert due_candidates(["1"], store.entries(IDENT), clock.now) == ["1"]
+        assert self._check(store, FetchRecord(usage=_room(clock)))
+
+    @pytest.mark.parametrize("check_from", [0, 9])
+    def test_a_streak_of_refusals_is_checked_once(self, store, clock, check_from):
+        checks = 0
+        for i in range(10):
+            self._adopt(store, _refused(clock))
+            if i >= check_from:
+                checks += self._check(store, FetchRecord(usage=_room(clock)))
+            clock.advance(15)
+        assert checks == 1
+
+    @pytest.mark.parametrize("key", ["five_hour", "scoped"])
+    def test_a_refusal_beside_a_full_window_asks_for_nothing(
+        self, store, clock, key
+    ):
+        full = _window(clock, 100.0)
+        reading = _refused(clock)
+        reading[key] = [{"name": "Fable", **full}] if key == "scoped" else full
+        self._adopt(store, reading)
+        assert store.entries(IDENT)["1"].refused_at is None
+        clock.advance(SERVE_TTL_S + 1)
+        assert due_candidates(["1"], store.entries(IDENT), clock.now) == []
+        assert not self._check(store, FetchRecord(usage=_room(clock)))
+
+    def test_a_full_window_the_check_finds_leaves_the_account_out(
+        self, store, clock
+    ):
+        # A per-model window the engine does not count unless told to.
+        fable = {"scoped": [{"name": "Fable", **_window(clock, 100.0)}]}
+        refused = _refused(clock)
+        self._adopt(store, refused)
+        assert self._check(store, FetchRecord(usage=_room(clock, 40.0, **fable)))
+        usage = store.entries(IDENT)["1"].last_good
+        assert usage["rejected"] == refused["rejected"]
+        assert oauth.account_headroom(usage) == 0.0
+        assert oauth.unexplained_refusal(usage, clock.now) is None
+        clock.advance(1)
+        self._adopt(store, _refused(clock, **fable))
+        assert not self._check(store, FetchRecord(usage=_room(clock)))
+
+    def test_figures_from_before_the_check_are_read_again(self, store, clock):
+        # A caller copies what it read before the check into its next refusal.
+        before = _refused(clock, seven_day=_window(clock, 99.0))
+        full = _room(clock, seven_day=_window(clock, 100.0))
+        self._adopt(store, before)
+        assert self._check(store, FetchRecord(usage=full))
+        clock.advance(1)
+        self._adopt(store, before)
+        assert store.entries(IDENT)["1"].refused_at == clock.now
+        assert self._check(store, FetchRecord(usage=full))
+        assert store.entries(IDENT)["1"].last_good["seven_day"]["pct"] == 100.0
+        # One that copies the stored full window asks nothing.
+        clock.advance(1)
+        self._adopt(store, {**before, "seven_day": full["seven_day"]})
+        assert not self._check(store, FetchRecord(usage=full))
+
+    def test_a_check_still_owed_is_not_moved_by_a_full_window(self, store, clock):
+        claims = store.reserve(["1"], IDENT, respect_plans=True)
+        clock.advance(1)
+        self._adopt(store, _refused(clock))
+        refused_at = clock.now
+        full = _room(clock, seven_day=_window(clock, 100.0))
+        store.record({"1": FetchRecord(usage=full)}, IDENT, claims)
+        clock.advance(1)
+        self._adopt(store, _refused(clock))
+        assert store.entries(IDENT)["1"].refused_at == refused_at
+
+    @pytest.mark.parametrize("served", ["probe", "empty"])
+    def test_a_check_that_reports_no_refusal_keeps_it(self, store, clock, served):
+        refused = _refused(clock)
+        self._adopt(store, refused)
+        usage = None
+        if served == "probe":
+            usage = _room(clock, source=oauth.USAGE_SOURCE_HEADERS)
+        assert self._check(store, FetchRecord(usage=usage))
+        entry = store.entries(IDENT)["1"]
+        assert entry.last_good["rejected"] == refused["rejected"]
+        for _ in range(10):
+            clock.advance(15)
+            self._adopt(store, _refused(clock))
+            assert not self._check(store, FetchRecord(usage=usage))
+
+    @pytest.mark.parametrize("why", ["not asked yet", "full window has reset"])
+    def test_a_running_refusal_never_asked_about_is_asked_once(
+        self, store, clock, why
+    ):
+        if why == "not asked yet":
+            # A row with the entry and neither field, as an older build left it.
+            store.record({"1": FetchRecord(usage=_refused(clock))}, IDENT)
+        else:
+            fable = {"name": "Fable", **_window(clock, 100.0, 60.0)}
+            self._adopt(store, _refused(clock, scoped=[fable]))
+        clock.advance(61)
+        checks = 0
+        for _ in range(3):
+            self._adopt(store, _refused(clock))
+            checks += self._check(store, FetchRecord(usage=_room(clock)))
+            clock.advance(15)
+        assert checks == 1
+
+    def test_a_check_that_sent_nothing_waits_out_the_hold(self, store, clock):
+        self._adopt(store, _refused(clock))
+        assert self._check(store, FetchRecord(sentinel="token expired"))
+        assert store.entries(IDENT)["1"].refused_at is None
+        assert not self._check(store, FetchRecord(usage=_room(clock)))
+        clock.advance(15)
+        self._adopt(store, _refused(clock))  # which may ask once more
+        assert self._check(store, FetchRecord(usage=_room(clock)))
+
+    @pytest.mark.parametrize(
+        "case",
+        ["room", "ended", "five_hour full", "scoped full"],
+    )
+    def test_the_views_word_it_unless_a_window_is_full(self, clock, case):
+        clock.now = time.time()  # the list's rows are built on the real clock
+        reading = _refused(clock)
+        if case == "ended":
+            reading["rejected"]["resets_at"] = _window(clock, 0.0, -60.0)["resets_at"]
+        elif case == "five_hour full":
+            reading["five_hour"] = _window(clock, 100.0)
+        elif case == "scoped full":
+            reading["scoped"] = [{"name": "Fable", **_window(clock, 100.0)}]
+        worded = case in ("room", "ended")
+        account = make_account(
+            1, entry=UsageEntry(last_good=reading, fetched_at=clock.now, age_s=0.0)
+        )
+        assert oauth.account_headroom(reading, ("all",)) == 0.0
+        assert [
+            "rejected" in [r.kind for r in usage_rows.build_usage_rows(reading)],
+            "rejected" in menubar.usage_summary(reading, clock.now),
+            "probe" in [r[0] for r in widgets.usage_rows(reading, clock.now)],
+            "rejected" in widgets.mini_account_text(account, clock.now).plain,
+        ] == [worded] * 4
+
+    @pytest.mark.parametrize(
+        "windows, settings, worded",
+        [
+            # The full window is on the title, so it says why by itself.
+            ({"scoped": "Fable"}, {"title_scoped": True}, False),
+            ({"seven_day": None}, {}, False),
+            ({"seven_day": "absent", "scoped": "Fable"}, {}, False),
+            # It is not on the title, so the word stays.
+            ({"scoped": "Fable"}, {}, True),
+            ({"seven_day": None}, {"title_pct": "5h"}, True),
+            ({"five_hour": None}, {"title_pct": "7d"}, True),
+        ],
+    )
+    def test_the_title_drops_the_word_only_beside_a_full_window_it_prints(
+        self, clock, windows, settings, worded
+    ):
+        reading = _refused(clock)
+        for key, full in windows.items():
+            window = _window(clock, 100.0)
+            if full == "absent":
+                del reading[key]
+            elif full:
+                reading[key] = [{"name": full, **window}]
+            else:
+                reading[key] = window
+        title = menubar.format_title(
+            "a@x.com", reading, menubar.MenuBarSettings(**settings), clock.now
+        )
+        assert ("rejected (!)" in title) is worded
+
+    def test_a_fetch_already_in_flight_is_not_the_check(self, store, clock):
+        claims = store.reserve(["1"], IDENT, respect_plans=True)
+        clock.advance(1)
+        refused = _refused(clock)
+        refused["rejected"]["retry_after_s"] = 1800.0
+        self._adopt(store, refused)
+        refused_at = clock.now
+        clock.advance(1)
+        store.record({"1": FetchRecord(usage=_room(clock))}, IDENT, claims)
+        entry = store.entries(IDENT)["1"]
+        assert entry.refused_at == refused_at
+        assert entry.last_good["rejected"] == refused["rejected"]
+        assert entry.backoff_until is None  # the kept entry installs none
+        # A fetch begun after the first refusal of the streak answers it.
+        claims = store.reserve(["1"], IDENT, respect_plans=True)
+        clock.advance(1)
+        self._adopt(store, _refused(clock))
+        clock.advance(1)
+        store.record({"1": FetchRecord(usage=_room(clock))}, IDENT, claims)
+        assert store.entries(IDENT)["1"].refused_at is None
+
+    def test_an_ended_refusal_is_not_kept(self, store, clock):
+        self._adopt(store, _refused(clock), hold_s=0.0)
+        clock.advance(1801.0)
+        assert self._check(store, FetchRecord(usage=_room(clock)))
+        entry = store.entries(IDENT)["1"]
+        assert "rejected" not in entry.last_good
+        assert entry.refused_at is None
+
+    def test_an_adopted_reading_without_a_refusal_answers_it(self, store, clock):
+        self._adopt(store, _refused(clock))
+        clock.advance(1)
+        self._adopt(store, _room(clock))
+        assert store.entries(IDENT)["1"].refused_at is None
+        assert not self._check(store, FetchRecord(usage=_room(clock)))
 
 
 class TestAttemptLedger:

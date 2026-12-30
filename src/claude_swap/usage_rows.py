@@ -114,9 +114,9 @@ def build_usage_rows(usage: dict, fetched_at: float | None = None) -> list[Usage
         # maxed model, the usual reason to switch, stands out.
         marker = "  (!)" if w["pct"] >= 100 else _pace_marker(w, fetched_at)
         rows.append(_window_row(w["name"], w, w["pct"], marker, now))
-    rejected = usage.get("rejected")
-    if isinstance(rejected, dict):
-        # A refused header probe (setup-tokens): at its limit until it ends.
+    rejected = oauth.unexplained_refusal(usage, now)
+    if rejected is not None:
+        # A refusal no window explains: at its limit until it ends.
         rows.append(
             UsageRow(
                 label="probe",

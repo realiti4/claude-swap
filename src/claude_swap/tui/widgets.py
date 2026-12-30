@@ -149,9 +149,9 @@ def usage_rows(
                 suffix = f"{suffix}  {marker}" if suffix else marker
                 suffix_full = f"{suffix_full}  {marker}" if suffix_full else marker
         rows.append((window["name"], pct, suffix, suffix_full))
-    rejected = last_good.get("rejected")
-    if isinstance(rejected, dict):
-        # A refused setup-token probe: at its limit until the refusal ends,
+    rejected = oauth.unexplained_refusal(last_good, now)
+    if rejected is not None:
+        # A refusal no window explains: at its limit until the refusal ends,
         # whatever the windows above say (auto-switching excludes it).
         reset, reset_full = _reset_parts(rejected, now)
         suffix = f"rejected (!)  {reset}" if reset else "rejected (!)"
@@ -434,8 +434,8 @@ def mini_account_text(
         for w in (last_good.get("scoped") or [] if isinstance(last_good, dict) else [])
         if float(w["pct"]) >= 100 and not oauth.window_reset_passed(w, now)
     ]
-    if isinstance(last_good, dict) and isinstance(last_good.get("rejected"), dict):
-        maxed.append("rejected")  # a refused setup-token probe
+    if oauth.unexplained_refusal(last_good, now) is not None:
+        maxed.append("rejected")
     for name in maxed:
         if parts:
             text.append(" · ", style=palette.track)
