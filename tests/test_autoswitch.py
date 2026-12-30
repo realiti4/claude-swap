@@ -1546,6 +1546,124 @@ class TestAdaptiveScheduler:
         assert h.engine._unhealthy_ticks == 0
         assert self._reasons(h) == ["below-threshold"]
 
+    @pytest.mark.parametrize("retry", ["answered", "refused"])
+    def test_one_refusal_with_a_near_retry_is_waited_out(
+        self, temp_home, monkeypatch, retry
+    ):
+        h = self._harness(temp_home, monkeypatch, accounts=2)
+        usage = {"1": _usage(50), "2": _usage(10)}
+        counts: dict[str, int] = {}
+        self._tick(h, counts, usage)
+        h.clock.advance(400)
+        self._refuse(h, "1", 0.0)  # retried after 300s
+        h.events.clear()
+        for _ in range(5):
+            assert self._tick(h, counts, usage) is TickOutcome.NO_ACTION
+            h.clock.advance(60)
+        stale = [e for e in h.events if isinstance(e, NoSwitchEvent)]
+        assert [e.reason for e in stale] == ["active-usage-stale"] * 5
+        assert stale[1].detail.endswith(
+            "; 2/3 before moving to an account with a recent reading"
+        )
+        assert stale[2].detail.endswith("; waiting for the next usage check, due in 3m")
+        assert stale[4].detail.endswith("; waiting for the next usage check, due in 1m")
+        h.events.clear()
+        errors = {"1": "http-429"} if retry == "refused" else None
+        outcome = self._tick(h, counts, usage, errors)
+        assert counts["1"] == 2  # the retry went out on the first tick it was due
+        if retry == "refused":
+            assert outcome is TickOutcome.SWITCHED
+            assert self._switches(h) == [(1, 2, "active-stale")]
+        else:
+            assert outcome is TickOutcome.NO_ACTION
+            assert h.engine._unhealthy_ticks == 0
+            assert self._reasons(h) == ["below-threshold"]
+
+    @pytest.mark.parametrize("unsent", ["planned later", "at the hourly cap"])
+    def test_a_retry_that_cannot_be_sent_ends_the_wait(
+        self, temp_home, monkeypatch, unsent
+    ):
+        h = self._harness(temp_home, monkeypatch, accounts=2)
+        usage = {"1": _usage(50), "2": _usage(10)}
+        counts: dict[str, int] = {}
+        self._tick(h, counts, usage)
+        h.clock.advance(400)
+        self._refuse(h, "1", 0.0)
+        store = h.switcher._usage_store
+        if unsent == "planned later":
+            store.set_poll_plan(
+                {"1": (h.clock.now + 600, 300.0)}, {"1": (self._EMAILS["1"], "")}
+            )
+        else:
+            with store._lock():
+                rows = store._read_rows()
+                rows["1"]["attempts"] = (
+                    [h.clock.now] * poll_policy.ATTEMPTS_PER_HOUR_MAX
+                )
+                store._write_rows(rows)
+        for _ in range(5):
+            assert self._tick(h, counts, usage) is TickOutcome.NO_ACTION
+            h.clock.advance(60)
+        assert self._tick(h, counts, usage) is TickOutcome.SWITCHED
+        assert counts["1"] == 1  # the backoff is over, and no retry went out
+        assert self._switches(h) == [(1, 2, "active-stale")]
+
+    @pytest.mark.parametrize(
+        "lines, reading, held",
+        [
+            ({}, _usage(74), True),  # line 90
+            ({}, _usage(75), False),
+            ({}, _usage(80), False),
+            # 5h is 10 points under its line, though 7d, 18 under, binds.
+            (
+                {"threshold": 50.0, "weekly_threshold": 99.0},
+                {"five_hour": {"pct": 40}, "seven_day": {"pct": 81}},
+                False,
+            ),
+        ],
+    )
+    def test_a_near_retry_is_waited_out_only_far_below_the_line(
+        self, temp_home, monkeypatch, lines, reading, held
+    ):
+        h = self._harness(temp_home, monkeypatch, accounts=2, **lines)
+        usage = {"1": reading, "2": _usage(10)}
+        counts: dict[str, int] = {}
+        self._tick(h, counts, usage)
+        h.clock.advance(400)
+        self._refuse(h, "1", 0.0)
+        for _ in range(3):
+            self._tick(h, counts, usage)
+            h.clock.advance(60)
+        assert self._switches(h) == ([] if held else [(1, 2, "active-stale")])
+
+    @pytest.mark.parametrize("unhealthy_ticks", [1, 3])
+    def test_a_retry_falling_due_while_the_tick_reads_is_still_waited_for(
+        self, temp_home, monkeypatch, unhealthy_ticks
+    ):
+        # The other account's usage read outlasts the backoff: the tick found
+        # the active account in it, so it has not sent the retry yet.
+        h = self._harness(
+            temp_home, monkeypatch, accounts=2, unhealthy_ticks=unhealthy_ticks
+        )
+        usage = {"1": _usage(50), "2": _usage(10)}
+        counts: dict[str, int] = {}
+        self._tick(h, counts, usage)
+        h.clock.advance(400)
+        self._refuse(h, "1", 0.0)
+        for _ in range(unhealthy_ticks - 1):
+            self._tick(h, counts, usage)
+        h.clock.advance(290)
+        fetch = self._counting_fetch(counts, usage)
+
+        def slow(*args, **kwargs):
+            h.clock.advance(20)
+            return fetch(*args, **kwargs)
+
+        with patch("claude_swap.oauth.try_fetch_usage_for_account", side_effect=slow):
+            assert h.engine.tick() is TickOutcome.NO_ACTION
+        assert counts == {"1": 1, "2": 2}
+        assert self._switches(h) == []
+
     @pytest.mark.parametrize(
         "pct, trigger", [(100, "at-limit"), (95, "proactive")]
     )
