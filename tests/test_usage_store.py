@@ -2193,10 +2193,36 @@ class TestRefusedReading:
         assert usage["rejected"] == refused["rejected"]
         assert oauth.account_headroom(usage) == 0.0
         assert oauth.unexplained_refusal(usage, clock.now) is None
-        for extra in ({}, fable):
-            clock.advance(1)
-            self._adopt(store, _refused(clock, **extra))
-            assert not self._check(store, FetchRecord(usage=_room(clock)))
+        clock.advance(1)
+        self._adopt(store, _refused(clock, **fable))
+        assert not self._check(store, FetchRecord(usage=_room(clock)))
+
+    def test_figures_from_before_the_check_are_read_again(self, store, clock):
+        # A caller copies what it read before the check into its next refusal.
+        before = _refused(clock, seven_day=_window(clock, 99.0))
+        full = _room(clock, seven_day=_window(clock, 100.0))
+        self._adopt(store, before)
+        assert self._check(store, FetchRecord(usage=full))
+        clock.advance(1)
+        self._adopt(store, before)
+        assert store.entries(IDENT)["1"].refused_at == clock.now
+        assert self._check(store, FetchRecord(usage=full))
+        assert store.entries(IDENT)["1"].last_good["seven_day"]["pct"] == 100.0
+        # One that copies the stored full window asks nothing.
+        clock.advance(1)
+        self._adopt(store, {**before, "seven_day": full["seven_day"]})
+        assert not self._check(store, FetchRecord(usage=full))
+
+    def test_a_check_still_owed_is_not_moved_by_a_full_window(self, store, clock):
+        claims = store.reserve(["1"], IDENT, respect_plans=True)
+        clock.advance(1)
+        self._adopt(store, _refused(clock))
+        refused_at = clock.now
+        full = _room(clock, seven_day=_window(clock, 100.0))
+        store.record({"1": FetchRecord(usage=full)}, IDENT, claims)
+        clock.advance(1)
+        self._adopt(store, _refused(clock))
+        assert store.entries(IDENT)["1"].refused_at == refused_at
 
     @pytest.mark.parametrize("served", ["probe", "empty"])
     def test_a_check_that_reports_no_refusal_keeps_it(self, store, clock, served):

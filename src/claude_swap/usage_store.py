@@ -1362,9 +1362,10 @@ class UsageStore:
         A refusal can have several reasons, so it proves no figure: a running
         one that no window explains (:func:`oauth.unexplained_refusal`) stamps
         ``refusedAt``, and the slot is fetched once more in spite of a hold.
-        While the stored refusal runs, one already stamped or checked is the
-        same streak and asks nothing again. An adopted reading without a
-        refusal, or with a window that explains it, ends the matter.
+        While the stored refusal runs, one already stamped, or checked with no
+        full window to explain it, is the same streak and asks nothing again.
+        An adopted reading without a refusal, or with a window that explains
+        it, ends the matter.
         """
         if not readings:
             return set()
@@ -1376,14 +1377,19 @@ class UsageStore:
             fetched_at = now - max(0.0, age_s)
             stored = _num_or_none(row.get("fetchedAt"))
             if stored is None or fetched_at > stored:
+                last = row.get("lastGood")
                 if (
                     oauth.unexplained_refusal(usage, now) is None
                     or not _refusal_runs(usage, now)
                 ):
                     row.pop("refusedAt", None)
                     row.pop("refusalChecked", None)
-                elif not _refusal_runs(row.get("lastGood"), now) or not (
-                    "refusedAt" in row or "refusalChecked" in row
+                elif not _refusal_runs(last, now) or not (
+                    "refusedAt" in row
+                    or (
+                        "refusalChecked" in row
+                        and oauth.unexplained_refusal(last, now) is not None
+                    )
                 ):
                     # Never moved forward: a fetch under way would stop counting.
                     row["refusedAt"] = now
