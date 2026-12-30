@@ -295,9 +295,11 @@ CREDENTIAL_STORE_ENV_VAR = "CLAUDE_SECURESTORAGE_CONFIG_DIR"
 # `claude auth status` is a local check (no API call) but spawns the full CLI.
 _AUTH_STATUS_TIMEOUT = 10.0
 
-# Bootstrap holds the backup-dir lock across one token refresh (10s network
-# timeout) plus auth-status probes, so it needs more headroom than the
-# default 10s acquire used by the switch paths.
+# Bootstrap acquires the backup-dir lock only for short local slot checks,
+# profile writes, and failed-profile cleanup — never across token refreshes,
+# `claude auth status` probes, or history sharing/migration. Keeping a 30s
+# acquire budget still lets a launch wait out an older cswap process or a slow
+# Keychain read without bailing early.
 _BOOTSTRAP_LOCK_TIMEOUT = 30.0
 
 # Migration moves every transcript in a profile, so it waits longer than the
@@ -603,6 +605,24 @@ def read_session_identity(session_dir: Path) -> tuple[str, str] | None:
     if not email:
         return None
     return email, oauth_account.get("organizationUuid") or ""
+
+
+def _profile_seed_snapshot(
+    session_dir: Path,
+) -> tuple[bool, bytes | None, tuple[str, str] | None]:
+    """Cheap local snapshot of a profile's directory, seed file, and identity.
+
+    Used to notice when another ``cswap run`` created or re-seeded the profile
+    while an unlocked ``claude auth status`` probe was running. Reads local
+    files only — never spawns a Keychain lookup or subprocess.
+    """
+    if not session_dir.is_dir():
+        return False, None, None
+    try:
+        creds_bytes: bytes | None = (session_dir / ".credentials.json").read_bytes()
+    except OSError:
+        creds_bytes = None
+    return True, creds_bytes, read_session_identity(session_dir)
 
 
 def session_identity_drifted(session_dir: Path, email: str, org_uuid: str) -> bool:
@@ -1206,7 +1226,11 @@ class SessionManager:
             if sys.platform != "win32":
                 os.chmod(session_dir, 0o700)
             self._approve_api_key(session_dir, key)
-            self._sync_sharing(session_dir, share, share_history)
+        # Sharing (including history migration, which takes MIGRATION_LOCK for
+        # up to 30s) runs outside `switcher.lock_file`, matching the OAuth
+        # reuse and bootstrap paths.
+        self._sync_sharing(session_dir, share, share_history)
+        self._resolve_expecting(account_num, identity)
         env = _probe_env(session_dir)
         env["ANTHROPIC_API_KEY"] = key
         # The key belongs to Anthropic's endpoint: a base URL from the shell
@@ -1488,92 +1512,171 @@ class SessionManager:
                     "continuing with the stored credentials."
                 )
 
-        with FileLock(self.switcher.lock_file, timeout=_BOOTSTRAP_LOCK_TIMEOUT):
-            # Swap and move renumber slots under this lock, and the backup
-            # _bootstrap reads is keyed by slot and email. Once the slot is
-            # seen to hold the resolved account here, neither of them can
-            # put another account's credential under that key before the
-            # release.
+        # If the profile is flagged stale and no session is running in it,
+        # drop its cached credentials briefly under the lock before running
+        # `claude auth status` outside the lock.
+        dropped = False
+        if is_session_stale(session_dir) and profile_is_quiescent(session_dir):
+            with FileLock(self.switcher.lock_file, timeout=_BOOTSTRAP_LOCK_TIMEOUT):
+                self._resolve_expecting(account_num, identity)
+                if is_session_stale(session_dir) and profile_is_quiescent(session_dir):
+                    self.switcher._invalidate_session_credentials(account_num, email)
+                    dropped = True
+
+        # Re-check validity OUTSIDE `switcher.lock_file`: another `cswap run`
+        # may have bootstrapped while `consume_backup_grant` ran, and spawning
+        # `claude auth status` can take up to 10s — holding the account lock
+        # across it blocks `cswap switch`, `cswap add`, and auto-switch (whose
+        # default acquire timeout is 10s).
+        reused = False
+        seeded_creds: str | None = None
+        for attempt in range(2):
             self._resolve_expecting(account_num, identity)
-            # Re-evaluate the marker under the lock, then re-check validity:
-            # another `cswap run` may have bootstrapped while we waited.
-            dropped = False
-            if is_session_stale(session_dir) and profile_is_quiescent(session_dir):
-                self.switcher._invalidate_session_credentials(account_num, email)
-                dropped = True
-            if self._is_session_valid(session_dir, email, org_uuid):
-                # Valid, but possibly not on the generation WE just paid for.
-                # The consume above runs outside this lock (it POSTs), so a
-                # peer `cswap run` can bootstrap while we wait — and its
-                # profile predates our rotation. Its refresh token is the one
-                # our gate consumed, so claude's own refresh would get
-                # invalid_grant on first use: a spent grant, silently.
-                # Validity is an identity check, not a generation check, so it
-                # cannot see this. Re-seed instead of returning early.
-                #
-                # NEVER under a live claude. _bootstrap deletes the profile's
-                # Keychain entry and overwrites .credentials.json, and the peer
-                # that bootstrapped ahead of us has already exec'd into that
-                # profile — rewriting it beneath a running instance is the
-                # failure every other invalidation site in this file guards
-                # against (the STALE_MARKER branch above, and
-                # _post_backup_write's). This branch fires precisely when the
-                # profile is VALID, which is the live case, so it needed the
-                # guard most and had it least. Deferring costs the peer a
-                # generation it can still refresh from; rewriting costs it the
-                # session.
-                # A login dropped above is always written again: with its
-                # Keychain item left behind, the probe can still say "valid".
+            before_dir_existed = session_dir.is_dir()
+            before_seed = _profile_seed_snapshot(session_dir)
+            recheck_valid = self._is_session_valid(session_dir, email, org_uuid)
+            with FileLock(self.switcher.lock_file, timeout=_BOOTSTRAP_LOCK_TIMEOUT):
+                # Swap and move renumber slots under this lock, and the backup
+                # _bootstrap reads is keyed by slot and email. Once the slot is
+                # seen to hold the resolved account here, neither of them can
+                # put another account's credential under that key before the
+                # release.
+                self._resolve_expecting(account_num, identity)
+                # Re-evaluate the marker under the lock in case it landed while
+                # the unlocked probe ran (skip if we already invalidated it
+                # above; `_bootstrap` clears the marker once re-seeded).
+                newly_dropped = False
                 if (
-                    dropped
-                    or not self._profile_matches_backup(
-                        session_dir, account_num, email
-                    )
-                ) and profile_is_quiescent(session_dir):
-                    self._bootstrap(session_dir, account_num, email, org_uuid)
-                self._sync_sharing(session_dir, share, share_history)
-                return session_dir, account_num, email
+                    not dropped
+                    and is_session_stale(session_dir)
+                    and profile_is_quiescent(session_dir)
+                ):
+                    self.switcher._invalidate_session_credentials(account_num, email)
+                    dropped = True
+                    newly_dropped = True
+                after_seed = _profile_seed_snapshot(session_dir)
+                profile_removed = before_dir_existed and not session_dir.is_dir()
+                if (
+                    recheck_valid
+                    and not newly_dropped
+                    and not profile_removed
+                    and not session_identity_drifted(session_dir, email, org_uuid)
+                ):
+                    # Valid, but possibly not on the generation WE just paid for.
+                    # The consume above runs outside this lock (it POSTs), so a
+                    # peer `cswap run` can bootstrap while we wait — and its
+                    # profile predates our rotation. Its refresh token is the one
+                    # our gate consumed, so claude's own refresh would get
+                    # invalid_grant on first use: a spent grant, silently.
+                    # Validity is an identity check, not a generation check, so it
+                    # cannot see this. Re-seed instead of returning early.
+                    #
+                    # NEVER under a live claude. _bootstrap deletes the profile's
+                    # Keychain entry and overwrites .credentials.json, and the peer
+                    # that bootstrapped ahead of us has already exec'd into that
+                    # profile — rewriting it beneath a running instance is the
+                    # failure every other invalidation site in this file guards
+                    # against (the STALE_MARKER branch above, and
+                    # _post_backup_write's). This branch fires precisely when the
+                    # profile is VALID, which is the live case, so it needed the
+                    # guard most and had it least. Deferring costs the peer a
+                    # generation it can still refresh from; rewriting costs it the
+                    # session.
+                    # A login dropped above is always written again: with its
+                    # Keychain item left behind, the probe can still say "valid".
+                    if (
+                        dropped
+                        or not self._profile_matches_backup(
+                            session_dir, account_num, email
+                        )
+                    ) and profile_is_quiescent(session_dir):
+                        self._bootstrap(session_dir, account_num, email, org_uuid)
+                    reused = True
+                    break
+                if (
+                    not recheck_valid
+                    and not newly_dropped
+                    and after_seed != before_seed
+                    and attempt == 0
+                ):
+                    # A peer created or updated the profile while our unlocked
+                    # probe ran (or while we waited for this lock). Release the
+                    # lock and re-probe once so we reuse it cleanly.
+                    continue
 
-            # A session may have started there since the check above.
-            self._refuse_to_reseed_under_a_session(
-                session_dir, account_num, email, org_uuid
+                # A session may have started there since the check above.
+                self._refuse_to_reseed_under_a_session(
+                    session_dir, account_num, email, org_uuid
+                )
+                self._bootstrap(session_dir, account_num, email, org_uuid)
+                seeded_creds = read_session_credentials(session_dir)
+                break
+
+        # Sharing (including history migration, which takes MIGRATION_LOCK for
+        # up to 30s) and the post-bootstrap `claude auth status` probe (up to
+        # 10s) both run outside `switcher.lock_file`, matching the reuse path.
+        self._sync_sharing(session_dir, share, share_history)
+        if reused:
+            self._resolve_expecting(account_num, identity)
+            return session_dir, account_num, email
+
+        verdict = self._session_validity(session_dir, email, org_uuid)
+        # NEITHER probe-failure verdict may reach `_cleanup_failed_session`
+        # below: it deletes the Keychain entry and the whole directory, and
+        # running it here would destroy a profile we never managed to look
+        # at — on nothing worse than a 10s timeout on a loaded machine.
+        #
+        # But "do not delete" is not "do not proceed". We have just
+        # bootstrapped from the backup credentials, so the same local
+        # artifacts that answer the reuse path answer this one, and a
+        # timeout here must not fail a launch that is fine (#224
+        # follow-up). Only "unreachable" still stops: no local file can
+        # tell us whether `claude` runs, and a session we cannot exec into
+        # is not a session.
+        if verdict == "unknown" and _artifacts_say_usable(
+            session_dir, email, org_uuid
+        ):
+            verdict = "valid"
+        if verdict in ("unknown", "unreachable"):
+            raise SessionError(
+                f"Session profile for Account-{account_num} ({email}) could "
+                f"not be verified: `claude auth status` did not run or did "
+                f"not answer. The profile is left in place — check that "
+                f"`claude` is on PATH, then retry."
             )
-            self._bootstrap(session_dir, account_num, email, org_uuid)
-            self._sync_sharing(session_dir, share, share_history)
+        if verdict != "valid":
+            from claude_swap import oauth as _oauth
 
-            verdict = self._session_validity(session_dir, email, org_uuid)
-            # NEITHER probe-failure verdict may reach `_cleanup_failed_session`
-            # below: it deletes the Keychain entry and the whole directory, and
-            # running it here would destroy a profile we never managed to look
-            # at — on nothing worse than a 10s timeout on a loaded machine.
-            #
-            # But "do not delete" is not "do not proceed". We have just
-            # bootstrapped from the backup credentials, so the same local
-            # artifacts that answer the reuse path answer this one, and a
-            # timeout here must not fail a launch that is fine (#224
-            # follow-up). Only "unreachable" still stops: no local file can
-            # tell us whether `claude` runs, and a session we cannot exec into
-            # is not a session.
-            if verdict == "unknown" and _artifacts_say_usable(
-                session_dir, email, org_uuid
-            ):
-                verdict = "valid"
-            if verdict in ("unknown", "unreachable"):
-                raise SessionError(
-                    f"Session profile for Account-{account_num} ({email}) could "
-                    f"not be verified: `claude auth status` did not run or did "
-                    f"not answer. The profile is left in place — check that "
-                    f"`claude` is on PATH, then retry."
+            seeded_fp = (
+                _oauth.credential_fingerprint(seeded_creds)
+                if seeded_creds is not None
+                else None
+            )
+            with FileLock(self.switcher.lock_file, timeout=_BOOTSTRAP_LOCK_TIMEOUT):
+                # Re-verify under the lock before deleting the profile: another
+                # command may have swapped/moved the slot, started a live Claude
+                # session here, or re-seeded a newer credential while the probe ran.
+                self._resolve_expecting(account_num, identity)
+                current_creds = read_session_credentials(session_dir)
+                current_fp = (
+                    _oauth.credential_fingerprint(current_creds)
+                    if current_creds is not None
+                    else None
                 )
-            if verdict != "valid":
-                self._cleanup_failed_session(session_dir)
-                raise SessionError(
-                    f"Session profile for Account-{account_num} ({email}) failed "
-                    f"validation. Log in with that account and re-add it: "
-                    f"cswap --add-account --slot {account_num}"
+                same_seed = (
+                    current_fp == seeded_fp
+                    if seeded_fp is not None
+                    else current_creds == seeded_creds
                 )
-        # Lock released here, before any exec.
+                if profile_is_quiescent(session_dir) and same_seed:
+                    self._cleanup_failed_session(session_dir)
+            raise SessionError(
+                f"Session profile for Account-{account_num} ({email}) failed "
+                f"validation. Log in with that account and re-add it: "
+                f"cswap --add-account --slot {account_num}"
+            )
 
+        self._resolve_expecting(account_num, identity)
         return session_dir, account_num, email
 
     def _refuse_to_reseed_under_a_session(
