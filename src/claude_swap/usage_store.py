@@ -637,10 +637,9 @@ def _refusal_alone(usage: dict) -> bool:
     return isinstance(usage.get("rejected"), dict) and not figures & usage.keys()
 
 
-def _covers(seen: object, end: float | None, now: float, models: tuple) -> bool:
-    """Whether the reading decisions see already keeps the account out until
+def _covers(known: float | None, end: float | None) -> bool:
+    """Whether an account known to be out until ``known`` is already out until
     ``end``, the end a new refusal names (None: it names none)."""
-    known = oauth.account_availability(seen, now, models).resets_ts
     return known is not None and (end is None or known >= end - RESET_SLACK_S)
 
 
@@ -1390,10 +1389,12 @@ class UsageStore:
         A ``usage`` with ``rejected`` and no figures reports a refusal ``age_s``
         ago: it lasts to a ``resets_at`` still ahead, else ``REFUSAL_S``, and
         joins the stored figures, keeping their date. One older than them, or
-        ended, is dropped; one they already cover (:func:`_covers`) changes
-        nothing in the row. With ``hold_s`` None, one to be checked also holds
-        the slot, for at most ``REFUSAL_S``, never shortening a hold. While
-        the stored refusal runs, figures must also be newer than it.
+        ended, is dropped; one the running stored refusal or their full windows
+        already cover (:func:`_covers`) changes nothing in the row, so a
+        refusal only moves a stored end later. With ``hold_s`` None, one to be
+        checked also holds the slot, for at most ``REFUSAL_S``, never
+        shortening a hold. While the stored refusal runs, figures must also be
+        newer than it.
 
         A refusal can have several reasons, so it proves no figure: a running
         one that no window explains (:func:`oauth.unexplained_refusal`) stamps
@@ -1419,12 +1420,19 @@ class UsageStore:
                 named = _refusal_end(usage, now)
                 end = named or fetched_at + REFUSAL_S
                 take = end > now and (stored is None or fetched_at >= stored)
-                # Covered only if it is without and with every per-model
-                # window, as the reader may watch any of them.
+                # The running stored refusal covers by itself: every reader
+                # sees it. Windows cover only if they do without and with
+                # every per-model one, as the reader may watch any of them.
                 one = {num: identities[num]}
-                if take and all(
-                    _covers(self.entries(one, m)[num].decision_value(), named, now, m)
+                by_windows = (
+                    oauth.account_availability(
+                        self.entries(one, m)[num].decision_value(), now, m
+                    ).resets_ts
                     for m in ((), ("all",))
+                )
+                if take and (
+                    _covers(_refusal_end(last, now), named)
+                    or all(_covers(known, named) for known in by_windows)
                 ):
                     adopted.add(num)
                     take = False

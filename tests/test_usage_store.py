@@ -2477,6 +2477,18 @@ class TestRefusalWithoutFigures:
         self._refuse(store, later)
         assert store.entries(IDENT)["1"].last_good["rejected"] == later["rejected"]
 
+    def test_a_running_end_only_moves_later_beside_a_window_without_reset(
+        self, store, clock
+    ):
+        figures = _room(clock, scoped=[{"name": "Fable", "pct": 100.0}])
+        store.record({"1": FetchRecord(usage=figures)}, IDENT)
+        self._refuse(store, _bare(clock, 7200.0))
+        clock.advance(15)
+        self._assert_untouched(store, _bare(clock, None), _bare(clock, 1800.0))
+        later = _bare(clock, 10_800.0)
+        self._refuse(store, later)
+        assert store.entries(IDENT)["1"].last_good["rejected"] == later["rejected"]
+
     @pytest.mark.parametrize("window_ahead", [1740.0, 86_400.0])
     def test_one_covered_by_a_full_window_changes_nothing(
         self, store, clock, window_ahead
