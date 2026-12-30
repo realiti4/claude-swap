@@ -2819,6 +2819,7 @@ def _mark_accounts() -> list[AccountSnapshot]:
         subscription_plan={"plan": {"organizationType": "claude_team"}, "fetchedAt": time.time()},
     )
     accounts[2] = dataclasses.replace(accounts[2], cloud_pinned=True, disabled=True)
+    accounts[7] = dataclasses.replace(accounts[7], policy=AccountPolicy(threshold=75.0))  # a mark beside "refused"
     return accounts
 
 
@@ -2917,7 +2918,7 @@ class TestRowForms:
             " 5  research@example.org                5h(⟳3h20m): 33%  7d(⟳2d05h): 50%",
             " 6  token@example.com                   usage unknown                                                                  refused",
             " 7  idle@example.com                    5h    ?          7d(⟳2d05h):  9%  Sonnet    ?",
-            " 8  token@example.org                   5h(⟳3h20m):  3%  7d(⟳2d05h): 40%                                               refused",
+            " 8  token@example.org                   5h(⟳3h20m):  3%  7d(⟳2d05h): 40%                                               refused th 75%",
             " 9  token@example.net                                    7d(⟳2d05h):100%",
         ]
         assert next_best[0] == [
@@ -2926,7 +2927,7 @@ class TestRowForms:
             "   3  dev@example.com       5h(⟳3h20m):  4% · 7d(⟳2d05h): 20%                       · Fable(⟳2d05h):100% (!)",
             "   6  token@example.com     usage unknown                                                                     refused",
             "   7  idle@example.com      5h    ?         · 7d(⟳2d05h):  9% · Sonnet    ?",
-            "   8  token@example.org     5h(⟳3h20m):  3% · 7d(⟳2d05h): 40%                                                 refused",
+            "   8  token@example.org     5h(⟳3h20m):  3% · 7d(⟳2d05h): 40%                                                 refused (line 75%)",
             "   9  token@example.net                       7d(⟳2d05h):100%",
             "   4  billing@example.com   re-login needed \u2014 refresh token dead; run: cswap login 4",
         ]
@@ -2938,11 +2939,10 @@ class TestRowForms:
         rows = (await _both_lists(_rows_app(tmp_path, "full", accounts=few), 120))[0][0]
         assert rows[0].endswith("refresh token dead; run: cswap login 4")
         assert {s.style for s in _full_marks(accounts[2], False, Palette.DARK).spans} == {Palette.DARK.muted}
-        ended, now = [accounts[3]], time.time()  # its note: muted in "Next best", as its short row
-        drawn = (full_minis(ended, now, 170, palette=Palette.DARK, tag_shown=bool, models=()),
-                 _full_candidates(ended, {}, (), now, 170, Palette.DARK))
-        styles = [{s.style for s in row.spans if "re-login" in row.plain[s.start:s.end]} for (row,) in drawn]
-        assert styles == [{Palette.DARK.sev_warn}, {Palette.DARK.muted}]
+        two, now = [accounts[3], accounts[7]], time.time()  # 4's note is muted in "Next best" alone, 8's mark in both
+        drawn = [*full_minis(two, now, 170, palette=Palette.DARK, tag_shown=bool, models=()), *_full_candidates(two, {}, (), now, 170, Palette.DARK)]
+        styles = [{s.style for s in row.spans if word in row.plain[s.start:s.end]} for row, word in zip(drawn, ("re-login", "refused") * 2)]
+        assert styles == [{Palette.DARK.sev_warn}, *[{Palette.DARK.muted}] * 3]
 
     async def test_ctrl_s_changes_both_lists_and_keeps_the_choice(self, tmp_path, fake_engine, monkeypatch):
         def full() -> bool:
