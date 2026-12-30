@@ -114,8 +114,9 @@ class TestUrgentMode:
         assert interval == poll_policy.POST_429_MIN_INTERVAL_S
 
     def test_urgent_then_unmoved_snaps_back_to_the_floor(self):
-        # Once movement stops, the next interval is the normal floor — never
-        # a sub-floor decay chain (60 → 90 → 135 …) off the urgent base.
+        # Below a nearly full week, once movement stops the next interval is
+        # the normal floor, not a sub-floor chain (60, 90, 135) off the urgent
+        # base.
         _, interval = _plan(
             **self._urgent_kwargs(
                 prev_interval_s=poll_policy.URGENT_INTERVAL_S,
@@ -432,6 +433,85 @@ class TestPerWindowUrgency:
         assert (
             self._active(usage(80.0), usage(83.0), threshold=85.0, weekly_threshold=97.0)
             == 270.0
+        )
+
+
+class TestNearFullWeek:
+    """An unmoved active account backs off from the urgent floor while the only
+    windows in their band are nearly full weekly ones."""
+
+    def _flat(self, usage, **overrides):
+        kwargs = dict(
+            prev_interval_s=60.0,
+            prev_usage=usage,
+            new_usage=usage,
+            is_active=True,
+            threshold=90.0,
+        )
+        kwargs.update(overrides)
+        return _plan(**kwargs)[1]
+
+    @staticmethod
+    def _scoped(pct5, fable, pct7=10.0):
+        return {
+            "five_hour": {"pct": pct5},
+            "seven_day": {"pct": pct7},
+            "scoped": [{"name": "Fable", "pct": fable}],
+        }
+
+    def test_a_flat_weekly_window_at_the_line_backs_off_from_the_urgent_floor(self):
+        usage = _usage7(10, 97)
+        assert self._flat(usage) == 90.0
+        assert self._flat(usage, prev_interval_s=90.0) == 135.0
+
+    def test_a_counted_per_model_window_counts_as_weekly(self):
+        usage = self._scoped(10.0, 97.0)
+        assert self._flat(usage, models=("Fable",)) == 90.0
+        assert self._flat(usage, models=("Fable",), prev_interval_s=90.0) == 135.0
+
+    @pytest.mark.parametrize(
+        ("usage", "overrides"),
+        [
+            pytest.param({"seven_day": {"pct": 97.0}}, {}, id="no-5h-window"),
+            pytest.param(
+                _scoped(10.0, 98.0, pct7=97.0),
+                {"models": ("Fable",)},
+                id="two-nearly-full-weekly",
+            ),
+            pytest.param(
+                _scoped(10.0, 97.0, pct7=80.0),
+                {"models": ("Fable",), "weekly_threshold": 99.0},
+                id="7d-outside-the-weekly-band",
+            ),
+        ],
+    )
+    def test_nothing_else_in_band_backs_off_from_the_urgent_floor(
+        self, usage, overrides
+    ):
+        assert self._flat(usage, **overrides) == 90.0
+
+    @pytest.mark.parametrize(
+        ("usage", "overrides"),
+        [
+            pytest.param(
+                _scoped(10.0, 97.0, pct7=85.0),
+                {"models": ("Fable",)},
+                id="another-weekly-in-its-band",
+            ),
+            pytest.param(_usage7(10, 96), {}, id="weekly-below-the-line"),
+            pytest.param(_usage7(97, 10), {"threshold": 99.0}, id="only-the-5h-is-high"),
+            pytest.param(_usage7(75, 97), {}, id="5h-in-its-band"),
+            pytest.param(_scoped(10.0, 97.0), {}, id="uncounted-per-model"),
+            pytest.param(_usage7(10, 97), {"is_active": False}, id="candidate"),
+        ],
+    )
+    def test_otherwise_the_normal_floor_holds(self, usage, overrides):
+        assert self._flat(usage, **overrides) == poll_policy.MIN_INTERVAL_S
+
+    def test_recent_429_keeps_its_floor(self):
+        assert (
+            self._flat(_usage7(10, 97), recent_429=True)
+            == poll_policy.POST_429_MIN_INTERVAL_S
         )
 
 
