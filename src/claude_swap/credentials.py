@@ -165,15 +165,19 @@ _ACTIVE_READ_RETRY_DELAY = 0.3  # seconds between attempts
 KEYCHAIN_RECHECK_COOLDOWN_S = 60.0
 
 # Display/eligibility reads of per-account BACKUP credentials may be served
-# from a short-lived per-slot cache (`_kc_read_backup(cached=True)`): a
+# from a per-slot cache (`_kc_read_backup(cached=True)`): a
 # dashboard repainting every few seconds must not spawn `security` for every
 # slot on every pass (#496: ~8 spawns/s at 11 accounts, and a stream of killed
 # unlock dialogs once the login keychain locks). Below the usage store's fetch
-# floor (poll_policy.SERVE_TTL_S, 180 s), so a slot's next fetch always
-# re-reads after a rotation that happened inside another process's fetch —
-# and the consume gate re-reads under its lock regardless. Bounds the
-# display's lag behind an external rotation to a minute.
+# floor (poll_policy.SERVE_TTL_S, 180 s), so after a rotation inside another
+# process's fetch that changes a keychain file, a slot's next fetch always
+# re-reads. The display lags such a change by at most a minute: an older entry
+# is served only while no keychain file has changed. The consume gate re-reads
+# under its lock regardless.
 BACKUP_READ_CACHE_TTL_S = 60.0
+# No entry is older than this, changed files or not: a keychain kept outside
+# ~/Library/Keychains moves no stamp.
+BACKUP_READ_CACHE_MAX_AGE_S = 600.0
 
 
 class KeychainBackedOff(macos_keychain.KeychainError):
@@ -373,6 +377,25 @@ def approved_form(api_key: str) -> str:
     return api_key.strip()[-20:]
 
 
+def approve_api_key(config: dict, api_key: str) -> None:
+    """Add *api_key* to ``config``'s ``customApiKeyResponses.approved`` in place.
+
+    Earlier approvals stay, as Claude Code keeps them; a malformed
+    ``customApiKeyResponses`` is replaced.
+    """
+    responses = config.get("customApiKeyResponses")
+    if not isinstance(responses, dict):
+        responses = {}
+    approved = responses.get("approved")
+    if not isinstance(approved, list):
+        approved = []
+    if approved_form(api_key) not in approved:
+        approved.append(approved_form(api_key))
+    responses["approved"] = approved
+    responses.setdefault("rejected", [])
+    config["customApiKeyResponses"] = responses
+
+
 class _StoreHost(Protocol):
     """The live configuration view ``CredentialStore`` reads from its owner.
 
@@ -418,6 +441,9 @@ class CredentialStore:
         # which _pin_file_mode sets deliberately: a routing choice must not
         # erase an observation. See _keychain_unreadable.
         self._keychain_op_failed: bool = False
+        # How many ops have failed. Never reset, so a later success cannot
+        # revive a cached backup read that is past its TTL.
+        self._keychain_failures: int = 0
         # Set by the ACTIVE OAuth read when THAT read could not reach the
         # Keychain. Per-item, not per-process: `_kc_call` clears
         # `_keychain_op_failed` on any success, and a backup read for an idle
@@ -445,11 +471,14 @@ class CredentialStore:
         self._pin_lock = threading.Lock()
         self._last_active_credentials_backend: str | None = None
         # Per-slot cache for DISPLAY reads of backup Keychain items (see
-        # `_kc_read_backup`): (num, email) -> (value or "", monotonic read_at).
+        # `_kc_read_backup`): (num, email) -> (value or "", monotonic read_at,
+        # (keychain stamp, failure count) from before the read).
         # The lock guards dict and epoch; the epoch voids fills that raced a
         # drop; the generation is sequence.json's (inode, mtime_ns, size) the
         # entries were read under.
-        self._backup_read_cache: dict[tuple[str, str], tuple[str, float]] = {}
+        self._backup_read_cache: dict[
+            tuple[str, str], tuple[str, float, tuple[tuple | None, int]]
+        ] = {}
         self._backup_read_cache_lock = threading.Lock()
         self._backup_read_cache_epoch = 0
         self._backup_read_cache_gen: tuple[int, int, int] | None = None
@@ -480,6 +509,7 @@ class CredentialStore:
             # observation, and an observation cannot be undone by a later
             # choice. See `_keychain_unreadable`.
             self._keychain_op_failed = True
+            self._keychain_failures += 1
             self._keychain_usable_cache = False
             # Monotonic so a wall-clock jump can't expire the cooldown early/late.
             self._keychain_disabled_until = (
@@ -1029,20 +1059,8 @@ class CredentialStore:
             else:
                 wrote_to_keychain = True
 
-        approved = approved_form(api_key)
-
         def _mutate(cfg: dict) -> None:
-            responses = cfg.get("customApiKeyResponses")
-            if not isinstance(responses, dict):
-                responses = {}
-            approved_list = responses.get("approved")
-            if not isinstance(approved_list, list):
-                approved_list = []
-            if approved not in approved_list:
-                approved_list.append(approved)
-            responses["approved"] = approved_list
-            responses.setdefault("rejected", [])
-            cfg["customApiKeyResponses"] = responses
+            approve_api_key(cfg, api_key)
             if wrote_to_keychain:
                 # Keychain holds the key; keep it out of plaintext config.
                 cfg.pop("primaryApiKey", None)
@@ -1256,17 +1274,35 @@ class CredentialStore:
         ~2,500 bytes, #45). macOS uses the Keychain while it's usable and falls back
         to ``.enc`` files when it isn't (headless/SSH/locked); UNKNOWN platforms have
         no Keychain, so they use files too. Backup *reads* are ``.enc``-wins
-        regardless (see ``_read_account_credentials``).
+        regardless (see ``_read_account_credentials``). On macOS a single value
+        can still go to its file while the Keychain is in use, see
+        ``_backup_fits_keychain``.
         """
         return not self._use_keychain()
+
+    def _backup_fits_keychain(self, username: str, credentials: str) -> bool:
+        """Whether this backup value is written to the Keychain item ``username``.
+
+        True when the Keychain is in use and the value can reach it through
+        ``security -i`` stdin. A longer one, about 2 KB and up, could only be
+        handed to ``security`` in argv, where other users of the machine can
+        read it while the command runs (``macos_keychain.fits_stdin``). Such a
+        backup goes to its ``.enc`` file instead, the store Linux and Windows
+        use for every backup. The active credential has no such choice: Claude
+        Code reads it from the Keychain.
+        """
+        return self._use_keychain() and macos_keychain.fits_stdin(
+            SECURITY_SERVICE, username, credentials
+        )
 
     # -- backup credential backends ---------------------------------------
     #
     # Two backends for per-account backups: base64 ``.enc`` files under
     # ``credentials_dir`` and the macOS Keychain (``SECURITY_SERVICE``). On macOS
-    # reads are ``.enc``-wins: a fallback ``.enc`` (written while the Keychain was
-    # unusable) is authoritative over a possibly-stale Keychain copy, so a Keychain
-    # that recovers can't shadow a newer file. A successful Keychain write
+    # reads are ``.enc``-wins: an ``.enc`` (written while the Keychain was
+    # unusable, or for a value too long for it, see ``_backup_fits_keychain``)
+    # is authoritative over a possibly-stale Keychain copy, so a Keychain that
+    # recovers can't shadow a newer file. A successful Keychain write
     # therefore reconciles the ``.enc`` away (correctness-critical, not best-effort).
 
     def _backup_enc_path(self, account_num: str, email: str) -> Path:
@@ -1323,24 +1359,30 @@ class CredentialStore:
         Several workers may pass the deadline together, so a recovery is a
         bounded burst, not exactly one probe.
 
-        ``cached=True`` serves the value from a per-slot cache for up to
-        ``BACKUP_READ_CACHE_TTL_S``. For DISPLAY and ELIGIBILITY reads only —
-        sentinels, the snapshot's ``switchable`` flag, token-status lines.
-        Anything whose bytes are POSTed, written, activated or compared to
+        ``cached=True`` serves the value from a per-slot cache for
+        ``BACKUP_READ_CACHE_TTL_S``, and past that, up to
+        ``BACKUP_READ_CACHE_MAX_AGE_S``, while no keychain file has changed
+        (``keychain_stamp``) and no Keychain operation has failed since the read
+        (a lock leaves the files as they were). For DISPLAY and ELIGIBILITY
+        reads only: sentinels, the snapshot's ``switchable`` flag, token-status
+        lines. Anything whose bytes are POSTed, written, activated or compared to
         decide a write reads fresh (the default): the consume gate, the switch
         path, resync/adopt, session bootstrap, export, migrations, and the
         strike binding before a heal. Successes only (an absent item caches as
         ``""``); a failure is never cached — the cooldown is what stops
         re-probing it. Dropped after every own write/delete of a backup item
         and whenever ``sequence.json`` changes (any process). A rotation
-        another process performs without touching the registry is the one
-        event only the TTL bounds; ≤TTL staleness there only lags the display
-        — the fetch path re-reads (``_consume_backup_grant_locked`` adopts a
-        moved generation rather than consuming a stale snapshot).
+        another process performs without touching the registry is seen past
+        the TTL if it changed a keychain file, and at the maximum age if not;
+        staleness until then only lags the display: the fetch path re-reads
+        (``_consume_backup_grant_locked`` adopts a moved generation rather than
+        consuming a stale snapshot).
         """
         key = (str(account_num), email)
         if cached:
             generation = self._registry_generation()
+            # Before the read, so a write or failure during it is not missed.
+            mark = (macos_keychain.keychain_stamp(), self._keychain_failures)
             now = time.monotonic()
             with self._backup_read_cache_lock:
                 if generation != self._backup_read_cache_gen:
@@ -1350,8 +1392,15 @@ class CredentialStore:
                     self._backup_read_cache_epoch += 1
                     self._backup_read_cache_gen = generation
                 hit = self._backup_read_cache.get(key)
-                if hit is not None and now - hit[1] < BACKUP_READ_CACHE_TTL_S:
-                    return hit[0]
+                if hit is not None:
+                    value, read_at, read_mark = hit
+                    age = now - read_at
+                    if age < BACKUP_READ_CACHE_TTL_S or (
+                        age < BACKUP_READ_CACHE_MAX_AGE_S
+                        and mark[0] is not None
+                        and mark == read_mark
+                    ):
+                        return value
                 epoch = self._backup_read_cache_epoch
         deadline = self._keychain_disabled_until
         if deadline and time.monotonic() < deadline:
@@ -1376,7 +1425,7 @@ class CredentialStore:
             with self._backup_read_cache_lock:
                 # Store only if nothing was dropped while `security` ran.
                 if epoch == self._backup_read_cache_epoch:
-                    self._backup_read_cache[key] = (value, now)
+                    self._backup_read_cache[key] = (value, now, mark)
         return value
 
     def _kc_write_backup(self, account_num: str, email: str, credentials: str) -> None:
@@ -1622,9 +1671,10 @@ class CredentialStore:
         """Write account credentials to backup (pure I/O — no session invalidation).
 
         macOS writes the Keychain when usable, then reconciles the ``.enc`` away
-        (see ``_reconcile_enc_after_keychain_write``). When the Keychain is unusable
-        it writes the ``.enc`` atomically, then best-effort deletes any stale
-        Keychain copy so a recovered Keychain can't shadow the fresh file.
+        (see ``_reconcile_enc_after_keychain_write``). When the Keychain is unusable,
+        or the value is too long for it (``_backup_fits_keychain``), it writes the
+        ``.enc`` atomically, then best-effort deletes any stale Keychain copy so
+        the Keychain can't shadow the fresh file later.
         Linux/WSL/Windows write the ``.enc`` only.
 
         Raises on a file-write failure **before** returning, so the switcher wrapper
@@ -1636,7 +1686,9 @@ class CredentialStore:
         a /login.
         """
         self._retain_previous_backup(account_num, email, credentials)
-        if self._use_keychain():
+        if self._backup_fits_keychain(
+            self._backup_username(account_num, email), credentials
+        ):
             try:
                 self._kc_write_backup(account_num, email, credentials)
             except macos_keychain.KEYCHAIN_ERRORS as e:
@@ -1649,8 +1701,9 @@ class CredentialStore:
                 self._reconcile_enc_after_keychain_write(account_num, email, credentials)
                 return
 
-        # File mode: write the .enc atomically, then (macOS) best-effort drop the
-        # stale Keychain copy so a recovered Keychain can't shadow the fresh file.
+        # File mode, or a value too long for the Keychain: write the .enc
+        # atomically, then (macOS) best-effort drop the stale Keychain copy so
+        # the Keychain can't shadow the fresh file later.
         try:
             self._write_backup_enc(account_num, email, credentials)
         except Exception as e:
@@ -1758,10 +1811,12 @@ class CredentialStore:
     # -- previous-generation retention -------------------------------------
     #
     # One retained generation per slot, routed by the same rule as the backup
-    # itself: Keychain when the Keychain is in use, ``.enc.prev`` file
-    # otherwise. Retention must not *weaken* the user's storage posture — a
-    # Mac whose credentials live in the Keychain must not grow a plaintext
-    # copy just for recovery. Best-effort by design: the *primary* safety
+    # itself (``_backup_fits_keychain``): the Keychain when it is in use and
+    # the value fits, the ``.enc.prev`` file otherwise. Retention must not
+    # *weaken* the user's storage posture — a Mac whose credentials live in
+    # the Keychain must not grow a plaintext copy just for recovery, so a
+    # generation leaves the Keychain only when the backup it came from would
+    # too. Best-effort by design: the *primary* safety
     # boundary is the switch-time provenance check + unclaimed stash (whose
     # failure aborts); ``.prev`` is defense in depth for writes that were
     # classified as safe but weren't.
@@ -1826,22 +1881,33 @@ class CredentialStore:
             return
         if not current or current == new_credentials:
             return
+        username = self._prev_backup_username(account_num, email)
+        prev_file = self._prev_backup_path(account_num, email)
         try:
-            if self._use_keychain():
+            in_keychain = self._backup_fits_keychain(username, current)
+            if in_keychain:
                 self._kc_call(
-                    macos_keychain.set_password,
-                    SECURITY_SERVICE,
-                    self._prev_backup_username(account_num, email),
-                    current,
+                    macos_keychain.set_password, SECURITY_SERVICE, username, current
                 )
             else:
-                self._atomic_b64_write(
-                    self._prev_backup_path(account_num, email), current
-                )
+                self._atomic_b64_write(prev_file, current)
         except Exception as e:
             self._host._logger.warning(
                 f"Failed to retain previous credential generation for "
                 f"account {account_num}: {e}"
+            )
+            return
+        # The generation just retained is the only one: drop what the other
+        # backend still holds from an earlier write. The read is file-first, so
+        # a leftover ``.enc.prev`` would be served in place of this one.
+        try:
+            if in_keychain:
+                prev_file.unlink(missing_ok=True)
+            elif self._use_keychain():
+                self._kc_delete_backup_prev(account_num, email)
+        except Exception as e:
+            self._host._logger.warning(
+                f"Failed to drop the older .prev copy for account {account_num}: {e}"
             )
 
     def _read_previous_backup(self, account_num: str, email: str) -> str:
@@ -1872,8 +1938,8 @@ class CredentialStore:
 
     # -- internal safety copies (unclaimed credentials) ----------------------
     #
-    # Write-only preservation for live credential bytes a switch positively
-    # attributed to someone other than the outgoing slot (invariant: never
+    # Write-only preservation for live credential bytes a switch replaces
+    # without storing them in the slot it leaves (invariant: never
     # overwrite the live store without preserving what was in it — the bytes
     # may be the only live copy of some account's refresh token). Entries are
     # append-only base64 files with a JSON manifest carrying the

@@ -3,9 +3,25 @@
 from __future__ import annotations
 
 import logging
+import os
+import stat
 from pathlib import Path
 
+import pytest
+
 from claude_swap.logging_config import setup_logging
+
+posix_only = pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits")
+
+
+def _mode(path: Path) -> int:
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+def _close(logger: logging.Logger) -> None:
+    for handler in logger.handlers[:]:
+        handler.close()
+        logger.removeHandler(handler)
 
 
 def test_setup_does_not_create_dir(tmp_path: Path):
@@ -57,3 +73,53 @@ def test_debug_adds_console_handler(tmp_path: Path):
         for handler in logger.handlers[:]:
             handler.close()
             logger.removeHandler(handler)
+
+
+@posix_only
+def test_log_and_its_dir_are_created_owner_only(tmp_path: Path):
+    log_dir = tmp_path / "data"
+    old_umask = os.umask(0o022)
+    logger = setup_logging(log_dir)
+    try:
+        logger.warning("trigger")
+        assert _mode(log_dir) == 0o700
+        assert _mode(log_dir / "claude-swap.log") == 0o600
+    finally:
+        os.umask(old_umask)
+        _close(logger)
+
+
+@posix_only
+def test_an_existing_log_is_tightened_and_its_dir_left_alone(tmp_path: Path):
+    log_dir = tmp_path / "data"
+    log_dir.mkdir(mode=0o755)
+    log_file = log_dir / "claude-swap.log"
+    log_file.write_text("earlier line\n")
+    log_file.chmod(0o644)
+    logger = setup_logging(log_dir)
+    try:
+        logger.warning("trigger")
+        assert _mode(log_file) == 0o600
+        assert _mode(log_dir) == 0o755
+        assert log_file.read_text().startswith("earlier line\n")
+    finally:
+        _close(logger)
+
+
+@posix_only
+def test_a_rollover_keeps_both_files_owner_only(tmp_path: Path):
+    log_dir = tmp_path / "data"
+    old_umask = os.umask(0o022)
+    logger = setup_logging(log_dir)
+    try:
+        (handler,) = logger.handlers
+        handler.maxBytes = 200
+        for _ in range(8):
+            logger.warning("x" * 80)
+        rotated = log_dir / "claude-swap.log.1"
+        assert rotated.exists()
+        assert _mode(rotated) == 0o600
+        assert _mode(log_dir / "claude-swap.log") == 0o600
+    finally:
+        os.umask(old_umask)
+        _close(logger)

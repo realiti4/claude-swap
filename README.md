@@ -99,6 +99,8 @@ cswap auto --once                    # single check-and-switch, for cron/scripts
 cswap auto --dry-run                 # log what it would do, never switch
 ```
 
+Claude Code may pause an open session after an account switch. If you want it to continue on the new account without asking, run `cswap config set claude.disableAccountDialog true` before starting Claude Code. See [Running alongside Claude Code](https://github.com/realiti4/claude-swap/blob/main/docs/auto-switch.md#running-alongside-claude-code).
+
 <details>
 <summary>Strategies, per-account controls & behavior</summary>
 
@@ -130,7 +132,7 @@ The weekly ones exist because weekly quota left unused at its reset is lost.
 - An account whose refresh token has died is quarantined and reported until you [re-add it](#refresh-expired-tokens).
 - API-key accounts are never rotated onto unless you pass `--include-api-key-accounts`.
 
-For cron/systemd timers, `--once` reports the outcome in its exit code (`0` switched, `1` error, `2` nothing to do, `3` blocked — no viable target), and `--json` emits one JSON event per line:
+For cron/systemd timers, `--once` reports the outcome in its exit code (`0` switched, `1` error, `2` nothing to do, `3` blocked: no viable target, `130`/`143` check stopped by Ctrl-C/SIGTERM), and `--json` emits one JSON event per line:
 
 ```bash
 */5 * * * * cswap auto --once --json >> ~/.cswap-auto.log 2>&1
@@ -164,7 +166,7 @@ Sessions use your normal `~/.claude` setup (settings, CLAUDE.md, skills, MCP ser
 - `--no-share` launches without your `~/.claude` setup (settings, skills, MCP servers). Chat history is a separate choice.
 - **Your default account.** Running the account that is already your default login starts plain `claude` on that login instead of a session. `--require-session` refuses instead, for scripts that need the isolation.
 - **Scripting.** cswap's own notices go to stderr, so `cswap run 2 -- -p "…" --output-format json | jq` works.
-- API-key accounts can't be run in session mode.
+- **API-key accounts.** They run in session mode too, also when one is your default login: the profile holds no login, and the key reaches claude as `ANTHROPIC_API_KEY`.
 
 </details>
 
@@ -197,6 +199,8 @@ Subfolders inherit the nearest mapped ancestor. In an unmapped directory, `cswap
 
 Run `cswap` on its own (or `cswap tui`) for the full-screen dashboard: live usage for every account, switching, and the auto-switcher, all keyboard-driven. `cswap watch` opens it straight to the live monitor. Works on macOS, Linux, and Windows.
 
+`cswap tui --auto` opens the auto-switch view **live**, so a TUI restarted unattended (after a reboot, or by a terminal multiplexer) resumes switching. Without the flag nothing switches on its own until you choose "Go live". Leaving the view stops the engine. Only one engine per machine is live: while another one is, the view is on standby, says so, and goes live once that one stops.
+
 <img src="assets/tui-watch.png" width="760" alt="cswap watch — live 5h/7d usage bars for every account, with reset times and the active account marked">
 
 ### Refresh expired tokens
@@ -221,9 +225,9 @@ cswap list --token-status       # Add source-labelled OAuth token diagnostics
 cswap list --usable-first       # Usable accounts first, then those at a limit by when they free up
 cswap status                    # Show current account
 cswap login --email me@x.com    # Sign in to another account, pre-filling its address
-cswap add --slot 3              # Add account to a specific slot (prompts before overwrite)
+cswap add --slot 3              # Add account to a specific slot (asks before it overwrites or moves)
 cswap add --alias dev           # Add account and give it a short alias
-cswap remove 2                  # Remove an account
+cswap remove 2                  # Remove an account (--yes skips the confirmation prompt)
 cswap disable 2                 # Hold an account out of auto-rotation (keeps its login)
 cswap enable 2                  # Return a disabled account to rotation
 cswap threshold 2 85            # Switch away from account 2 at 85%, not the global default
@@ -237,10 +241,12 @@ cswap alias 2 --unset           # Remove an account's alias
 cswap alias                     # List all aliases
 cswap move 2 1                  # Assign an account to a slot (relocates to an empty slot, swaps if taken)
 cswap swap 2 3                  # Exchange two accounts' slot numbers
+cswap tokens [--hours N]        # Tokens sent/received per account and prompt, from this computer's Claude Code logs
 cswap unclaimed                 # List stashed credential entries (slot + why they were stashed)
 cswap unclaimed --purge ID      # Drop one (deletes its bytes; recover with `cswap login`)
 cswap tui                       # Interactive dashboard (also: bare `cswap`)
 cswap watch                     # Dashboard, opened on the live watch page
+cswap tui --auto                # Dashboard, opened on the auto-switch view, LIVE
 cswap upgrade                   # Upgrade claude-swap to the latest version
 cswap purge                     # Remove all claude-swap data
 ```
@@ -250,8 +256,8 @@ The original flag spellings (`cswap --switch`, `cswap --list`, ...) keep working
 ## Tips
 
 - **Do you need to restart after switching?** Usually not. On **Linux and Windows**, credentials are stored in a file and Claude Code re-reads them whenever that file changes, so the new account takes effect on your next message — no restart needed. On **macOS**, credentials live in the Keychain, which Claude Code caches for about 30 seconds; a running session picks up the switch once that cache expires. Restart Claude Code (or close and reopen the VS Code extension tab) only if you want the change to apply instantly.
-- **Continuing sessions after switching:** You can keep using the same Claude Code session after switching — run `cswap switch` in any terminal and carry on. If you'd prefer a clean start, close and reopen Claude Code (or the VS Code extension tab) and use `--resume` to pick your previous session. Either way, the first message on the new account may use more tokens as the conversation cache rebuilds. Your conversation stays available when you switch accounts. If the accounts belong to different organizations, [some models](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking#account-bound-thinking) may need to work through earlier steps again because they can't reuse the original account's thinking. This applies between separate personal plans too, since each is its own organization.
-- **"This session belongs to another account":** If an open Claude Code session stops with this after a switch, answer the dialog to keep going. On Claude Code 2.1.337 or newer, choose "Continue, and don't ask again for …" to stop being asked for that pair of accounts, or set `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` to turn the dialog off; see [Running alongside Claude Code](https://github.com/realiti4/claude-swap/blob/main/docs/auto-switch.md#running-alongside-claude-code).
+- **Continuing sessions after switching:** You can keep the same conversation after a `cswap switch` from any terminal. Claude Code may ask before continuing on the new account. If you'd prefer a clean start, close and reopen Claude Code (or the VS Code extension tab) and use `--resume` to pick your previous session. Either way, the first message on the new account may use more tokens as the conversation cache rebuilds. Your conversation stays available when you switch accounts. If the accounts belong to different organizations, [some models](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking#account-bound-thinking) may need to work through earlier steps again because they can't reuse the original account's thinking. This applies between separate personal plans too, since each is its own organization.
+- **"This session belongs to another account":** After a switch, Claude Code can stop an open session with this until you answer the dialog, and end background agents running in it. To let open sessions carry on, run `cswap config set claude.disableAccountDialog true`; see [Running alongside Claude Code](https://github.com/realiti4/claude-swap/blob/main/docs/auto-switch.md#running-alongside-claude-code).
 
 ## How it works
 
@@ -286,21 +292,23 @@ If several machines share your home directory, run cswap on only one of them at 
 
 </details>
 
-## Menu bar (macOS)
+## Optional features
 
-<details>
-<summary>Optional macOS menu bar app — usage at a glance, click to switch</summary>
+### Menu bar (macOS)
 
-Needs the `menubar` extra (macOS only):
+See usage at a glance and switch accounts with a click.
 
 ```bash
 uv tool install 'claude-swap[menubar]'   # or: pipx install 'claude-swap[menubar]'
 cswap menubar
 ```
 
+<details>
+<summary>How it runs, auto-switch & service commands</summary>
+
 Shows every account's 5h / 7d / spend usage and switches with a click (specific / rotate / best / next-available), plus the TUI's add / disable-enable / remove / refresh actions. `cswap menubar` hands it to launchd and returns: it keeps running after you close the terminal, comes back at login, and is restarted if it crashes. *Quit* in the menu stops it until the next login; *Settings → Start at login* turns the login start off.
 
-Auto-switching is off until you turn it on, with *Settings → Auto-switch accounts* or `cswap menubar --auto-switch`. It runs the same engine as [`cswap auto`](#automatic-switching) with the same `autoswitch.*` settings, so the menu bar and CLI stay in sync, and the menu's first row shows whether it is running, off, or stopped (click to restart) and when usage was last refreshed.
+Auto-switching is off until you turn it on, with *Settings → Auto-switch accounts* or `cswap menubar --auto-switch`. It runs the same engine as [`cswap auto`](#automatic-switching) with the same `autoswitch.*` settings, so the menu bar and CLI stay in sync, and the menu's first row shows whether it is running, on standby (usually because another engine is live), off, or stopped (click to restart) and when usage was last refreshed.
 
 ```bash
 cswap menubar --service-status      # running? pid? starts at login? auto-switch on?
@@ -312,6 +320,17 @@ cswap menubar --foreground          # run attached to this terminal, for debuggi
 `cswap upgrade` restarts a running menu bar when the build changed. The wrapper app in `/Applications`, file locations, environment handling and the Login Items switch are in [docs/menubar.md](https://github.com/realiti4/claude-swap/blob/main/docs/menubar.md).
 
 </details>
+
+### Pin Remote Control and Artifacts to one account
+
+With [`cswap-pin`](https://github.com/codeslake/cswap-pin), Remote Control and Artifacts stay on the account you choose while `cswap switch` and `cswap auto` change which account handles your requests. It works through a local proxy on your machine. Available on macOS and Linux.
+
+```bash
+uv tool install --force 'claude-swap[pin]'   # or: pipx install --force 'claude-swap[pin]'
+cswap pin 2
+```
+
+Use `cswap pin --clear` to remove the pin.
 
 ## Advanced
 
@@ -328,6 +347,7 @@ cswap config get autoswitch.threshold
 cswap config set autoswitch.threshold 80  # validated: rejects out-of-range values loudly
 cswap config set autoswitch.weeklyThreshold 97  # own switch line for the 7-day/per-model windows
 cswap config set autoswitch.model Fable   # per-model switching (see "auto"); Fable,Opus for several
+cswap config set claude.disableAccountDialog true  # open Claude Code sessions carry on after a switch (see "auto")
 cswap config set run.shareHistory false   # each account keeps its own chat history (see "run")
 cswap config set updates.check false      # no daily PyPI lookup for the "newer version" hint
 cswap config set usage.headerProbe true   # opt in: setup-token usage via a 1-token request (see "add-token")
@@ -353,7 +373,7 @@ cswap import backup.cswap                    # Skips accounts that already exist
 cswap import backup.cswap --force            # Overwrite existing
 ```
 
-The export file is plaintext JSON and, by default, carries only each account's own login — machine-shared MCP/plugin OAuth tokens and the device token stay on the source machine (`--full` keeps everything, for same-PC backups). If you need encryption, pipe through your tool of choice (e.g. `cswap export - | gpg -c > backup.gpg`).
+The export file is plaintext JSON and, by default, carries only each account's own login — machine-shared MCP/plugin OAuth tokens and the device token stay on the source machine (`--full` keeps everything but a pin's proxy settings, for same-PC backups). If you need encryption, pipe through your tool of choice (e.g. `cswap export - | gpg -c > backup.gpg`).
 
 If an imported account is the one you're currently logged in as, activate the imported credentials with `cswap switch N --force` (a plain `switch` to the current account is a safe no-op and won't touch the import).
 

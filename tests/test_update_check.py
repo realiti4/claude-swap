@@ -936,3 +936,13 @@ class TestUpgradeRestartsARunningMenuBar:
         out = capsys.readouterr().out
         assert "claude-swap upgraded: 0.27.2 -> 0.28.0" in out
         assert "Menu bar restarted" in out
+
+
+@pytest.mark.parametrize("probe", ["_installed_version_on_disk", "_installed_identity_on_disk"])
+def test_upgrade_metadata_probe_runs_with_safe_path(probe):
+    from claude_swap import update_check
+
+    with patch("claude_swap.update_check.subprocess.run") as run:
+        run.return_value.stdout = '{"version": "1.6.0", "source": null}'
+        assert getattr(update_check, probe)() is not None
+    assert run.call_args.args[0][:3] == [update_check.sys.executable, "-P", "-c"]
