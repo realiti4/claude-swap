@@ -59,6 +59,7 @@ from claude_swap.lines import BindingWindow, binding_window, line_room, window_l
 from claude_swap.locking import FileLock
 from claude_swap.models import AccountPolicy
 from claude_swap.poll_policy import (
+    EDGE_BACKOFF_S,
     ESCALATION_MARGIN_PCT,
     RESET_SLACK_S,
     binding_pct,
@@ -713,7 +714,9 @@ def _active_reading_blind(entry: UsageEntry | None, now: float) -> bool:
 
     One 429 starts the count. A ``Retry-After: 3600`` is honored as a
     75-minute backoff (``usage_store._failure_backoff_s``), so waiting for a
-    second refusal would wait that long.
+    second refusal would wait that long. Where it is the first failed check in
+    a row, its backoff is short and the reading is far below every line, the
+    move waits for the retry (``_awaiting_first_retry``).
 
     A reading another machine hands over (``cswap import-usage``) is being
     refreshed there, so it is not blind. A failure other than a 429 keeps the
@@ -725,6 +728,26 @@ def _active_reading_blind(entry: UsageEntry | None, now: float) -> bool:
         and entry.last_error == "http-429"
         and (entry.age_s is None or entry.age_s > STALE_OK_S)
         and not entry.held(now)
+    )
+
+
+def _awaiting_first_retry(
+    entry: UsageEntry, room: float | None, read_at: float, now: float
+) -> bool:
+    """Whether a blind active account stays for its retry, whatever the count:
+    its first failed check in a row, far below every line (``room``,
+    ``lines.line_room``), and a backoff that is short over its whole length, not
+    only in what is left of it. A retry that fell due after ``read_at``, the
+    start of this tick's usage read, has not been sent yet."""
+    return (
+        entry.consecutive_failures == 1
+        and entry.backoff_until is not None
+        and entry.last_attempt_at is not None
+        and entry.backoff_until - entry.last_attempt_at <= EDGE_BACKOFF_S
+        # Bounded against ``now`` too, for a clock that jumped back.
+        and read_at < entry.backoff_until <= now + EDGE_BACKOFF_S
+        and room is not None
+        and room > ESCALATION_MARGIN_PCT
     )
 
 
@@ -877,6 +900,8 @@ class AutoSwitchEngine:
         # ``_idle_hold_slow`` is per-tick like ``_blocked_wait_long``.
         self._idle_hold_since: float | None = None
         self._idle_hold_slow = False
+        # When the latest usage collection began.
+        self._usage_read_at = 0.0
         # One-shot typo guard for ``autoswitch.model``: resolved (and possibly
         # warned) on the first tick where every relevant account has readable
         # usage — adaptive polling legitimately leaves gaps before that.
@@ -1629,14 +1654,28 @@ class AutoSwitchEngine:
             # store still trusts is acted on below, at once.
             self._idle_hold_since = None
             self._unhealthy_ticks += 1
+            now = self.clock()
+            waiting = None
             if self._unhealthy_ticks < settings.unhealthy_ticks:
+                waiting = (
+                    f"{self._unhealthy_ticks}/{settings.unhealthy_ticks} "
+                    "before moving to an account with a recent reading"
+                )
+            elif _awaiting_first_retry(
+                active_entry,
+                self._room(usage.get(current), settings, thresholds[current]),
+                self._usage_read_at,
+                now,
+            ):
+                left = max(0.0, active_entry.backoff_until - now)
+                due = f"{round(left)}s" if left < 60 else f"{round(left / 60)}m"
+                waiting = f"usage can be asked again in {due}"
+            if waiting is not None:
                 self._emit(
                     NoSwitchEvent(
                         reason="active-usage-stale",
                         detail=(
-                            f"{_blind_detail(active_binding, active_entry)}; "
-                            f"{self._unhealthy_ticks}/{settings.unhealthy_ticks} "
-                            "before moving to an account with a recent reading"
+                            f"{_blind_detail(active_binding, active_entry)}; {waiting}"
                         ),
                     )
                 )
@@ -3040,7 +3079,7 @@ class AutoSwitchEngine:
         Returns ``(entries, usage, headroom)`` where ``usage`` carries
         decision values and ``headroom`` the derived headroom per account.
         """
-        now = self.clock()
+        now = self._usage_read_at = self.clock()
         # Quarantined accounts can never be switch targets, so spending a
         # baseline poll (or an escalation fetch) on one is wasted.
         candidates = [
