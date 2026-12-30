@@ -1104,6 +1104,29 @@ class TestAdaptiveScheduler:
         self._tick(h, counts, usage)
         assert counts == {"1": 2, "2": 1, "3": 1}
 
+    def test_a_refused_held_active_account_is_read_in_the_next_tick(
+        self, temp_home, monkeypatch
+    ):
+        # No peer: an escalation, which reads the active account too, has
+        # nothing to run for, so only the tick's own plan can name it.
+        h = self._harness(temp_home, monkeypatch, accounts=1)
+        usage = {"1": _usage(10)}
+        counts: dict[str, int] = {}
+        self._tick(h, counts, usage)
+        h.clock.advance(60)  # not due again for two more minutes
+        refused = {
+            **_usage(10),
+            "rejected": {
+                "retry_after_s": None,
+                "resets_at": _iso_at(h.clock.now + 1800),
+            },
+        }
+        h.switcher._usage_store.adopt(
+            {"1": (refused, 0.0)}, {"1": ("a@example.com", "")}, hold_s=600.0
+        )
+        self._tick(h, counts, usage)
+        assert counts["1"] == 2
+
     def test_near_threshold_escalates_to_full_refresh(self, temp_home, monkeypatch):
         # threshold 90, margin 15 → active at 80% is within the escalation band.
         h = self._harness(temp_home, monkeypatch)

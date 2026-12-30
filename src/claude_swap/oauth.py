@@ -787,6 +787,29 @@ def fresh_reset_strings(window: dict) -> tuple[str, str] | None:
     return None
 
 
+def unexplained_refusal(
+    usage: dict | None, now: float | None = None
+) -> dict | None:
+    """The reading's ``rejected`` entry while the refusal runs and no window
+    says why, else None.
+
+    A window at 100% whose reset lies ahead, or is unknown, explains the
+    refusal by itself."""
+    rejected = usage.get("rejected") if isinstance(usage, dict) else None
+    if not isinstance(rejected, dict) or window_reset_passed(rejected, now):
+        return None
+    windows = (usage.get("five_hour"), usage.get("seven_day"))
+    for window in (*windows, *(usage.get("scoped") or [])):
+        if (
+            isinstance(window, dict)
+            and isinstance(window.get("pct"), (int, float))
+            and window["pct"] >= 100
+            and not window_reset_passed(window, now)
+        ):
+            return None
+    return rejected
+
+
 def window_reset_passed(window: dict | None, now: float | None = None) -> bool:
     """Whether a usage window's recorded reset has come.
 

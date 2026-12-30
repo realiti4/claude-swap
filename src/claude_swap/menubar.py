@@ -357,10 +357,10 @@ def usage_summary(
     if now is None:
         now = time.time()
     parts: list[str] = []
-    rejected = usage.get("rejected")
-    if isinstance(rejected, dict):
-        # A refused setup-token probe leads the row: the account is at its
-        # limit until the refusal ends, however low the windows below read.
+    rejected = oauth.unexplained_refusal(usage, now)
+    if rejected is not None:
+        # A refusal no window explains leads the row: the account is at its
+        # limit until it ends, however low the windows below read.
         seg = "rejected (!)"
         countdown = _live_countdown(rejected, now)
         if countdown:
@@ -493,7 +493,7 @@ def format_title(
     segments: list[str] = []
     if settings.show_account_name:
         segments.append(alias if alias else _local_part(active_email))
-    if isinstance(active_usage, dict) and isinstance(active_usage.get("rejected"), dict):
+    if oauth.unexplained_refusal(active_usage, now) is not None:
         segments.append("rejected (!)")
     windows = active_usage if isinstance(active_usage, dict) else {}
     for key, shown_in in (("five_hour", ("5h", "both")), ("seven_day", ("7d", "both"))):
