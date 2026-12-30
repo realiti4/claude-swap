@@ -1178,6 +1178,39 @@ class TestDashboard:
         assert "rejected (!)" in card and "rejected (!)" in with_room
         assert "100%" in full and "rejected" not in full
 
+    @pytest.mark.parametrize(
+        "pct5, pct7, scoped, told",
+        [
+            (25.0, 99.0, None, "7d  99% used · rejected (!)"),
+            (25.0, 100.0, None, "7d 100% used"),
+            # Not watched, so the row does not name it and the word stays.
+            (25.0, 30.0, [("Fable", 100.0)], "7d  30% used · rejected (!)"),
+            (None, None, None, "rejected (!)"),
+        ],
+    )
+    async def test_a_refused_next_best_row_names_no_figure_of_the_refusal(
+        self, tmp_path, fake_engine, pct5, pct7, scoped, told
+    ):
+        made = make_entry(pct5, pct7, scoped=scoped)
+        made.last_good["rejected"] = {"retry_after_s": None, "resets_at": _iso_in(1800)}
+        with_room = make_account(3, entry=make_entry(80.0, 10.0))
+        fake = FakeSwitcher(
+            [make_account(1, active=True), make_account(2, entry=made), with_room],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            await pilot.press("g")
+            await settle(pilot)
+            from textual.widgets import Static
+
+            plain = app.screen.query_one("#candidates", Static).render().plain
+        rows = plain.splitlines()[1:]
+        # Ranked at its limit, whatever the row names.
+        assert rows[0].endswith("user3@example.com  5h  80% used")
+        assert rows[1].endswith(f"user2@example.com  {told}")
+
     async def test_menu_is_default_navigation_and_nests(self, tmp_path):
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
         app = make_app(fake)
