@@ -1152,6 +1152,32 @@ class TestDashboard:
             assert "$$ 95%" in mini_part
             assert "usage unknown" not in mini_part
 
+    async def test_a_refusal_is_worded_unless_a_full_window_says_why(self, tmp_path):
+        def entry(pct7, ends_in=1800):
+            made = make_entry(25.0, pct7)
+            ends = _iso_in(ends_in)
+            made.last_good["rejected"] = {"retry_after_s": None, "resets_at": ends}
+            return made
+
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True, entry=entry(10.0)),
+                make_account(2, entry=entry(10.0, ends_in=-60)),
+                make_account(3, entry=entry(100.0)),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            from claude_swap.tui.widgets import AccountsPanel
+
+            panel = app.screen.query_one(AccountsPanel).render().plain
+        card, others = panel.split("user2@example.com")
+        with_room, full = others.split("user3@example.com")
+        assert "rejected (!)" in card and "rejected (!)" in with_room
+        assert "100%" in full and "rejected" not in full
+
     async def test_menu_is_default_navigation_and_nests(self, tmp_path):
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
         app = make_app(fake)

@@ -618,18 +618,13 @@ def _refusal_runs(usage: object, now: float) -> bool:
 
 
 def _keep_refusal(usage: dict | None, stored: object, now: float) -> dict | None:
-    """A fetched ``usage`` with the ``stored`` reading's ``rejected`` entry,
-    where the refusal still runs and no window of the new reading says why. A
-    header probe's reading is left alone: that request was itself served."""
-    if (
-        not isinstance(usage, dict)
-        or not isinstance(stored, dict)
-        or "rejected" in usage
-        or usage.get("source") == oauth.USAGE_SOURCE_HEADERS
-    ):
+    """A fetched ``usage`` with the ``stored`` reading's ``rejected`` entry
+    while that refusal runs and the new reading reports none of its own. The
+    check ends no running refusal, whatever it reads: room, a full window the
+    engine may not count, a served one-token probe, or nothing."""
+    if not _refusal_runs(stored, now) or (usage and "rejected" in usage):
         return usage
-    kept = {**usage, "rejected": stored.get("rejected")}
-    return kept if oauth.unexplained_refusal(kept, now) is not None else usage
+    return {**(usage or {}), "rejected": stored["rejected"]}
 
 
 def _failure_backoff_s(
@@ -1210,9 +1205,12 @@ class UsageStore:
         Returns the accepted slots.
 
         While a row has a refusal to check (``refusedAt``), a success keeps
-        the running ``rejected`` entry unless its reading explains it (see
-        :func:`_keep_refusal`), and answers the refusal only if its fetch
-        began after it arrived. A failure leaves it to the next fetch.
+        the running ``rejected`` entry (see :func:`_keep_refusal`). It is the
+        check only if its fetch began after the refusal arrived, and then
+        ``refusalChecked`` marks the streak as asked about, until an ordinary
+        success replaces the reading. A sentinel of such a fetch read nothing:
+        the hold counts again and a later refusal may ask once more. A failure
+        leaves the check to the next fetch.
         """
         if not outcomes:
             return set()
@@ -1224,7 +1222,13 @@ class UsageStore:
             rec = outcomes[num]
             row["claimId"] = None
             row["claimUntil"] = 0.0
+            began = _num_or_none(row.get("lastAttemptAt"))  # reserve()'s stamp
+            refused_at = _num_or_none(row.get("refusedAt"))
+            # Whether this fetch began late enough to be a refusal's check.
+            is_check = None not in (began, refused_at) and began >= refused_at
             if rec.sentinel is not None:
+                if is_check:
+                    del row["refusedAt"]
                 if rec.rejected_fp is not None:
                     row["rejectedFingerprint"] = rec.rejected_fp
                 # The cap is on requests. A fenced outcome that sent none
@@ -1236,15 +1240,16 @@ class UsageStore:
                         if t != row.get("lastAttemptAt")
                     ]
                 return
-            began = _num_or_none(row.get("lastAttemptAt"))  # reserve()'s stamp
             row["lastAttemptAt"] = now
             if rec.error is None:
                 usage = rec.usage
-                refused_at = _num_or_none(row.get("refusedAt"))
-                if refused_at is not None:
+                if refused_at is None:
+                    row.pop("refusalChecked", None)
+                else:
                     usage = _keep_refusal(usage, row.get("lastGood"), now)
-                    if began is not None and began >= refused_at:
+                    if is_check:
                         del row["refusedAt"]
+                        row["refusalChecked"] = True
                 row["lastGood"] = usage
                 row["fetchedAt"] = now
                 # Replace the old, possibly due plan in the outcome transaction
@@ -1354,11 +1359,12 @@ class UsageStore:
         one, so ``hold_s`` 0 lifts it; ``None`` leaves it as it is. Returns
         the slots whose ``lastGood`` was replaced.
 
-        A refusal can have several reasons, so it proves no figure: an
-        adopted one that no window explains (:func:`oauth.unexplained_refusal`)
-        stamps ``refusedAt``, and the slot is fetched once more in spite of a
-        hold. Refusals adopted while the stored one runs are of the same
-        streak, and an adopted reading without one removes the stamp.
+        A refusal can have several reasons, so it proves no figure: a running
+        one that no window explains (:func:`oauth.unexplained_refusal`) stamps
+        ``refusedAt``, and the slot is fetched once more in spite of a hold.
+        While the stored refusal runs, one already stamped or checked is the
+        same streak and asks nothing again. An adopted reading without a
+        refusal, or with a window that explains it, ends the matter.
         """
         if not readings:
             return set()
@@ -1370,13 +1376,18 @@ class UsageStore:
             fetched_at = now - max(0.0, age_s)
             stored = _num_or_none(row.get("fetchedAt"))
             if stored is None or fetched_at > stored:
-                if "rejected" not in usage:
-                    row.pop("refusedAt", None)
-                elif (
-                    oauth.unexplained_refusal(usage, now) is not None
-                    and not _refusal_runs(row.get("lastGood"), now)
+                if (
+                    oauth.unexplained_refusal(usage, now) is None
+                    or not _refusal_runs(usage, now)
                 ):
+                    row.pop("refusedAt", None)
+                    row.pop("refusalChecked", None)
+                elif not _refusal_runs(row.get("lastGood"), now) or not (
+                    "refusedAt" in row or "refusalChecked" in row
+                ):
+                    # Never moved forward: a fetch under way would stop counting.
                     row["refusedAt"] = now
+                    row.pop("refusalChecked", None)
                 row["lastGood"] = usage
                 row["fetchedAt"] = fetched_at
                 stored = fetched_at
