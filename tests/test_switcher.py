@@ -4916,6 +4916,43 @@ class TestActiveAccountRefresh:
             "1", "test@example.com"
         ) == self._EXPIRED
 
+    def test_an_engine_tick_follows_a_rotated_login_over_a_candidate_style_plan(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """An active slot can still carry a candidate's slower plan. The tick
+        that overrides it names the slot in a pass that is not scheduled."""
+        from claude_swap.autoswitch import AutoSwitchEngine
+        from claude_swap.settings import AutoSwitchSettings
+
+        switcher = self._switcher(sample_sequence_data)
+        switcher._write_account_credentials("1", "test@example.com", self._EXPIRED)
+        (temp_home / ".claude" / ".credentials.json").write_text(self._REFRESHED)
+        store = switcher._usage_store
+        identities = {"1": ("test@example.com", "")}
+        usage = {"five_hour": {"pct": 3}}
+        store.clock = lambda: time.time() - 400
+        claims = store.reserve(["1"], identities, respect_plans=False)
+        store.record(
+            {"1": FetchRecord(usage=usage)}, identities, claims,
+            {"1": (store.clock() + 600, 600.0)},
+        )
+        store.clock = time.time
+        store.adopt({"1": (usage, 1000)}, identities, hold_s=3600)
+        engine = AutoSwitchEngine(switcher, AutoSwitchSettings(), lambda event: None)
+
+        with patch("claude_swap.oauth.fetch_oauth_profile",
+                   return_value=self._PROFILE_SELF) as mock_probe, \
+             patch("claude_swap.oauth.try_refresh_oauth_credentials") as mock_refresh, \
+             patch("claude_swap.oauth.try_fetch_usage_for_account") as mock_fetch:
+            engine.tick()
+
+        assert switcher._read_account_credentials(
+            "1", "test@example.com"
+        ) == self._REFRESHED
+        assert mock_probe.call_count == 1
+        mock_fetch.assert_not_called()
+        mock_refresh.assert_not_called()
+
     def test_fresh_fetch_same_lineage_skips_the_resync(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
     ):

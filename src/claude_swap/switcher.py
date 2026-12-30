@@ -8026,10 +8026,10 @@ class ClaudeAccountSwitcher:
                 continue
             if num in claims:
                 continue  # the fetch path will handle (or sentinel) it now
-            # Only the auto engine's scheduled pass does this. A quarantined
-            # slot's new login is left to its paced attempt
-            # (_save_active_login).
-            if scheduled and num not in relogged and (
+            # Only the auto engine does this: its passes are scheduled or name
+            # slots to fetch. A quarantined slot's new login is left to its
+            # paced attempt (_save_active_login).
+            if (scheduled or fetch) and num not in relogged and (
                 entries[num].held(now) or entries[num].in_backoff(now)
             ):
                 self._resync_put_off_login(info)
