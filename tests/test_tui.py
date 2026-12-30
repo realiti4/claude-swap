@@ -19,13 +19,19 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+from rich.cells import cell_len
 
 from claude_swap import pin
 from claude_swap.autoswitch import ConfigWarningEvent, NoSwitchEvent, SwitchEvent
-from claude_swap.json_output import USAGE_API_KEY, USAGE_TOKEN_EXPIRED
+from claude_swap.json_output import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED, USAGE_TOKEN_EXPIRED
 from claude_swap.models import AccountPolicy, AccountSnapshot, AccountsSnapshot
+from claude_swap.poll_policy import NO_PLAN_ERROR
+from claude_swap.settings import set_setting
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.tui import data as tui_data
+from claude_swap.tui.autoview import _full_candidates
+from claude_swap.tui.theme import Palette
+from claude_swap.tui.widgets import _full_marks, full_minis
 from claude_swap.usage_store import UsageEntry
 from tests.test_switcher import _TWO_ORGS, _managing
 
@@ -2874,3 +2880,247 @@ async def test_only_the_pinned_organization_is_marked(temp_home, monkeypatch, li
 
     marked = [line for line in panel.splitlines() if "○ cloud" in line]
     assert len(marked) == 1 and "[org-a]" in marked[0], panel
+
+
+# -- the short and full forms of the one-line account rows (``ui.rows``) -------
+
+
+def _window(pct: float, minutes: int) -> dict:  # 30s to spare when drawn
+    return {"pct": pct, "resets_at": _iso_in(minutes * 60 + 30)}
+
+
+def _entry(**last_good) -> UsageEntry:
+    return UsageEntry(last_good=last_good, fetched_at=time.time() - 5, age_s=5.0)
+
+
+def _row_accounts(scoped: bool = True) -> list[AccountSnapshot]:
+    """Nine made-up accounts, the first active; ``scoped``: per-model windows."""
+    def used(pct5, left5, pct7, left7, fable) -> UsageEntry:  # percent, minutes
+        models = [{"name": "Fable", **_window(fable, left7)}] if scoped else []
+        return _entry(five_hour=_window(pct5, left5), seven_day=_window(pct7, left7), scoped=models)
+
+    rows = {
+        "kim@example.com.au": used(12, 200, 41, 3180, 8),
+        "dev@example.com": used(4, 250, 20, 7320, 0),
+        "firstname.lastname@mail.example.com": used(33, 105, 96, 2520, 2),
+        "operations@example.com": used(0, 295, 88, 4380, 100),
+        "research.group@example.org": used(61, 40, 9, 9000, 13),
+        "billing@example.com": used(100, 124, 57, 50, 21),
+        "spending-only@example.com": _entry(spend={"used": 19, "limit": 20, "pct": 95}),
+        "api-key-account@example.com": UsageEntry(sentinel=USAGE_API_KEY),
+        "long.name.of.a.team@example.net": UsageEntry(),
+    }
+    accounts = [make_account(n, active=n == 1, email=email, entry=usage)
+                for n, (email, usage) in enumerate(rows.items(), 1)]
+    accounts[4] = dataclasses.replace(accounts[4], login_expires_at=time.time() + (132 * 60 + 10) * 60)  # 5d 12h
+    return accounts
+
+
+def _mark_accounts() -> list[AccountSnapshot]:
+    """Accounts that between them carry every mark and note of a full row."""
+    def used(five, seven, **scoped) -> UsageEntry:
+        models = [{"name": name, **_window(pct, 3180)} for name, pct in scoped.items()]
+        return _entry(five_hour=_window(five, 200), seven_day=_window(seven, 3180), scoped=models)
+
+    ended = _window(100, -60)
+    rows = [
+        ("kim@example.com", used(1, 1)),
+        ("dev@example.com", used(12, 41, Sonnet=8, Fable=7)),
+        ("dev@example.com", _entry(**used(4, 20, Fable=100).last_good, rejected=_window(100, 200))),
+        ("billing@example.com", UsageEntry(sentinel=USAGE_RELOGIN_REQUIRED)),
+        ("research@example.org", dataclasses.replace(used(33, 50), last_error=NO_PLAN_ERROR)),
+        ("token@example.com", _entry(rejected=_window(100, 200))),
+        ("idle@example.com", _entry(five_hour=ended, seven_day=_window(9, 3180),
+                                    scoped=[{"name": "Sonnet", **ended}, {"name": "Fable", **ended}])),
+        ("token@example.org", _entry(five_hour=_window(3, 200), seven_day=_window(40, 3180),
+                                     scoped=[{"name": "Fable", **ended}], rejected=_window(100, 200))),
+        ("token@example.net", _entry(seven_day=_window(100, 3180), rejected=_window(100, 200))),
+    ]
+    accounts = [make_account(n, active=n == 1, email=email, entry=usage)
+                for n, (email, usage) in enumerate(rows, 1)]
+    accounts[1] = dataclasses.replace(
+        accounts[1], alias="work", org_name="Acme", policy=AccountPolicy(threshold=75.0),
+        subscription_plan={"plan": {"organizationType": "claude_team"}, "fetchedAt": time.time()},
+    )
+    accounts[2] = dataclasses.replace(accounts[2], cloud_pinned=True, disabled=True)
+    accounts[7] = dataclasses.replace(accounts[7], policy=AccountPolicy(threshold=75.0))  # a mark beside "refused"
+    return accounts
+
+
+def _rows_app(tmp_path, rows: str = "short", scoped: bool = True, accounts=None, **autoswitch):
+    (tmp_path / "settings.json").write_text(json.dumps({"ui": {"rows": rows}, "autoswitch": autoswitch}))
+    return make_app(FakeSwitcher(accounts or _row_accounts(scoped), tmp_path))
+
+
+def _listed(app) -> tuple[list[str], int, int]:
+    """The shown screen's list: ``(rows, its box's screen lines, its width)``."""
+    if box := app.screen.query("#candidates"):
+        rows = box.first().render().plain.split("\n")[1:]
+    else:
+        box = app.screen.query("#accounts-panel")
+        rows = box.first().render().plain.split("\n\n", 1)[1].split("\n")
+    return rows, box.first().size.height, box.first().size.width
+
+
+async def _both_lists(app, width: int) -> list[tuple[list[str], int, int]]:
+    async with app.run_test(size=(width, 60)) as pilot:
+        await settle(pilot)
+        dashboard = _listed(app)
+        await pilot.press("g")
+        await settle(pilot)
+        return [dashboard, _listed(app)]
+
+
+@pytest.mark.asyncio
+class TestRowForms:
+    @pytest.mark.parametrize("width", [80, 120])
+    async def test_the_short_rows_are_the_default(self, tmp_path, fake_engine, width):
+        dashboard, next_best = await _both_lists(make_app(FakeSwitcher(_row_accounts(), tmp_path)), width)
+        assert dashboard[0] == [
+            " 2  dev@example.com   5h 4% · 7d 20%",
+            " 3  firstname.lastname@mail.example.com   5h 33% · 7d 96% (ahead)",
+            " 4  operations@example.com   5h 0% · 7d 88% (ahead) · Fable (!)",
+            " 5  research.group@example.org   5h 61% · 7d 9% · re-login in 5d 12h",
+            " 6  billing@example.com   5h 100% (resets 2h 4m) · 7d 57%",
+            " 7  spending-only@example.com   $$ 95%",
+            " 8  api-key-account@example.com   API key (no quota)",
+            " 9  long.name.of.a.team@example.net   usage unknown",
+        ]
+        assert next_best[0] == [
+            "   2  dev@example.com  7d  20% used",
+            "   5  research.group@example.org  5h  61% used  re-login in 5d 12h",
+            "   4  operations@example.com  7d  88% used",
+            "   3  firstname.lastname@mail.example.com  7d  96% used",
+            "   6  billing@example.com  5h 100% used",
+            "   8  api-key-account@example.com  API key (no quota)",
+            "   7  spending-only@example.com  $$ 95%",
+            "   9  long.name.of.a.team@example.net  usage unknown",
+        ]
+
+    @pytest.mark.parametrize("scoped", [True, False])
+    async def test_full_rows_do_not_wrap_at_80(self, tmp_path, fake_engine, scoped):
+        short = await _both_lists(_rows_app(tmp_path, "short", scoped), 80)
+        full = await _both_lists(_rows_app(tmp_path, "full", scoped), 80)
+        for (rows, height, box), (short_rows, short_height, _) in zip(full, short):
+            assert all(cell_len(row) <= box for row in rows), rows
+            assert height == short_height
+            # With a full third window neither list has room: both draw the short rows.
+            assert rows == short_rows if scoped else "7d(⟳" in rows[0]
+
+    async def test_full_rows_at_120(self, tmp_path, fake_engine):
+        app = _rows_app(tmp_path, "full", model="Fable", weeklyThreshold=97)
+        dashboard, next_best = await _both_lists(app, 120)
+        assert dashboard[0] == [
+            " 2  dev@example.com             5h(⟳4h10m):  4%  7d(⟳5d02h): 20%  Fable(⟳5d02h):  0%",
+            " 3  firstname.lastname@mail.e…  5h(⟳1h45m): 33%  7d(⟳1d18h): 96%  Fable(⟳1d18h):  2%      (ahead)",
+            " 4  operations@example.com      5h(⟳4h55m):  0%  7d(⟳3d01h): 88%  Fable(⟳3d01h):100% (!)  (ahead)",
+            " 5  research.group@example.org  5h(⟳0h40m): 61%  7d(⟳6d06h):  9%  Fable(⟳6d06h): 13%              · re-login in 5d",
+            " 6  billing@example.com         5h(⟳2h04m):100%  7d(⟳0h50m): 57%  Fable(⟳0h50m): 21%",
+            " 7  spending-only@example.com   $$ 95% · $19.00 / $20.00",
+            " 8  api-key-account@example.c…  API key (no quota)",
+            " 9  long.name.of.a.team@examp…  usage unknown",
+        ]
+        assert next_best[0] == [
+            "   2  dev@example.com         5h(⟳4h10m):  4% · 7d(⟳5d02h): 20% · Fable(⟳5d02h):  0%      (line 97%)",
+            "   5  research.group@exampl…  5h(⟳0h40m): 61% · 7d(⟳6d06h):  9% · Fable(⟳6d06h): 13%      (line 90%)  re-login in 5d",
+            "   3  firstname.lastname@ma…  5h(⟳1h45m): 33% · 7d(⟳1d18h): 96% · Fable(⟳1d18h):  2%      (line 97%)",
+            "   4  operations@example.com  5h(⟳4h55m):  0% · 7d(⟳3d01h): 88% · Fable(⟳3d01h):100% (!)  (line 97%)",
+            "   6  billing@example.com     5h(⟳2h04m):100% · 7d(⟳0h50m): 57% · Fable(⟳0h50m): 21%      (line 90%)",
+            "   8  api-key-account@examp…  API key (no quota)",
+            "   7  spending-only@example…  $$ 95% · $19.00 / $20.00",
+            "   9  long.name.of.a.team@e…  usage unknown",
+        ]
+
+    async def test_full_rows_carry_every_mark_and_note(self, tmp_path, fake_engine):
+        accounts = _mark_accounts()
+        app = _rows_app(tmp_path, "full", accounts=accounts, model="sonnet")
+        dashboard, next_best = await _both_lists(app, 170)
+        assert dashboard[0] == [
+            " 2  work (dev@example.com)  [Acme]      5h(⟳3h20m): 12%  7d(⟳2d05h): 41%  Sonnet(⟳2d05h):  8%                          th 75% · Team",
+            " 3  dev@example.com         [personal]  5h(⟳3h20m):  4%  7d(⟳2d05h): 20%                       Fable(⟳2d05h):100% (!)  ○ cloud (disabled)",
+            " 4  billing@example.com                 re-login needed \u2014 refresh token dead; run: cswap login 4",
+            " 5  research@example.org                5h(⟳3h20m): 33%  7d(⟳2d05h): 50%",
+            " 6  token@example.com                   usage unknown                                                                  refused",
+            " 7  idle@example.com                    5h    ?          7d(⟳2d05h):  9%  Sonnet    ?",
+            " 8  token@example.org                   5h(⟳3h20m):  3%  7d(⟳2d05h): 40%                                               refused th 75%",
+            " 9  token@example.net                                    7d(⟳2d05h):100%",
+        ]
+        assert next_best[0] == [
+            "   2  dev@example.com       5h(⟳3h20m): 12% · 7d(⟳2d05h): 41% · Sonnet(⟳2d05h):  8%                           (line 75%)",
+            "   5  research@example.org  5h(⟳3h20m): 33% · 7d(⟳2d05h): 50%",
+            "   3  dev@example.com       5h(⟳3h20m):  4% · 7d(⟳2d05h): 20%                       · Fable(⟳2d05h):100% (!)",
+            "   6  token@example.com     usage unknown                                                                     refused",
+            "   7  idle@example.com      5h    ?         · 7d(⟳2d05h):  9% · Sonnet    ?",
+            "   8  token@example.org     5h(⟳3h20m):  3% · 7d(⟳2d05h): 40%                                                 refused (line 75%)",
+            "   9  token@example.net                       7d(⟳2d05h):100%",
+            "   4  billing@example.com   re-login needed \u2014 refresh token dead; run: cswap login 4",
+        ]
+        # The login command is whole above, and no other row moves for it.
+        app = _rows_app(tmp_path, "full", accounts=[a for a in accounts if a.number != "4"], model="sonnet")
+        for listed, without in zip((dashboard, next_best), await _both_lists(app, 170)):
+            assert without[0] == [row for row in listed[0] if not row.lstrip().startswith("4 ")]
+        few = [accounts[0], accounts[3], accounts[4]]  # the 5h and 7d columns alone
+        rows = (await _both_lists(_rows_app(tmp_path, "full", accounts=few), 120))[0][0]
+        assert rows[0].endswith("refresh token dead; run: cswap login 4")
+        assert {s.style for s in _full_marks(accounts[2], False, Palette.DARK).spans} == {Palette.DARK.muted}
+        two, now = [accounts[3], accounts[7]], time.time()  # 4's note is muted in "Next best" alone, 8's mark in both
+        drawn = [*full_minis(two, now, 170, palette=Palette.DARK, tag_shown=bool, models=()), *_full_candidates(two, {}, (), now, 170, Palette.DARK)]
+        styles = [{s.style for s in row.spans if word in row.plain[s.start:s.end]} for row, word in zip(drawn, ("re-login", "refused") * 2)]
+        assert styles == [{Palette.DARK.sev_warn}, *[{Palette.DARK.muted}] * 3]
+
+    async def test_ctrl_s_changes_both_lists_and_keeps_the_choice(self, tmp_path, fake_engine, monkeypatch):
+        def full() -> bool:
+            return "5h(⟳4h10m):" in _listed(app)[0][0]
+        def named() -> bool:  # the key, in the footer
+            return any(k.description == "Details" for k in app.screen.query("FooterKey"))
+        async def press(*keys) -> None:
+            for key in keys:
+                await pilot.press(key)
+                await settle(pilot)
+        def refuse(*_):
+            raise OSError("read-only")
+
+        settings = tmp_path / "settings.json"
+        app = _rows_app(tmp_path)
+        async with app.run_test(size=(120, 60)) as pilot:
+            await settle(pilot)
+            for opens in ("s", "w"):  # Switch, Watch: no rows, so no key
+                await press(opens)
+                assert not named()
+                await press("ctrl+s", "escape")
+                assert named() and app.rows_form == "short"
+            await press("ctrl+s")
+            assert full() and json.loads(settings.read_text())["ui"]["rows"] == "full"
+            assert "Account rows: full, where they fit" in [n.message for n in app._notifications]
+            assert "Fable(⟳5d02h)" not in _listed(app)[0][0]
+            set_setting(tmp_path, "autoswitch.model", "Fable")  # the auto view reads it
+            await press("g")
+            assert full() and named()
+            await press("escape")
+            assert "Fable(⟳5d02h)" in _listed(app)[0][0]
+        app = make_app(FakeSwitcher(_row_accounts(), tmp_path))
+        async with app.run_test(size=(120, 60)) as pilot:
+            await settle(pilot)
+            assert full()
+            await press("g", "ctrl+s")
+            assert not full()
+            assert json.loads(settings.read_text())["ui"]["rows"] == "short"
+            await press("escape")
+            assert not full()
+            monkeypatch.setattr("claude_swap.tui.app.set_setting", refuse)
+            await press("ctrl+s")
+            assert full() and app.is_running
+            assert "warning" in [n.severity for n in app._notifications]
+
+    async def test_a_narrowed_auto_view_redraws_its_rows(self, tmp_path, fake_engine, monkeypatch):
+        monkeypatch.setattr("claude_swap.tui.app.CswapApp.POLL_INTERVAL_S", 3600)
+        app = _rows_app(tmp_path, "full", scoped=False)
+        async with app.run_test(size=(120, 60)) as pilot:
+            await settle(pilot)
+            await pilot.press("g")
+            await settle(pilot)
+            await pilot.resize_terminal(80, 60)
+            await settle(pilot)
+            rows, height, box = _listed(app)
+        assert box == 76 and all(cell_len(row) <= box for row in rows), rows
+        assert height == len(rows) + 1  # the heading

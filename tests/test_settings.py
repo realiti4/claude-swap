@@ -191,6 +191,13 @@ class TestUiSettings:
         with pytest.raises(ConfigError, match="dark, light"):
             set_setting(tmp_path, "ui.theme", "purple")
 
+    def test_rows_is_short_unless_set_full(self, tmp_path: Path):
+        assert load_ui_settings(tmp_path).rows == "short"
+        set_setting(tmp_path, "ui.rows", "full")
+        assert load_ui_settings(tmp_path).rows == "full"
+        settings_path(tmp_path).write_text(json.dumps({"ui": {"rows": "wide"}}))
+        assert load_ui_settings(tmp_path).rows == "short"
+
     def test_org_tag_defaults_auto_round_trips_and_ignores_bad_values(
         self, tmp_path: Path
     ):

@@ -15,6 +15,7 @@ snapshot poller runs store-only: the engine is the only fetcher.
 
 from __future__ import annotations
 
+import time
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -39,7 +40,11 @@ from claude_swap.tui.modals import ConfirmModal
 from claude_swap.tui.theme import Palette
 from claude_swap.tui.widgets import (
     AccountsPanel,
+    FullRow,
+    _full_usage,
     fit_login,
+    full_bodies,
+    full_rows,
     login_segment,
     spend_mini,
 )
@@ -67,6 +72,21 @@ def event_text(event: AutoSwitchEvent, *, palette: Palette = Palette.DARK) -> Te
     text.append(f"{data.clock_stamp()}  ", style=palette.muted)
     text.append(event.human(), style=style)
     return text
+
+
+def _full_candidates(
+    accs: list[AccountSnapshot], marks: dict[str, Text], models: tuple[str, ...],
+    now: float, width: int, palette: Palette,
+) -> list[Text] | None:
+    """The full "Next best" rows, None where ``width`` has no room for them."""
+    usage = [_full_usage(acc, now, palette, models) for acc in accs]
+    bodies = full_bodies([entry[:2] for entry in usage], Text(" · ", style=palette.muted))
+    rows = [FullRow(acc, Text(acc.number, style=palette.foreground),
+                    Text(acc.email, style=palette.foreground),
+                    body if note is None else Text(note.plain, style=palette.muted),  # muted, as when short
+                    Text(" ").join(filter(None, (mark, marks.get(acc.number)))), free=note is not None)
+            for acc, body, (_chips, note, _ahead, mark) in zip(accs, bodies, usage)]
+    return full_rows(rows, width, now=now, palette=palette, login_sep=Text("  "), indent="  ")
 
 
 class AutoScreen(Screen):
@@ -119,10 +139,12 @@ class AutoScreen(Screen):
         # The weekly line is not session-adjustable, so this is only the same
         # sync-to-the-file correction; nothing to restore on unmount.
         self.app.weekly_threshold_pct = self._settings.weekly_threshold
+        self.app.watched_models = parse_model_names(self._settings.model)
         self._update_summary()
         self.watch(self.app, "snapshot", self._on_snapshot)
         self.watch(self.app, "refresh_status", self._on_refresh_status)
         self.watch(self.app, "theme", self._on_theme_change)
+        self.watch(self.app, "rows_form", lambda _form: self._on_snapshot(self.app.snapshot), init=False)
         # LIVE only for `cswap tui --auto`: the flag is the consent, for that
         # launch alone. No saved setting does this, since one confirmed "Go
         # live" would then make every later menu visit switch accounts unasked.
@@ -144,6 +166,13 @@ class AutoScreen(Screen):
         snap = self.app.snapshot
         if snap is not None:
             self._on_snapshot(snap)
+
+    def on_resize(self) -> None:
+        # The list is padded to the box's width, known once the layout is. The
+        # screen may have been left by then, its widgets gone with it.
+        self.call_after_refresh(
+            lambda: self.is_running and self._on_snapshot(self.app.snapshot)
+        )
 
     def _on_refresh_status(self, _status: str) -> None:
         self._update_summary()
@@ -354,6 +383,7 @@ class AutoScreen(Screen):
         ]
         ranked: list[tuple[float, str]] = []  # (sort key: -policy headroom, number)
         lines: dict[str, tuple[AccountSnapshot, Text, Text]] = {}  # (acc, name, the rest)
+        marks: dict[str, Text] = {}  # the line a row names, for the full form
         for acc in candidates:
             line = (
                 acc.policy.threshold if acc.policy.threshold is not None else threshold
@@ -389,9 +419,9 @@ class AutoScreen(Screen):
                     style=palette.severity(binding.pct),
                 )
                 if weekly is not None or acc.policy.threshold is not None:
-                    entry.append(
-                        f" (line {pct_label(binding.line)}%)", style=palette.muted
-                    )
+                    note = f"(line {pct_label(binding.line)}%)"
+                    entry.append(f" {note}", style=palette.muted)
+                    marks[acc.number] = Text(note, style=palette.muted)
                 ranked.append((-binding.line_headroom, acc.number))
             lines[acc.number] = (acc, head, entry)
 
@@ -403,6 +433,11 @@ class AutoScreen(Screen):
         order = [lines[number] for _pct, number in sorted(ranked)]
         # The box has no width before its first layout; its CSS padding is 2 a side.
         budget = self.query_one("#candidates", Static).size.width or self.app.size.width - 4
+        if self.app.rows_form == "full" and (full := _full_candidates(
+            [acc for acc, _head, _tail in order], marks,
+            models, time.time(), budget, palette,
+        )):
+            return Text("\n").join([text, *full])
         for row in fit_login(
             lambda login: [
                 Text.assemble(head, tail, Text(login_segment(acc, login), style=palette.muted))
