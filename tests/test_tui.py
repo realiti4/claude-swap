@@ -2765,6 +2765,11 @@ class TestAutoScreen:
     ):
         no_reset = make_entry(10.0, 100.0)
         del no_reset.last_good["seven_day"]["resets_at"]
+        # Spent on both windows: the dated 5h does not say when it returns.
+        half_dated = make_entry(100.0, 100.0)
+        del half_dated.last_good["seven_day"]["resets_at"]
+        # Its reset has passed, and it has not been read since.
+        passed = self._weekly(10.0, -1, 100.0)
         lines = await self._panel(
             tmp_path, "weekly-first",
             [
@@ -2778,11 +2783,13 @@ class TestAutoScreen:
                     make_account(5, entry=self._weekly(80.0, 4), disabled=True),
                     policy=AccountPolicy(threshold=50.0),
                 ),
+                make_account(6, entry=half_dated),
+                make_account(7, entry=passed),
             ],
         )
 
         assert [line.split()[1] for line in lines[2:]] == [
-            f"user{n}@example.com" for n in (5, 4, 2, 3)
+            f"user{n}@example.com" for n in (5, 7, 4, 2, 3, 6)
         ]
 
     @pytest.mark.parametrize(

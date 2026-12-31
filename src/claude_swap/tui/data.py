@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import contextlib
 import io
-import math
 import sys
 import time
 from dataclasses import dataclass, replace
@@ -205,14 +204,6 @@ def _engine_rules(**attributes: object) -> AutoSwitchEngine:
 def read_engine_state(backup_dir: Path) -> dict:
     """The engine's state file as the engine reads it."""
     return _engine_rules(state_path=backup_dir / STATE_FILENAME)._read_state()
-
-
-def recovery_order(usage: dict, models: tuple[str, ...], now: float) -> float:
-    """Sort key for a spent account: when the engine says it can serve again,
-    infinity when it cannot tell."""
-    rules = _engine_rules(_models=models, clock=lambda: now)
-    moment = rules._earliest_recovery({"": usage})
-    return moment.timestamp() if moment else math.inf
 
 
 STAYING = "active account below its line: staying"

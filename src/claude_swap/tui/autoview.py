@@ -15,6 +15,7 @@ snapshot poller runs store-only: the engine is the only fetcher.
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import replace
 from itertools import product
@@ -447,7 +448,11 @@ class AutoScreen(Screen):
                         f" (line {pct_label(binding.line)}%)", style=palette.muted
                     )
                 if oauth.account_headroom(acc.usage.last_good, models) <= 0:
-                    back = data.recovery_order(acc.usage.last_good, models, now)
+                    spent = oauth.account_availability(acc.usage.last_good, now, models)
+                    if spent.state == "usable":  # every reset has passed
+                        back = -math.inf
+                    else:
+                        back = spent.resets_ts or math.inf
                     ranked.append((1, back, acc.number))
                 else:
                     ranked.append((0, -binding.line_headroom, acc.number))
