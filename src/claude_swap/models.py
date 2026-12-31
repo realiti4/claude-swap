@@ -84,25 +84,42 @@ def normalize_account_threshold(value: object) -> float:
         ValueError: If the value is not numeric, is NaN or infinite, or falls
             outside the valid range. The message always names the range.
     """
-    range_text = (
-        f"must be between {ACCOUNT_THRESHOLD_MIN:g} and {ACCOUNT_THRESHOLD_MAX:g}"
+    return _normalize_pct(
+        value, "threshold", ACCOUNT_THRESHOLD_MIN, ACCOUNT_THRESHOLD_MAX
     )
+
+
+def _normalize_pct(value: object, name: str, lo: float, hi: float) -> float:
+    """The range check behind the per-account percentage validators."""
+    range_text = f"must be between {lo:g} and {hi:g}"
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-        raise ValueError(f"threshold {range_text}, got {value!r}")
+        raise ValueError(f"{name} {range_text}, got {value!r}")
     if isinstance(value, str):
         try:
             pct = float(value.strip())
         except ValueError:
-            raise ValueError(f"threshold {range_text}, got {value!r}") from None
+            raise ValueError(f"{name} {range_text}, got {value!r}") from None
     else:
         pct = float(value)
     # NaN fails every comparison and infinity passes the lower bound, so both
     # are rejected by name rather than left to the range test to catch by luck.
     if math.isnan(pct) or math.isinf(pct):
-        raise ValueError(f"threshold {range_text}, got {value!r}")
-    if not ACCOUNT_THRESHOLD_MIN <= pct <= ACCOUNT_THRESHOLD_MAX:
-        raise ValueError(f"threshold {range_text}, got {pct:g}")
+        raise ValueError(f"{name} {range_text}, got {value!r}")
+    if not lo <= pct <= hi:
+        raise ValueError(f"{name} {range_text}, got {pct:g}")
     return pct
+
+
+#: Per-account session cap bounds, in percent used. 100 is no cap.
+ACCOUNT_SESSION_CAP_MIN = 50.0
+ACCOUNT_SESSION_CAP_MAX = 100.0
+
+
+def normalize_account_session_cap(value: object) -> float:
+    """Validate a per-account session cap; raise ValueError if invalid."""
+    return _normalize_pct(
+        value, "session cap", ACCOUNT_SESSION_CAP_MIN, ACCOUNT_SESSION_CAP_MAX
+    )
 
 
 ACCOUNT_PRIORITY_MAX = 1000
@@ -140,12 +157,19 @@ class AccountPolicy:
         on one shared account no longer means taxing the whole fleet with a
         global line set to the strictest member's.
 
+    ``session_cap``
+        A ceiling on the five-hour window, in percent used.
+        Unlike ``threshold`` it is not a switch-away line: auto-switch neither
+        lands on an account at or past it nor stays there while another can
+        take over. ``None`` is no cap.
+
     Frozen because ``AccountSnapshot`` is frozen — a mutable member would
     silently break that guarantee for the whole row.
     """
 
     threshold: float | None = None
     priority: int = 0
+    session_cap: float | None = None
 
 
 class Platform(Enum):

@@ -393,6 +393,23 @@ def _bars(out: str, label: str) -> list[str]:
 
 
 class TestListAccounts:
+    @pytest.mark.parametrize("terminal", [True, False])
+    def test_session_cap_marks_only_the_configured_account(
+        self, seeded, capsys, monkeypatch, terminal
+    ):
+        printer._colors_enabled = False
+        seeded.set_account_session_cap("2", 80)
+        entries = {n: _measured_entry(_measured(80, 95)) for n in ("1", "2")}
+        capsys.readouterr()
+        out = _list_output(seeded, entries, monkeypatch, capsys, terminal=terminal)
+        assert out.count("5h cap") == 1
+        assert "at 5h cap 80%" in out
+        if terminal:
+            first, second = _bars(out, "5h")
+            assert first != second
+            assert second == bar_cells(80, len(second), threshold=80).plain
+            assert len(set(_bars(out, "7d"))) == 1
+
     def test_each_account_is_marked_at_its_own_threshold(
         self, seeded, capsys, monkeypatch
     ):
@@ -459,6 +476,14 @@ class TestStatus:
             line.startswith("  ├ 5h:") and BAR_FILLED in line
             for line in out.splitlines()
         )
+
+    def test_status_shows_session_cap_without_a_usage_reading(self, seeded, capsys):
+        seeded.set_account_session_cap("1", 80)
+        capsys.readouterr()
+        with patch.object(seeded, "_active_account_usage", return_value=(UsageEntry(), None)):
+            seeded.status()
+        out = capsys.readouterr().out
+        assert "5h cap 80%" in out and "at 5h cap" not in out
 
     def test_status_marks_the_accounts_own_threshold(
         self, seeded, capsys, monkeypatch

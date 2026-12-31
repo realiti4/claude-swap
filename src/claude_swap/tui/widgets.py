@@ -16,6 +16,7 @@ from textual.widgets import ListItem, Static
 
 from claude_swap import oauth, pace, subscription
 from claude_swap.json_output import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED
+from claude_swap.lines import session_cap_badge
 from claude_swap.models import AccountSnapshot
 from claude_swap.oauth import FIVE_HOUR_LABEL
 from claude_swap.printer import format_age
@@ -225,6 +226,8 @@ def _policy_badges(acc: AccountSnapshot, gap: str) -> list[str]:
         # ``:g`` so 75.0 reads as "75%" and 82.5 keeps its fraction — the store
         # accepts one decimal place and the row shows back exactly what was set.
         badges.append(f"{gap}th {acc.policy.threshold:g}%")
+    if cap := session_cap_badge(acc.policy.session_cap, acc.usage.decision_value()):
+        badges.append(f"{gap}{cap}")
     return badges
 
 
@@ -234,6 +237,7 @@ def account_card_text(
     *,
     threshold: float | None = None,
     weekly_threshold: float | None = None,
+    five_hour_threshold: float | None = None,
     now: float | None = None,
     palette: Palette = Palette.DARK,
     show_tag: bool = True,
@@ -310,7 +314,10 @@ def account_card_text(
         # spend row degrading doesn't cost the 5h/7d rows their clocks
         if suffix_full != suffix and row_overhead + len(suffix_full) <= width:
             suffix = suffix_full
-        row_line = switch_line(label, threshold, weekly_threshold)
+        line = threshold
+        if label == FIVE_HOUR_LABEL and acc.policy.session_cap is not None:
+            line = five_hour_threshold or threshold
+        row_line = switch_line(label, line, weekly_threshold, acc.policy.session_cap)
         text.append("\n    ")
         text.append(
             usage_bar(
@@ -544,6 +551,7 @@ class AccountCard(Static):
         width = self.size.width or 80
         return fitted_card_text(
             self._acc, width, width, threshold=self._threshold,
+            five_hour_threshold=self._acc.policy.threshold or self._threshold or self.app.threshold_pct,
             palette=Palette.from_theme(self.app.current_theme),
             show_tag=self.app.tag_shown(self._acc),
         )

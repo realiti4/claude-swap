@@ -12,6 +12,7 @@ from claude_swap.lines import (
     binding_window,
     line_headroom,
     line_room,
+    session_capped,
     window_line,
 )
 
@@ -253,3 +254,18 @@ class TestLineRoom:
 
     def test_no_window_is_none(self):
         assert line_room([], 90.0, 98.0) is None
+
+
+@pytest.mark.parametrize(
+    ("cap", "usage", "hit"),
+    [
+        (80, {"five_hour": {"pct": 80}}, ("5h", 80.0)),
+        (80, {"five_hour": {"pct": 79.99}}, None),
+        (80, {"source": "headers", "five_hour": {"pct": 92}}, ("5h", 92.0)),
+        (80, {"seven_day": {"pct": 99}, "scoped": [{"name": "Fable", "pct": 95}]}, None),
+        (100, {"five_hour": {"pct": 100}}, None),
+        (90, "token expired", None),
+    ],
+)
+def test_session_capped(cap, usage, hit):
+    assert session_capped(cap, usage) == hit

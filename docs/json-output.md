@@ -31,6 +31,7 @@ These apply to `list` rows and the managed active row from `status --json`. All 
 | `usageRetryAt` | the cache is backing off from that failure | The time of the next attempt. |
 | `disabled` | the account is held out of rotation with `cswap disable` | `true`; absent otherwise. |
 | `threshold` | a per-account threshold is set with `cswap threshold` | e.g. `85.0`; absent otherwise, so a fleet that never sets a policy emits rows identical to before. |
+| `sessionCap` | a session cap is set with `cswap threshold --session-cap` | e.g. `90.0`; absent otherwise. |
 | `alias` | an alias is set with `cswap alias` | e.g. `"dev"`; accounts without one omit the key. |
 | `loginExpiresAt` | the stored login records when its refresh token expires | ISO-8601 UTC: the moment the slot will need `cswap login N`, so a script can warn a few days ahead instead of discovering `relogin_required`. Absent when Claude Code recorded no such date for that login. |
 | `usableAt` | the account is at a limit, judged on `usage` (`list` rows only) | ISO-8601: when it can serve requests again, the `resetsAt` of the last full window to reset. The windows that count are the ones auto-switch weighs: `fiveHour`, `sevenDay` and the per-model windows named in `autoswitch.model`. Absent when the account is usable, its usage is unknown, or a full window carries no reset time. |
@@ -54,6 +55,8 @@ The two projections stay `--json`-only, since a linear projection is too rough t
 ## `cswap auto --json`
 
 `cswap auto --json` emits an event stream instead: one JSON object per line (`{"schemaVersion":1,"event":"switch","ts":…, …}`) with kinds like `poll`, `switch`, `no-switch`, `account-quarantined`, `all-exhausted`, `error`. The contract is additive: new kinds and fields may appear, so scripts should ignore unknown ones.
+
+When caps are configured, a `poll` event includes `sessionCaps`, a map from account number to five-hour cap percentage, for example `{"2":80}`. The `threshold` field keeps its usual meaning.
 
 ## `cswap tokens --json`
 

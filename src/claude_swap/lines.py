@@ -40,6 +40,27 @@ from dataclasses import dataclass
 from claude_swap.oauth import FIVE_HOUR_LABEL
 
 
+def session_capped(
+    cap: float | None, usage: dict | str | None
+) -> tuple[str, float] | None:
+    """Only the reported five-hour percentage counts, including header readings."""
+    if cap is None or cap >= 100 or not isinstance(usage, dict):
+        return None
+    window = usage.get("five_hour")
+    pct = window.get("pct") if isinstance(window, dict) else None
+    if type(pct) in (float, int) and pct >= cap:
+        return FIVE_HOUR_LABEL, float(pct)
+    return None
+
+
+def session_cap_badge(cap: float | None, usage: dict | str | None) -> str:
+    """Show the configured cap even when there is no trusted usage reading."""
+    if cap is None:
+        return ""
+    prefix = "at " if session_capped(cap, usage) else ""
+    return f"{prefix}5h cap {cap:g}%"
+
+
 def window_line(label: str, threshold: float, weekly_threshold: float | None) -> float:
     """The switch line for one window: ``weekly_threshold`` for every window
     that resets weekly (7d and per-model), ``threshold`` for the 5h window and

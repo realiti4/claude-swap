@@ -163,12 +163,14 @@ Palette.BASIC = Palette(
 
 
 def switch_line(
-    label: str, threshold: float | None, weekly_threshold: float | None
+    label: str, threshold: float | None, weekly_threshold: float | None,
+    session_cap: float | None = None,
 ) -> float | None:
-    """The auto-switch line a bar row's tick marks: ``weekly_threshold``,
-    when set, on the 7d and per-model rows, which reset weekly, and
-    ``threshold`` on the 5h and spend (``$$``) rows and on every row while no
-    weekly line is set."""
+    """Mark the earlier of the threshold and cap on the five-hour row.
+    Weekly and per-model rows use the weekly line when set. Spend rows
+    always use the ordinary threshold."""
+    if label == FIVE_HOUR_LABEL and session_cap is not None:
+        return session_cap if threshold is None else min(threshold, session_cap)
     if weekly_threshold is not None and label not in ("$$", FIVE_HOUR_LABEL):
         return weekly_threshold
     return threshold
