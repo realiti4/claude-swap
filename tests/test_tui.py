@@ -2760,6 +2760,31 @@ class TestAutoScreen:
             f"user{n}@example.com" for n in (3, 2, 4)
         ]
 
+    async def test_candidates_put_spent_accounts_last_by_when_they_return(
+        self, tmp_path, fake_engine
+    ):
+        no_reset = make_entry(10.0, 100.0)
+        del no_reset.last_good["seven_day"]["resets_at"]
+        lines = await self._panel(
+            tmp_path, "weekly-first",
+            [
+                make_account(1, active=True, entry=self._weekly(20.0, 2)),
+                make_account(2, entry=self._weekly(10.0, 3, 100.0)),
+                make_account(3, entry=no_reset),
+                make_account(4, entry=self._weekly(10.0, 1, 100.0)),
+                # Room, over its own line. Disabled, so the engine does not
+                # name it.
+                dataclasses.replace(
+                    make_account(5, entry=self._weekly(80.0, 4), disabled=True),
+                    policy=AccountPolicy(threshold=50.0),
+                ),
+            ],
+        )
+
+        assert [line.split()[1] for line in lines[2:]] == [
+            f"user{n}@example.com" for n in (5, 4, 2, 3)
+        ]
+
     @pytest.mark.parametrize(
         ("active", "heading"),
         [

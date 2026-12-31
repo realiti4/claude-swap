@@ -381,7 +381,8 @@ class AutoScreen(Screen):
         self, snap: AccountsSnapshot, active_number: str | None
     ) -> Text:
         """Who would follow, in the engine's own order, then the other
-        switchable ones by headroom against their own switch lines."""
+        switchable ones: those with room by headroom against their own switch
+        lines, then the spent ones by when they can serve again."""
         # The rows' figures read the same window set and lines as the engine:
         # autoswitch.model, each account's own line (its policy threshold, else
         # the session threshold, `_settings` being what `_set_threshold`
@@ -395,11 +396,14 @@ class AutoScreen(Screen):
             acc for acc in snap.accounts
             if acc.number != active_number and acc.switchable
         ]
+        now = time.time()
         ordered, note = data.rank_switch_candidates(
-            snap, settings, time.time(), active_number,
+            snap, settings, now, active_number,
             state=data.read_engine_state(self.app.switcher.backup_dir),
         )
-        ranked: list[tuple[float, str]] = []  # (sort key: -policy headroom, number)
+        # (group, sort key within it, number). Groups: room, spent, sentinel,
+        # no reading.
+        ranked: list[tuple[int, float, str]] = []
         # (acc, name, window label, what follows it)
         lines: dict[str, tuple[AccountSnapshot, Text, Text, Text]] = {}
         for acc in candidates:
@@ -420,7 +424,7 @@ class AutoScreen(Screen):
                     f"  {data.sentinel_label(acc.usage.sentinel, acc.number)}",
                     style=palette.muted,
                 )
-                ranked.append((998.0, acc.number))
+                ranked.append((2, 0.0, acc.number))
             elif binding is None:
                 spend = spend_mini(acc, palette)
                 if spend is None:
@@ -430,7 +434,7 @@ class AutoScreen(Screen):
                     label.append("  ")
                     label.append_text(spend[:2])
                     entry.append_text(spend[2:])
-                ranked.append((999.0, acc.number))
+                ranked.append((3, 0.0, acc.number))
             else:
                 # The raw pct of the window that binds, and — only once the
                 # lines differ, globally or for this account — the line it is
@@ -442,7 +446,11 @@ class AutoScreen(Screen):
                     entry.append(
                         f" (line {pct_label(binding.line)}%)", style=palette.muted
                     )
-                ranked.append((-binding.line_headroom, acc.number))
+                if oauth.account_headroom(acc.usage.last_good, models) <= 0:
+                    back = data.recovery_order(acc.usage.last_good, models, now)
+                    ranked.append((1, back, acc.number))
+                else:
+                    ranked.append((0, -binding.line_headroom, acc.number))
             lines[acc.number] = (acc, head, label, entry)
 
         text = Text()
@@ -455,8 +463,8 @@ class AutoScreen(Screen):
             text.append(f"\n  {note}", style=palette.muted)
         order = [
             lines[number]
-            for _key, number in sorted(
-                ranked, key=lambda row: (place.get(row[1], len(place)), *row)
+            for *_key, number in sorted(
+                ranked, key=lambda row: (place.get(row[-1], len(place)), *row)
             )
         ]
         # The box has no width before its first layout; its CSS padding is 2 a side.
