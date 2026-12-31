@@ -58,7 +58,9 @@ def _remove_our_marker(marker: Path) -> None:
     call, which is a worse trade than the litter it was fixing.
     """
     assert marker.name == conftest._GUARD_PROBE_MARKER, marker
-    marker.unlink(missing_ok=True)
+    # On a read-only store unlink raises EROFS even for an absent file.
+    if marker.exists():
+        marker.unlink(missing_ok=True)
 
 
 def test_control_b_and_c_real_store_write_is_refused(monkeypatch):

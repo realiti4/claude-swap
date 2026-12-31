@@ -12,15 +12,23 @@ import datetime as _dt
 import json
 import plistlib
 import sys
+import threading
+import time
 from pathlib import Path
+from unittest.mock import MagicMock, call
 
 import pytest
 
-from claude_swap import menubar, oauth
+from claude_swap import app_bundle, menubar, oauth
 from claude_swap.autoswitch import ErrorEvent
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.menubar import ENGINE_ERROR_REPEAT_S, should_surface_engine_error
-from claude_swap.switcher import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED
+from claude_swap.switcher import (
+    USAGE_API_KEY,
+    USAGE_RELOGIN_REQUIRED,
+    ClaudeAccountSwitcher,
+)
+from tests.test_switcher import _TWO_ORGS, _managing, _rows
 
 
 # --- notification identity -----------------------------------------------------
@@ -543,11 +551,77 @@ class _FakeAcct:
         self.alias = alias
         self.disabled = disabled
         self.login_expires_at = login_expires_at
+        self.row = {"email": email}
 
 
 class _FakeSnap:
     def __init__(self, accounts):
         self.accounts = accounts
+
+
+@pytest.mark.parametrize("moved", [True, False], ids=["moved", "unchanged"])
+def test_remove_acts_on_the_row_of_its_menu_item(temp_home, monkeypatch, moved):
+    """The snapshot is replaced under a drawn menu: the slot holds another
+    account by the pick, and a third while the dialog is open."""
+    switcher = _managing(_TWO_ORGS)
+    apps, alerts = [], []
+
+    class App:
+        def __init__(self, *_args, **_kwargs):
+            self.menu = MagicMock()
+
+        def run(self):
+            apps.append(self)
+
+    def redraw():
+        apps[0].snapshot = menubar._adapt_snapshot(
+            switcher.accounts_snapshot(fetch=set())
+        )
+
+    def alert(title=None, message="", **_kwargs):
+        alerts.append(message)
+        if moved and title == "Remove account":
+            ClaudeAccountSwitcher().add_account_from_token(
+                "tok-c", "c@x.com", slot=2, assume_yes=True
+            )
+            redraw()
+        return 1
+
+    rumps = MagicMock(App=App, alert=alert)
+    rumps.rumps.NSApp = object()
+    monkeypatch.setitem(sys.modules, "rumps", rumps)
+    monkeypatch.setitem(sys.modules, "AppKit", MagicMock())
+    monkeypatch.setattr(app_bundle, "maybe_reexec", lambda _dir: None)
+    monkeypatch.setattr(app_bundle, "in_bundle", lambda: True)
+    monkeypatch.setattr(menubar, "threading", MagicMock())  # no refresh worker
+    menubar.run(switcher)
+    redraw()
+    rumps.MenuItem.reset_mock()
+    apps[0]._remove_menu(rumps)
+    pick = next(
+        item.kwargs["callback"]
+        for item in rumps.MenuItem.call_args_list
+        if item.args[0].startswith("2  ")
+    )
+    if moved:
+        ClaudeAccountSwitcher().swap_accounts("1", "2")
+        redraw()
+    apps[0].refresh_async = MagicMock()
+
+    pick(None)
+
+    # After a refusal too.
+    apps[0].refresh_async.assert_called_once_with()
+    assert alerts[0].startswith("Remove account 2 (me@x.com [org-two])?")
+    if moved:
+        assert (
+            "Slot 2 now holds c@x.com [personal]; it held me@x.com [org-two]"
+            in alerts[-1]
+        )
+        assert sorted(_rows(switcher)) == ["1", "2"]
+    else:
+        assert len(alerts) == 1
+        assert sorted(_rows(switcher)) == ["1"]
 
 
 def test_account_display_usage_sentinel_note_last_good_or_none():
@@ -592,6 +666,50 @@ def test_adapt_snapshot_empty():
     assert menubar._adapt_snapshot(_FakeSnap([])) == menubar.EMPTY_SNAPSHOT
 
 
+def test_a_newly_named_account_invalidates_the_snapshot_before_the_refresh(
+    tmp_path, monkeypatch
+):
+    """The config file naming another account is not among the stamps the
+    snapshot source watches, so the refresh it starts has to say so."""
+    apps = []
+
+    class App:
+        def __init__(self, *args, **kwargs):
+            self.menu = MagicMock()
+
+        def run(self):
+            apps.append(self)
+
+    rumps = MagicMock()
+    rumps.App = App
+    monkeypatch.setitem(sys.modules, "rumps", rumps)
+    monkeypatch.setitem(sys.modules, "AppKit", MagicMock())
+    monkeypatch.setattr("claude_swap.app_bundle.maybe_reexec", lambda _dir: None)
+    monkeypatch.setattr("claude_swap.app_bundle.in_bundle", lambda: True)
+    monkeypatch.setattr(menubar.launch_agent, "write_worker_stamp", lambda _dir: None)
+    monkeypatch.setattr(menubar, "framework_build_warning", lambda: None)
+    source = MagicMock()
+    monkeypatch.setattr(
+        "claude_swap.snapshot_source.SnapshotSource", lambda _switcher: source
+    )
+    monkeypatch.setattr(menubar.threading, "Thread", MagicMock())  # no worker
+    config = tmp_path / ".claude.json"
+    config.write_text("{}")
+    switcher = MagicMock()
+    switcher.backup_dir = tmp_path
+    switcher._get_claude_config_path.return_value = config
+    switcher._get_current_account.return_value = ("b@example.com", "")
+
+    menubar.run(switcher)
+    app = apps[0]
+    order = MagicMock()
+    order.attach_mock(source.invalidate, "invalidate")
+    app.refresh_async = order.refresh
+    app._refreshing = False
+    app._detect_active_change()
+    assert [c[0] for c in order.mock_calls] == ["invalidate", "refresh"]
+
+
 def test_take_worker_snapshot_bypasses_store_only_on_explicit_refresh():
     calls = []
 
@@ -618,6 +736,121 @@ def test_take_worker_snapshot_bypasses_store_only_on_explicit_refresh():
     )
     assert store_only is False
     assert calls[-1] == (False, False)
+
+
+# --- quit waits for the background threads -------------------------------------
+
+class _HeldEngine:
+    """An engine whose thread ends only when the test says so, stopped or not."""
+
+    built: list = []
+
+    def __init__(self, *_args, **_kwargs):
+        self.release = threading.Event()
+        self.ended = False
+        self.built.append(self)
+
+    def run_loop(self):
+        self.release.wait(10)
+        self.ended = True
+
+    def stop(self):
+        pass
+
+
+def _app_with_real_threads(tmp_path, monkeypatch):
+    """The app ``menubar.run`` builds over a stand-in rumps, its worker idle."""
+    apps = []
+
+    class App:
+        def __init__(self, *_args, **_kwargs):
+            self.menu = MagicMock()
+
+        def run(self):
+            apps.append(self)
+
+    monkeypatch.setitem(sys.modules, "rumps", MagicMock(App=App))
+    monkeypatch.setitem(sys.modules, "AppKit", MagicMock())
+    monkeypatch.setattr(app_bundle, "maybe_reexec", lambda _dir: None)
+    monkeypatch.setattr(app_bundle, "in_bundle", lambda: True)
+    monkeypatch.setattr(menubar, "launch_agent", MagicMock())
+    monkeypatch.setattr(menubar, "framework_build_warning", lambda: None)
+    monkeypatch.setattr("claude_swap.autoswitch.AutoSwitchEngine", _HeldEngine)
+    _HeldEngine.built = []
+    switcher = MagicMock()
+    switcher.backup_dir = tmp_path
+    with monkeypatch.context() as m:
+        m.setattr(menubar.threading, "Thread", MagicMock())  # no first refresh
+        menubar.run(switcher)
+    app = apps[0]
+    app._worker = lambda *_args: None
+    app._refreshing = False
+    app.refresh_async()
+    return app
+
+
+@pytest.mark.parametrize("restarts", [0, 1], ids=["running", "replaced"])
+def test_quit_waits_for_every_engine_thread(tmp_path, monkeypatch, restarts):
+    """A tick can hold a posted refresh grant, and the threads are daemons."""
+    app = _app_with_real_threads(tmp_path, monkeypatch)
+    app._start_engine()
+    for _ in range(restarts):
+        app._restart_engine()
+    engines = list(_HeldEngine.built)
+    at_quit = []
+    sys.modules["rumps"].quit_application.side_effect = (
+        lambda: at_quit.append([e.ended for e in engines])
+    )
+    # The replaced engine's tick is the last to end.
+    timers = [
+        threading.Timer(0.3 - 0.2 * i, e.release.set) for i, e in enumerate(engines)
+    ]
+    for timer in timers:
+        timer.start()
+
+    app.on_quit(None)
+
+    assert at_quit == [[True] * (restarts + 1)]
+    app.switcher._logger.warning.assert_not_called()
+
+
+def test_quit_waits_for_the_refresh_worker(tmp_path, monkeypatch):
+    app = _app_with_real_threads(tmp_path, monkeypatch)
+    release, ended = threading.Event(), []
+    app._worker = lambda *_args: (release.wait(10), ended.append(True))
+    app._refreshing = False
+    app.refresh_async()
+    at_quit = []
+    sys.modules["rumps"].quit_application.side_effect = (
+        lambda: at_quit.append(list(ended))
+    )
+    threading.Timer(0.2, release.set).start()
+
+    app.on_quit(None)
+
+    assert at_quit == [[True]]
+
+
+def test_quit_gives_up_on_a_thread_that_never_ends(tmp_path, monkeypatch):
+    wait = 0.5
+    monkeypatch.setattr(menubar, "QUIT_WAIT_S", wait, raising=False)
+    app = _app_with_real_threads(tmp_path, monkeypatch)
+    app._start_engine()
+    for _ in range(9):
+        app._restart_engine()
+    engines = list(_HeldEngine.built)
+    try:
+        started = time.monotonic()
+        app.on_quit(None)
+        elapsed = time.monotonic() - started
+        # One wait for all the threads together, not one for each.
+        assert elapsed < len(engines) * wait / 2
+        assert not any(e.ended for e in engines)
+        sys.modules["rumps"].quit_application.assert_called_once_with()
+        app.switcher._logger.warning.assert_called_once()
+    finally:
+        for engine in engines:
+            engine.release.set()
 
 
 # --- a window whose recorded reset has passed (issue #376) ---------------------
@@ -842,6 +1075,16 @@ def test_engine_errors_differing_only_in_numbers_are_one_error():
     assert should_surface_engine_error(later, seen, now=1060.0) is False
 
 
+def test_engine_errors_differing_only_in_their_session_lines_are_one_error():
+    """The lines after the first describe running sessions, whose status and
+    age change between ticks."""
+    seen: dict = {}
+    first = ErrorEvent(message="Refused.\n  PID 4242  ~/app  (CLI, idle, started 5m ago)")
+    later = ErrorEvent(message="Refused.\n  PID 4242  ~/app  (CLI, busy, started 1h ago)")
+    assert should_surface_engine_error(first, seen, now=1000.0) is True
+    assert should_surface_engine_error(later, seen, now=1060.0) is False
+
+
 def test_engine_error_table_is_pruned():
     seen: dict = {}
     for i in range(50):
@@ -1040,3 +1283,122 @@ def test_format_title_attention_prefix():
     assert menubar.format_title(None, None, settings, attention=True) == "⚠ ⇄"
     assert menubar.format_title("loc@papaya.asia", _USAGE, settings, attention=True).startswith("⚠ ⇄ ")
     assert not menubar.format_title("loc@papaya.asia", _USAGE, settings).startswith("⚠")
+
+
+def test_auto_switch_item_shows_a_demoted_engine_as_standby():
+    class Engine:
+        demoted_from_live = False
+
+    engine = Engine()
+    assert menubar.auto_switch_item(False, engine) == ("Auto-switch accounts", 0)
+    assert menubar.auto_switch_item(True, None) == ("Auto-switch accounts", 1)
+    assert menubar.auto_switch_item(True, engine) == ("Auto-switch accounts", 1)
+    # The flag clears on a later promotion, so the item follows it live.
+    engine.demoted_from_live = True
+    assert menubar.auto_switch_item(True, engine) == ("Auto-switch accounts (standby)", -1)
+
+
+def test_engine_stop_error_is_left_to_the_engine_stopped_notice():
+    # run_loop's final non-transient error and the menu bar's own
+    # EngineStoppedEvent describe one stop; only the second is surfaced.
+    ev = ErrorEvent(message="engine stopped: unhandled error", transient=False)
+    assert should_surface_engine_error(ev, {}, now=1000.0) is False
+
+
+def test_health_label_demoted_engine_is_standby_not_running():
+    # "Stopped" would offer a restart that returns early while an engine is
+    # hosted, and "running" would claim switches it will not make.
+    label, attention = menubar.health_label(
+        auto_enabled=True, engine_running=True, standby=True, usage_age=30,
+        refresh_interval=60,
+    )
+    assert label == "Auto-switch standby · usage read just now"
+    assert attention is False
+
+
+@pytest.mark.parametrize(
+    "item, arg, method, expected",
+    [
+        ("_make_switch_to", 2, "switch_to", call("2", json_output=True)),
+        ("_switch", "best", "switch", call(strategy="best", json_output=True)),
+    ],
+)
+def test_the_menu_does_not_say_it_switched_when_nothing_was_activated(
+    monkeypatch, tmp_path, item, arg, method, expected
+):
+    rumps = MagicMock()
+    apps = []
+
+    class App:
+        def __init__(self, *args, **kwargs):
+            self.menu = MagicMock()
+
+        def run(self):
+            apps.append(self)
+
+    rumps.App = App
+    monkeypatch.setitem(sys.modules, "rumps", rumps)
+    monkeypatch.setitem(sys.modules, "AppKit", MagicMock())
+    monkeypatch.setattr("claude_swap.app_bundle.maybe_reexec", lambda _dir: None)
+    monkeypatch.setattr("claude_swap.app_bundle.in_bundle", lambda: True)
+    monkeypatch.setattr(menubar, "launch_agent", MagicMock())
+    monkeypatch.setattr(menubar.threading, "Thread", MagicMock())
+    switcher = MagicMock()
+    switcher.backup_dir = tmp_path
+    switcher._get_claude_config_path.return_value = tmp_path / ".claude.json"
+    getattr(switcher, method).return_value = {
+        "switched": False, "reason": "already-active",
+        "message": "Already on Account-2 (b@example.com)", "warnings": [],
+    }
+
+    menubar.run(switcher)
+    callback = getattr(apps[0], item)(arg)
+    callback(None)
+
+    assert getattr(switcher, method).call_args_list == [expected]
+    rumps.notification.assert_not_called()
+    rumps.alert.assert_called_once_with(
+        title="claude-swap", message="Already on Account-2 (b@example.com)"
+    )
+
+    # An unmanaged login is answered with the menu's own entry, not a command.
+    getattr(switcher, method).return_value = {
+        "switched": False, "reason": "unmanaged-account",
+        "message": "Active account is not managed; run cswap --add-account",
+        "warnings": [],
+    }
+    callback(None)
+    rumps.alert.assert_called_with(
+        title="claude-swap",
+        message=(
+            "Active account is not managed; use "
+            "Add account > From current login"
+        ),
+    )
+
+    # The warnings hold the reason the message alone does not give.
+    getattr(switcher, method).return_value = {
+        "switched": False, "reason": "no-valid-target",
+        "message": "No other accounts have valid stored credentials/config.",
+        "warnings": ["Skipped Account-2 (disabled)"],
+    }
+    callback(None)
+    rumps.alert.assert_called_with(
+        title="claude-swap",
+        message=(
+            "No other accounts have valid stored credentials/config.\n"
+            "Skipped Account-2 (disabled)"
+        ),
+    )
+
+    rumps.alert.reset_mock()
+    getattr(switcher, method).return_value = {"switched": True}
+    callback(None)
+    rumps.notification.assert_called_once()
+    rumps.alert.assert_not_called()
+
+    rumps.notification.reset_mock()
+    getattr(switcher, method).side_effect = ClaudeSwitchError("No accounts")
+    callback(None)
+    rumps.alert.assert_called_once_with(title="claude-swap", message="No accounts")
+    rumps.notification.assert_not_called()

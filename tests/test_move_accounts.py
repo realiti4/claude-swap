@@ -847,3 +847,33 @@ class TestMoveKeepsARefreshedLoginWithItsAccount:
         assert data["accounts"]["2"]["email"] == self.EMAIL
         assert switcher.read_account_credentials("2", self.EMAIL) == _STORED
         assert len(switcher.list_unclaimed_credentials()) == 1
+
+
+def test_a_session_that_starts_before_the_cleanup_keeps_its_title_off_the_log(
+    temp_home: Path, sample_sequence_data: dict, caplog
+):
+    switcher = ClaudeAccountSwitcher()
+    switcher._setup_directories()
+    switcher._write_json(switcher.sequence_file, sample_sequence_data)
+    # Migrate now, so that the only roster write left is the move's.
+    switcher._get_sequence_data_migrated()
+    records = switcher._session_dir("2", "account2@example.com") / "sessions"
+    write_json = switcher._write_json
+
+    def write_then_start(path, data):
+        write_json(path, data)
+        records.mkdir(parents=True, exist_ok=True)
+        (records / f"{os.getpid()}.json").write_text(json.dumps(
+            {"pid": os.getpid(), "name": "a private title", "cwd": "/a/private/dir"}
+        ))
+
+    with patch.object(switcher, "_write_json", write_then_start):
+        switcher.move_account("2", "5")
+
+    (line,) = [
+        r.getMessage() for r in caplog.records
+        if r.getMessage().startswith("Stale backup left")
+    ]
+    assert "live session-mode Claude instance" in line
+    assert "a private title" not in line
+    assert "/a/private/dir" not in line

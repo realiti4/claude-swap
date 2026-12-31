@@ -165,15 +165,19 @@ _ACTIVE_READ_RETRY_DELAY = 0.3  # seconds between attempts
 KEYCHAIN_RECHECK_COOLDOWN_S = 60.0
 
 # Display/eligibility reads of per-account BACKUP credentials may be served
-# from a short-lived per-slot cache (`_kc_read_backup(cached=True)`): a
+# from a per-slot cache (`_kc_read_backup(cached=True)`): a
 # dashboard repainting every few seconds must not spawn `security` for every
 # slot on every pass (#496: ~8 spawns/s at 11 accounts, and a stream of killed
 # unlock dialogs once the login keychain locks). Below the usage store's fetch
-# floor (poll_policy.SERVE_TTL_S, 180 s), so a slot's next fetch always
-# re-reads after a rotation that happened inside another process's fetch —
-# and the consume gate re-reads under its lock regardless. Bounds the
-# display's lag behind an external rotation to a minute.
+# floor (poll_policy.SERVE_TTL_S, 180 s), so after a rotation inside another
+# process's fetch that changes a keychain file, a slot's next fetch always
+# re-reads. The display lags such a change by at most a minute: an older entry
+# is served only while no keychain file has changed. The consume gate re-reads
+# under its lock regardless.
 BACKUP_READ_CACHE_TTL_S = 60.0
+# No entry is older than this, changed files or not: a keychain kept outside
+# ~/Library/Keychains moves no stamp.
+BACKUP_READ_CACHE_MAX_AGE_S = 600.0
 
 
 class KeychainBackedOff(macos_keychain.KeychainError):
@@ -373,6 +377,25 @@ def approved_form(api_key: str) -> str:
     return api_key.strip()[-20:]
 
 
+def approve_api_key(config: dict, api_key: str) -> None:
+    """Add *api_key* to ``config``'s ``customApiKeyResponses.approved`` in place.
+
+    Earlier approvals stay, as Claude Code keeps them; a malformed
+    ``customApiKeyResponses`` is replaced.
+    """
+    responses = config.get("customApiKeyResponses")
+    if not isinstance(responses, dict):
+        responses = {}
+    approved = responses.get("approved")
+    if not isinstance(approved, list):
+        approved = []
+    if approved_form(api_key) not in approved:
+        approved.append(approved_form(api_key))
+    responses["approved"] = approved
+    responses.setdefault("rejected", [])
+    config["customApiKeyResponses"] = responses
+
+
 class _StoreHost(Protocol):
     """The live configuration view ``CredentialStore`` reads from its owner.
 
@@ -418,6 +441,9 @@ class CredentialStore:
         # which _pin_file_mode sets deliberately: a routing choice must not
         # erase an observation. See _keychain_unreadable.
         self._keychain_op_failed: bool = False
+        # How many ops have failed. Never reset, so a later success cannot
+        # revive a cached backup read that is past its TTL.
+        self._keychain_failures: int = 0
         # Set by the ACTIVE OAuth read when THAT read could not reach the
         # Keychain. Per-item, not per-process: `_kc_call` clears
         # `_keychain_op_failed` on any success, and a backup read for an idle
@@ -445,11 +471,14 @@ class CredentialStore:
         self._pin_lock = threading.Lock()
         self._last_active_credentials_backend: str | None = None
         # Per-slot cache for DISPLAY reads of backup Keychain items (see
-        # `_kc_read_backup`): (num, email) -> (value or "", monotonic read_at).
+        # `_kc_read_backup`): (num, email) -> (value or "", monotonic read_at,
+        # (keychain stamp, failure count) from before the read).
         # The lock guards dict and epoch; the epoch voids fills that raced a
         # drop; the generation is sequence.json's (inode, mtime_ns, size) the
         # entries were read under.
-        self._backup_read_cache: dict[tuple[str, str], tuple[str, float]] = {}
+        self._backup_read_cache: dict[
+            tuple[str, str], tuple[str, float, tuple[tuple | None, int]]
+        ] = {}
         self._backup_read_cache_lock = threading.Lock()
         self._backup_read_cache_epoch = 0
         self._backup_read_cache_gen: tuple[int, int, int] | None = None
@@ -480,6 +509,7 @@ class CredentialStore:
             # observation, and an observation cannot be undone by a later
             # choice. See `_keychain_unreadable`.
             self._keychain_op_failed = True
+            self._keychain_failures += 1
             self._keychain_usable_cache = False
             # Monotonic so a wall-clock jump can't expire the cooldown early/late.
             self._keychain_disabled_until = (
@@ -1029,20 +1059,8 @@ class CredentialStore:
             else:
                 wrote_to_keychain = True
 
-        approved = approved_form(api_key)
-
         def _mutate(cfg: dict) -> None:
-            responses = cfg.get("customApiKeyResponses")
-            if not isinstance(responses, dict):
-                responses = {}
-            approved_list = responses.get("approved")
-            if not isinstance(approved_list, list):
-                approved_list = []
-            if approved not in approved_list:
-                approved_list.append(approved)
-            responses["approved"] = approved_list
-            responses.setdefault("rejected", [])
-            cfg["customApiKeyResponses"] = responses
+            approve_api_key(cfg, api_key)
             if wrote_to_keychain:
                 # Keychain holds the key; keep it out of plaintext config.
                 cfg.pop("primaryApiKey", None)
@@ -1341,24 +1359,30 @@ class CredentialStore:
         Several workers may pass the deadline together, so a recovery is a
         bounded burst, not exactly one probe.
 
-        ``cached=True`` serves the value from a per-slot cache for up to
-        ``BACKUP_READ_CACHE_TTL_S``. For DISPLAY and ELIGIBILITY reads only —
-        sentinels, the snapshot's ``switchable`` flag, token-status lines.
-        Anything whose bytes are POSTed, written, activated or compared to
+        ``cached=True`` serves the value from a per-slot cache for
+        ``BACKUP_READ_CACHE_TTL_S``, and past that, up to
+        ``BACKUP_READ_CACHE_MAX_AGE_S``, while no keychain file has changed
+        (``keychain_stamp``) and no Keychain operation has failed since the read
+        (a lock leaves the files as they were). For DISPLAY and ELIGIBILITY
+        reads only: sentinels, the snapshot's ``switchable`` flag, token-status
+        lines. Anything whose bytes are POSTed, written, activated or compared to
         decide a write reads fresh (the default): the consume gate, the switch
         path, resync/adopt, session bootstrap, export, migrations, and the
         strike binding before a heal. Successes only (an absent item caches as
         ``""``); a failure is never cached — the cooldown is what stops
         re-probing it. Dropped after every own write/delete of a backup item
         and whenever ``sequence.json`` changes (any process). A rotation
-        another process performs without touching the registry is the one
-        event only the TTL bounds; ≤TTL staleness there only lags the display
-        — the fetch path re-reads (``_consume_backup_grant_locked`` adopts a
-        moved generation rather than consuming a stale snapshot).
+        another process performs without touching the registry is seen past
+        the TTL if it changed a keychain file, and at the maximum age if not;
+        staleness until then only lags the display: the fetch path re-reads
+        (``_consume_backup_grant_locked`` adopts a moved generation rather than
+        consuming a stale snapshot).
         """
         key = (str(account_num), email)
         if cached:
             generation = self._registry_generation()
+            # Before the read, so a write or failure during it is not missed.
+            mark = (macos_keychain.keychain_stamp(), self._keychain_failures)
             now = time.monotonic()
             with self._backup_read_cache_lock:
                 if generation != self._backup_read_cache_gen:
@@ -1368,8 +1392,15 @@ class CredentialStore:
                     self._backup_read_cache_epoch += 1
                     self._backup_read_cache_gen = generation
                 hit = self._backup_read_cache.get(key)
-                if hit is not None and now - hit[1] < BACKUP_READ_CACHE_TTL_S:
-                    return hit[0]
+                if hit is not None:
+                    value, read_at, read_mark = hit
+                    age = now - read_at
+                    if age < BACKUP_READ_CACHE_TTL_S or (
+                        age < BACKUP_READ_CACHE_MAX_AGE_S
+                        and mark[0] is not None
+                        and mark == read_mark
+                    ):
+                        return value
                 epoch = self._backup_read_cache_epoch
         deadline = self._keychain_disabled_until
         if deadline and time.monotonic() < deadline:
@@ -1394,7 +1425,7 @@ class CredentialStore:
             with self._backup_read_cache_lock:
                 # Store only if nothing was dropped while `security` ran.
                 if epoch == self._backup_read_cache_epoch:
-                    self._backup_read_cache[key] = (value, now)
+                    self._backup_read_cache[key] = (value, now, mark)
         return value
 
     def _kc_write_backup(self, account_num: str, email: str, credentials: str) -> None:
@@ -1907,8 +1938,8 @@ class CredentialStore:
 
     # -- internal safety copies (unclaimed credentials) ----------------------
     #
-    # Write-only preservation for live credential bytes a switch positively
-    # attributed to someone other than the outgoing slot (invariant: never
+    # Write-only preservation for live credential bytes a switch replaces
+    # without storing them in the slot it leaves (invariant: never
     # overwrite the live store without preserving what was in it — the bytes
     # may be the only live copy of some account's refresh token). Entries are
     # append-only base64 files with a JSON manifest carrying the

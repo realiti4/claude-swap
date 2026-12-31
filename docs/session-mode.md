@@ -17,11 +17,13 @@ cswap run                       # the account mapped to this directory (see cswa
 
 You can run the same account in several terminals; they share one profile.
 
-API-key accounts cannot be run in session mode. Make one your default login with `cswap switch` instead.
+An API-key account runs the same way, and always in a session profile, also when it is your default login: the key is never copied, so there is no second copy to drift. Its profile holds no login, only the onboarding state and the key's approval, so Claude Code does not ask about the key. `cswap run` hands the key to claude as `ANTHROPIC_API_KEY` and drops, with a warning, any other auth variable of your shell and `ANTHROPIC_BASE_URL`.
+
+Claude Code's own configuration still applies, as it does to any login, and decides where the key goes. A base URL set under `env` in `settings.json` (shared into the profile by default, see below) or in a project's `.claude/settings.json` receives the key, and a provider such as Vertex selected in your shell can too. The key is also in the environment of the processes claude starts, hooks for example.
 
 ## Profiles
 
-A profile lives in `sessions/<slot>-<email>/` under the [backup directory](../README.md#data-locations). The first `cswap run` of an account creates it from the account's stored login, refreshing the token once so the session starts with a fresh one. Later launches reuse the profile after a local check that it is still signed in to the right account.
+A profile lives in `sessions/<slot>-<email>/` under the [backup directory](../README.md#data-locations). The first `cswap run` of an account creates it from the account's stored login, refreshing the token once so the session starts with a fresh one. When the token endpoint refuses that login (`invalid_grant`), the run starts nothing, leaves the profile as it is and says to sign in again with `cswap login N`. Later launches reuse the profile after a local check that it is still signed in to the right account.
 
 On macOS, Claude Code keeps each profile's login in a Keychain item of its own, separate from the default login's.
 
@@ -82,7 +84,7 @@ A bare `cswap run` in a directory with no mapping also starts plain `claude` on 
 
 ## Tokens
 
-A session refreshes its own copy of the account's token while it runs. After it exits, cswap captures the refreshed login back into the account's stored backup before a switch, swap, move or usage check uses it, so the two do not drift apart.
+A session refreshes its own copy of the account's token while it runs. After it exits, cswap captures the refreshed login back into the account's stored backup before a switch, swap, move or usage check uses it, so the two do not drift apart. A later `cswap run` that has to write the profile again saves that login first, and stops with the reason when it cannot. On macOS, a `cswap run` that cannot reuse the profile also stops while the profile's Keychain item cannot be read, unless the profile is already due to be set up again. It also stops when that item holds another login than the stored one and cannot be deleted.
 
 While a session is running, switching your default login onto the same account is allowed with a warning: two live copies of one login can invalidate each other. `cswap switch` refuses outright when the session has already refreshed past the stored backup, because activating that backup could only fail. Exit the session first, or pick another account.
 
@@ -92,7 +94,7 @@ While a session runs, its account's usage is read with the session's own credent
 
 ## While a session is running
 
-These commands refuse on an account with a running session, and name its process id: `cswap remove`, `cswap swap`, `cswap move`, and adding a different account into its slot. `cswap purge` refuses while any session is running. Exit the session and retry.
+These commands refuse on an account with a running session, and name its process id: `cswap remove`, `cswap swap`, `cswap move`, and adding a different account into its slot. `cswap purge` refuses while any session is running. Exit the session and retry. `cswap run` joins a running session's profile, but refuses when a `/login` inside that session signed it in to another account, or when the profile may hold a login and `claude auth status` fails or does not report that account as signed in.
 
 A `cswap run` that is still starting is not a running session yet. When it notices that `cswap swap`, `cswap move` or `cswap remove` changed which account its slot holds, it starts nothing and says to check `cswap list` and run the command again. A change that lands after its last check goes unnoticed.
 
