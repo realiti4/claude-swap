@@ -138,9 +138,7 @@ def _login(tag: str, *, mcp_bytes: int = 0) -> str:
 class TestLongBackupGoesToItsFile:
     """A backup too long for ``security -i`` stdin never reaches ``security``.
 
-    ``set_password`` could only hand such a value over in argv, which other
-    users of the machine can read. The backup is cswap's own, so it is kept
-    in its ``.enc`` file instead and the Keychain holds no copy of it.
+    Oversized backups use their private file and leave no Keychain copy.
     """
 
     NUM, EMAIL = "2", "a@example.com"
@@ -263,16 +261,32 @@ class TestLongBackupGoesToItsFile:
 
         assert store._read_account_credentials(self.NUM, self.EMAIL) == long
 
-    def test_the_active_login_stays_in_the_keychain_whatever_its_length(
-        self, store, block_real_keychain, keychain_writes
+    @pytest.mark.parametrize("delete_fails", [False, True])
+    def test_oversized_active_login_uses_file(
+        self, store, block_real_keychain, monkeypatch, delete_fails
     ):
-        """Claude Code reads its login from the Keychain, so that one has no
-        other place to go; only the backups do."""
+        from claude_swap.paths import get_credentials_path
+
+        item = ("Claude Code-credentials", macos_keychain.keychain_account_name())
+        old = _login("short")
+        block_real_keychain.set_password(*item, old)
+        delete = macos_keychain.delete_password
+
+        def delete_password(service, account):
+            if delete_fails and (service, account) == item:
+                raise macos_keychain.KeychainError("synthetic delete failure")
+            delete(service, account)
+
+        monkeypatch.setattr(macos_keychain, "delete_password", delete_password)
         long = _login("long", mcp_bytes=2500)
+        assert not macos_keychain.fits_stdin(*item, long)
+
         store._write_oauth_credentials(long)
 
-        assert long in block_real_keychain.data.values()
-        assert [value for _service, _account, value in keychain_writes] == [long]
+        assert json.loads(get_credentials_path().read_text(encoding="utf-8")) == json.loads(long)
+        assert block_real_keychain.get_password(*item) == (old if delete_fails else None)
+        assert store._file_mode_is_ours is delete_fails
+        assert store._read_active_credentials().value == long
 
 
 # ---------------------------------------------------------------------------

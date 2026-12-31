@@ -298,6 +298,21 @@ class TestWriteCredentialsMacOS:
         cfg = _read_global_config()
         assert API_KEY[-20:] in cfg["customApiKeyResponses"]["approved"]
 
+    def test_oversized_managed_key_clears_the_residual_item(
+        self, temp_home, block_real_keychain
+    ):
+        s = _macos_switcher()
+        item = (CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE, macos_keychain.keychain_account_name())
+        block_real_keychain.set_password(*item, API_KEY)
+        key = API_KEY + "x" * macos_keychain.SECURITY_STDIN_LINE_LIMIT
+
+        s._write_credentials(key)
+
+        assert _read_global_config()["primaryApiKey"] == key
+        assert block_real_keychain.get_password(*item) is None
+        assert s._store._file_mode_is_ours is False
+        assert s._read_credentials() == key
+
     def test_read_credentials_from_managed_keychain(self, temp_home, block_real_keychain):
         store = block_real_keychain
         s = _macos_switcher()

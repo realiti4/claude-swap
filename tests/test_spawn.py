@@ -237,7 +237,7 @@ class TestCallSites:
             macos_keychain.get_password("svc", "acct")
         with pytest.raises(macos_keychain.KeychainError):
             macos_keychain.set_password("svc", "acct", "value")
-        with pytest.raises(macos_keychain.KeychainError):
+        with pytest.raises(macos_keychain.KeychainPayloadTooLarge):
             macos_keychain.set_password(
                 "svc", "acct", "v" * (macos_keychain.SECURITY_STDIN_LINE_LIMIT + 1)
             )
@@ -247,7 +247,6 @@ class TestCallSites:
             ["/usr/bin/security", "find-generic-password"],
             ["/usr/bin/security", "find-generic-password"],
             ["/usr/bin/security", "-i"],
-            ["/usr/bin/security", "add-generic-password"],
             ["/usr/bin/security", "delete-generic-password"],
         ]
 
@@ -263,7 +262,7 @@ class TestCallSites:
                 lambda _: macos_keychain.set_password(
                     "svc", "acct", "v" * macos_keychain.SECURITY_STDIN_LINE_LIMIT
                 ),
-                2,
+                0,
             ),
             (lambda _: macos_keychain.delete_password("svc", "acct"), 2),
             (
@@ -279,7 +278,7 @@ class TestCallSites:
             "get",
             "exists",
             "set-stdin",
-            "set-argv",
+            "set-too-large",
             "delete",
             "auth-status",
             "open",
@@ -296,7 +295,11 @@ class TestCallSites:
 
         monkeypatch.setattr(sys, "platform", "linux")
         monkeypatch.setattr(spawn.subprocess, "run", killed)
-        with contextlib.suppress(macos_keychain.KeychainError, desktop.DesktopError):
+        with contextlib.suppress(
+            macos_keychain.KeychainError,
+            macos_keychain.KeychainPayloadTooLarge,
+            desktop.DesktopError,
+        ):
             call(tmp_path)
         assert len(calls) == runs
 
