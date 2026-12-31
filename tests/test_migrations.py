@@ -192,6 +192,24 @@ class TestMacosKeyringToSecurity:
         legacy = block_real_keychain.get_password(KEYRING_SERVICE, LEGACY_USER)
         assert legacy == (login if newer else None)
 
+    def test_an_unverified_file_copy_is_dropped_so_the_next_run_retries(
+        self, temp_home, block_real_keychain, monkeypatch
+    ):
+        switcher = _make_switcher(temp_home, Platform.MACOS)
+        _seed_sequence(switcher, {"1": {"email": EMAIL}})
+        login = "v" * SECURITY_STDIN_LINE_LIMIT
+        block_real_keychain.data[(KEYRING_SERVICE, LEGACY_USER)] = login
+
+        with monkeypatch.context() as patched:
+            patched.setattr(switcher, "read_account_credentials", lambda *_: "garbled")
+            with pytest.raises(MigrationIncomplete):
+                migrations.migrate_macos_keyring_to_security(switcher)
+        assert block_real_keychain.get_password(KEYRING_SERVICE, LEGACY_USER) == login
+
+        assert migrations.migrate_macos_keyring_to_security(switcher) is True
+        assert switcher._read_account_credentials("1", EMAIL) == login
+        assert block_real_keychain.get_password(KEYRING_SERVICE, LEGACY_USER) is None
+
     def test_canonical_wins_and_the_stale_none_duplicate_is_removed(
         self, temp_home, block_real_keychain
     ):

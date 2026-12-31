@@ -224,6 +224,13 @@ def migrate_macos_keyring_to_security(switcher: "ClaudeAccountSwitcher") -> bool
                 "via purge"
             )
 
+    def _drop_copy(account_num: str, email: str, in_file: bool) -> None:
+        """Drop an unverified copy, so the retry rewrites it from the legacy item."""
+        if in_file:
+            switcher._store._backup_enc_path(account_num, email).unlink(missing_ok=True)
+        else:
+            switcher._delete_backup_keychain_quiet(account_num, email)
+
     migrated = 0
     failed = 0
 
@@ -278,7 +285,7 @@ def migrate_macos_keyring_to_security(switcher: "ClaudeAccountSwitcher") -> bool
             )
             # A partial/garbage security item must not shadow the still-intact
             # legacy entry. Drop it; the retry rewrites it.
-            switcher._delete_backup_keychain_quiet(account_num, email)
+            _drop_copy(account_num, email, in_file=not fits)
             failed += 1
             continue
 
@@ -287,7 +294,7 @@ def migrate_macos_keyring_to_security(switcher: "ClaudeAccountSwitcher") -> bool
                 f"macos_keyring_to_security: read-back mismatch for {canonical}; "
                 "discarding the security item and leaving the legacy entry in place"
             )
-            switcher._delete_backup_keychain_quiet(account_num, email)
+            _drop_copy(account_num, email, in_file=not fits)
             failed += 1
             continue
 
