@@ -378,7 +378,9 @@ class TestNextBest:
         ]
         plain, _width = await _candidates(tmp_path, accounts, (100, 40))
         assert "re-login" not in plain
-        assert "   2  a@example.com  5h " in plain  # the name is not padded
+        # Padded to the 31 columns of the longer address and no further: no
+        # room is held for a note.
+        assert f"   2  {'a@example.com':<31}  5h " in plain
 
     @pytest.mark.asyncio
     async def test_due_note_ends_the_row_and_steps_down_when_narrow(self, tmp_path, fake_engine):
@@ -393,6 +395,44 @@ class TestNextBest:
         assert len(rows) == 2
         assert all(cell_len(row) <= width for row in rows)
         assert all(row.endswith("% used  re-login in 5d") for row in rows)
+
+    @pytest.mark.asyncio
+    async def test_due_note_stays_where_padding_would_push_it_out(self, tmp_path, fake_engine):
+        # At 80 columns #2 has room for the full note where it stands, not at
+        # the column of the 40-column addresses.
+        short, longer = "due@example.com", "not-due@example.com"
+        accounts = [
+            make_account(1, active=True, email="active@example.com"),
+            _replace_login(make_account(2, email=short), time.time() + DUE),
+            make_account(3, email=longer),
+        ] + [make_account(n, email=f"{'x' * 27}{n}@example.com") for n in (4, 5)]
+        plain, _width = await _candidates(tmp_path, accounts, (80, 24))
+        assert f"   2  {short}  5h  25% used  re-login in 5d 12h\n" in plain
+        assert f"   3  {longer:<40}  5h  25% used\n" in plain
+
+    @pytest.mark.asyncio
+    async def test_a_row_left_unpadded_widens_no_other_gap(self, tmp_path, fake_engine):
+        # At 80 columns #2 (Fable) has no room at the 35-column addresses, so
+        # its longer label must not cost #3, or the others, their gap.
+        (tmp_path / "settings.json").write_text(
+            '{"schemaVersion": 1, "autoswitch": {"model": "Fable"}}'
+        )
+        due = time.time() + DUE
+        fable, five_hour = f"{'a' * 8}@example.com", f"{'b' * 10}@example.com"
+        longer = [f"{'x' * 22}{n}@example.com" for n in (4, 5, 6)]
+        accounts = [
+            make_account(1, active=True, email="active@example.com"),
+            _replace_login(
+                make_account(2, email=fable, entry=make_entry(10.0, 5.0, scoped=[("Fable", 50.0)])),
+                due,
+            ),
+            _replace_login(make_account(3, email=five_hour), due),
+        ] + [make_account(n, email=email) for n, email in zip((4, 5, 6), longer)]
+        plain, _width = await _candidates(tmp_path, accounts, (80, 24))
+        rows = plain.splitlines()
+        assert f"   3  {five_hour:<35}  5h  25% used  re-login in 5d 12h" in rows
+        assert f"   4  {longer[0]}  5h  25% used" in rows
+        assert f"   2  {fable}  Fable  50% used  re-login in 5d 12h" in rows
 
 
 # ---------------------------------------------------------------------------

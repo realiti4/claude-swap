@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+from rich.cells import cell_len
 
 from claude_swap import pin
 from claude_swap.autoswitch import ConfigWarningEvent, NoSwitchEvent, SwitchEvent
@@ -2552,10 +2553,276 @@ class TestAutoScreen:
             from textual.widgets import Static
 
             plain = app.screen.query_one("#candidates", Static).render().plain
-            rows = plain.splitlines()[1:]
+            rows = plain.splitlines()[2:]  # after the title and the heading
             # Ranked last, as an account without a binding window is.
             assert rows[0].endswith("user3@example.com  5h  42% used")
-            assert rows[1].endswith("user2@example.com  $$ 95%")
+            assert rows[1].endswith("user2@example.com  $$  95%")
+
+    @pytest.mark.parametrize("columns", [80, 140])
+    async def test_candidates_line_up_in_columns(
+        self, tmp_path, fake_engine, columns
+    ):
+        """Usage starts at one column and the percentages stand under each
+        other. #8 fits an 80-column box only as it is, so it stays unpadded
+        there and no row takes a second line."""
+        (tmp_path / "settings.json").write_text(json.dumps({
+            "schemaVersion": 1,
+            "autoswitch": {"threshold": 85, "weeklyThreshold": 97, "model": "Fable"},
+        }))
+        emails = {
+            "2": "abcd@example.com",
+            "3": "a" * 23 + "@example.com",
+            "4": "\uff41\uff42@example.com",  # two columns a character
+            "5": "spend-only@example.com",
+            "6": "an-api-key@example.com",
+            "7": "no-figures@example.com",
+            "8": "x" * 33 + "@example.com",
+        }
+        entries = {
+            "2": make_entry(42.0, 10.0),
+            "3": make_entry(5.0, 93.0),
+            "4": make_entry(10.0, 5.0, scoped=[("Fable", 95.0)]),
+            "5": make_entry(None, None, spend=_spend(95.0)),
+            "6": make_entry(sentinel=USAGE_API_KEY),
+            "7": make_entry(None, None),
+            "8": make_entry(42.0, 10.0),
+        }
+        fake = FakeSwitcher(
+            # Over its line: the list carries no note above its rows.
+            [make_account(1, active=True, entry=make_entry(95.0))]
+            + [make_account(n, email=emails[n], entry=entries[n]) for n in emails],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(columns, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            from textual.widgets import Static
+
+            box = app.screen.query_one("#candidates", Static)
+            lines = box.render().plain.splitlines()[1:]
+            rows = {line.split()[0]: line for line in lines}
+            assert len(lines) == len(emails) == box.size.height - 1
+            assert all(cell_len(row) <= box.size.width for row in lines)
+            if columns == 80:
+                assert rows.pop("8") == f"   8  {emails['8']}  5h  42% used (line 85%)"
+            starts, ends = set(), set()
+            for number, row in rows.items():
+                usage = row.partition(emails[number])[2].lstrip()
+                starts.add(cell_len(row) - cell_len(usage))
+                if "%" in usage:
+                    ends.add(cell_len(row[: row.index("%")]))
+            longest = max(cell_len(emails[number]) for number in rows)
+            assert starts == {len("   2  ") + longest + len("  ")}
+            assert len(ends) == 1
+
+    async def test_candidates_are_padded_again_when_the_terminal_narrows(
+        self, tmp_path, fake_engine, monkeypatch
+    ):
+        from textual.widgets import Static
+
+        from claude_swap.tui.app import CswapApp
+
+        # No poll: only the resize can redraw the list.
+        monkeypatch.setattr(CswapApp, "POLL_INTERVAL_S", 3600)
+        (tmp_path / "settings.json").write_text(json.dumps({
+            "schemaVersion": 1, "autoswitch": {"model": "Fable"},
+        }))
+        long_label = make_entry(10.0, 5.0, scoped=[("Fable", 50.0)])
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True),
+                make_account(2, email="abcd@example.com"),
+                make_account(3, email="abcde@example.com"),
+                make_account(4, email="x" * 45 + "@example.com", entry=long_label),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            box = app.screen.query_one("#candidates", Static)
+            short = "   2  abcd@example.com"
+            assert f"{short}{' ' * 41}  5h     25% used" in box.render().plain
+            await pilot.resize_terminal(80, 40)
+            await pilot.pause()
+            # #4 has no room here, so its longer label widens no other gap.
+            assert f"{short}   5h  25% used" in box.render().plain
+
+    async def test_leaving_with_a_redraw_pending(
+        self, tmp_path, fake_engine, monkeypatch
+    ):
+        """Esc can land between a resize, the first layout's included, and the
+        redraw it schedules."""
+        from claude_swap.tui.autoview import AutoScreen
+
+        on_resize = AutoScreen.on_resize
+
+        def resize_then_leave(screen):
+            on_resize(screen)
+            screen.app.pop_screen()
+
+        monkeypatch.setattr(AutoScreen, "on_resize", resize_then_leave)
+        fake = FakeSwitcher(
+            [make_account(1, active=True), make_account(2)], tmp_path
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            assert app.return_code is None
+            assert not isinstance(app.screen, AutoScreen)
+
+    async def _panel(self, tmp_path, strategy: str, accounts: list) -> list[str]:
+        """The 'Next best' panel's lines."""
+        from textual.widgets import Static
+
+        (tmp_path / "settings.json").write_text(json.dumps({
+            "schemaVersion": 1, "autoswitch": {"strategy": strategy},
+        }))
+        app = make_app(FakeSwitcher(accounts, tmp_path))
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            return app.screen.query_one("#candidates", Static).render().plain.split("\n")
+
+    @staticmethod
+    def _weekly(pct5: float, days: float, pct7: float = 10.0) -> UsageEntry:
+        """A reading whose weekly window resets ``days`` ahead."""
+        entry = make_entry(pct5, pct7)
+        entry.last_good["seven_day"]["resets_at"] = _iso_in(days * 86400)
+        return entry
+
+    async def test_candidates_list_the_engines_pick_first(
+        self, tmp_path, fake_engine
+    ):
+        lines = await self._panel(
+            tmp_path, "weekly-first",
+            [
+                make_account(1, active=True, entry=self._weekly(95.0, 5)),
+                make_account(2, entry=self._weekly(10.0, 4)),  # most room
+                make_account(3, entry=self._weekly(40.0, 1)),  # soonest reset
+                make_account(4, entry=self._weekly(100.0, 2)),
+            ],
+        )
+
+        assert [line.split()[1] for line in lines[1:]] == [
+            f"user{n}@example.com" for n in (3, 2, 4)
+        ]
+        # An account the engine passes over keeps its row as it is.
+        assert lines[3] == "   4  user4@example.com  5h 100% used"
+
+    @pytest.mark.parametrize(
+        ("strategy", "order"),
+        [
+            ("best", (4, 2, 3)),
+            # Who would follow first: "4" is disabled, "3" is spent.
+            ("weekly-first", (2, 4, 3)),
+            ("consume-first", (2, 4, 3)),
+            ("priority-consume-first", (2, 4, 3)),
+        ],
+    )
+    async def test_candidates_below_the_line_say_the_engine_stays(
+        self, tmp_path, fake_engine, strategy, order
+    ):
+        lines = await self._panel(
+            tmp_path, strategy,
+            [
+                make_account(1, active=True, entry=self._weekly(20.0, 2)),
+                make_account(2, entry=self._weekly(60.0, 3)),
+                make_account(3, entry=self._weekly(10.0, 0.5, 100.0)),  # spent
+                make_account(4, entry=self._weekly(10.0, 1), disabled=True),
+            ],
+        )
+
+        assert lines[1] == "  active account below its line: staying"
+        assert [line.split()[1] for line in lines[2:]] == [
+            f"user{n}@example.com" for n in order
+        ]
+
+    async def test_candidates_go_by_headroom_when_nobody_would_follow(
+        self, tmp_path, fake_engine
+    ):
+        lines = await self._panel(
+            tmp_path, "weekly-first",
+            [
+                make_account(1, active=True, entry=self._weekly(20.0, 2)),
+                make_account(2, entry=self._weekly(100.0, 1)),
+                make_account(3, entry=self._weekly(10.0, 3), disabled=True),
+                make_account(4, entry=self._weekly(10.0, 0.5, 100.0)),
+            ],
+        )
+
+        assert lines[1] == "  active account below its line: staying"
+        # However soon a weekly window resets.
+        assert [line.split()[1] for line in lines[2:]] == [
+            f"user{n}@example.com" for n in (3, 2, 4)
+        ]
+
+    async def test_candidates_put_spent_accounts_last_by_when_they_return(
+        self, tmp_path, fake_engine
+    ):
+        no_reset = make_entry(10.0, 100.0)
+        del no_reset.last_good["seven_day"]["resets_at"]
+        # Spent on both windows: the dated 5h does not say when it returns.
+        half_dated = make_entry(100.0, 100.0)
+        del half_dated.last_good["seven_day"]["resets_at"]
+        # Its reset has passed, and it has not been read since.
+        passed = self._weekly(10.0, -1, 100.0)
+        lines = await self._panel(
+            tmp_path, "weekly-first",
+            [
+                make_account(1, active=True, entry=self._weekly(20.0, 2)),
+                make_account(2, entry=self._weekly(10.0, 3, 100.0)),
+                make_account(3, entry=no_reset),
+                make_account(4, entry=self._weekly(10.0, 1, 100.0)),
+                # Room, over its own line. Disabled, so the engine does not
+                # name it.
+                dataclasses.replace(
+                    make_account(5, entry=self._weekly(80.0, 4), disabled=True),
+                    policy=AccountPolicy(threshold=50.0),
+                ),
+                make_account(6, entry=half_dated),
+                make_account(7, entry=passed),
+            ],
+        )
+
+        assert [line.split()[1] for line in lines[2:]] == [
+            f"user{n}@example.com" for n in (5, 7, 4, 2, 3, 6)
+        ]
+
+    @pytest.mark.parametrize(
+        ("active", "heading"),
+        [
+            ({"entry": make_entry(95.0)}, "no candidate qualifies"),
+            (
+                {"entry": dataclasses.replace(
+                    make_entry(70.0, age_s=3600), last_error="http-429",
+                    consecutive_failures=1, trust_extended=True,
+                )},
+                "no candidate qualifies on the last readings",
+            ),
+            ({"active": False}, "no managed active account: nothing judged"),
+            (
+                {"kind": "api_key"},
+                "active account is an API key with no quota to watch: "
+                "nothing judged",
+            ),
+        ],
+    )
+    async def test_candidates_say_why_nobody_ranks(
+        self, tmp_path, fake_engine, active, heading
+    ):
+        lines = await self._panel(
+            tmp_path, "best",
+            [
+                make_account(1, **{"active": True, **active}),
+                make_account(2, entry=make_entry(100.0, age_s=250)),
+            ],
+        )
+
+        assert lines[1] == f"  {heading}"
 
 
 class _ContendedFakeEngine:

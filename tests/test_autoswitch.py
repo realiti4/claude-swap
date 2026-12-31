@@ -35,6 +35,7 @@ from claude_swap.autoswitch import (
 )
 from claude_swap.exceptions import ConfigError, LockError, TargetSlotError
 from claude_swap.json_output import (
+    USAGE_API_KEY,
     USAGE_FOREIGN_CREDENTIAL,
     USAGE_TOKEN_EXPIRED,
     error_envelope,
@@ -46,6 +47,7 @@ from claude_swap.models import Platform
 from claude_swap.process_detection import ClaudeSession
 from claude_swap.settings import AutoSwitchSettings, settings_path
 from claude_swap.switcher import ClaudeAccountSwitcher
+from claude_swap.tui import data as tui_data
 
 
 class FakeClock:
@@ -10309,3 +10311,186 @@ def _seed_org_twin(h, num, email, org):
     d = h.switcher._get_sequence_data()
     d["accounts"][str(num)]["organizationUuid"] = org
     h.switcher._write_json(h.switcher.sequence_file, d)
+
+
+# id: (settings, "5h pct / 7d pct / days to the weekly reset" per account,
+#      the account the tick takes)
+_PARITY = {
+    "best": ({}, ["95/20/5", "40/40/1", "10/10/3"], "3"),
+    "weekly-first": (
+        {"strategy": "weekly-first"}, ["95/20/5", "40/40/1", "10/10/3"], "2"),
+    "consume-first": (
+        {"strategy": "consume-first"}, ["20/20/5", "40/40/1", "10/10/3"], "2"),
+    "priority": (
+        {"strategy": "priority-consume-first"},
+        ["95/20/5", "10/10/1", "40/40/3"], "3"),
+    "own-line": ({}, ["60/20/5", "40/40/1", "10/10/3"], "3"),
+    "disabled-peer": ({}, ["95/20/5", "40/40/1", "10/10/3"], "2"),
+    "quarantined-peer": ({}, ["95/20/5", "40/40/1", "10/10/3"], "2"),
+    "ended-login-peer": ({}, ["95/20/5", "40/40/1", "10/10/3"], "2"),
+    "just-left": (
+        {"strategy": "consume-first"}, ["20/20/5", "10/10/1", "40/10/3"], "3"),
+    "bar-leaves-nothing": (
+        {"strategy": "consume-first"}, ["20/20/5", "18/10/1", "96/10/3"], "2"),
+    "api-key-last": (
+        {"include_api_key_accounts": True},
+        ["100/20/5", "100/20/1", "api"], "3"),
+    "unreadable-active": (
+        {"unhealthy_ticks": 1}, ["none", "40/40/1", "10/10/3"], "3"),
+    "rate-limited-active": (
+        {"unhealthy_ticks": 1, "strategy": "weekly-first"},
+        ["blind", "40/40/1", "10/10/3"], "2"),
+}
+
+
+@pytest.mark.parametrize("case", _PARITY)
+def test_the_screen_ranks_first_what_a_tick_takes(temp_home: Path, case: str):
+    settings, readings, expected = _PARITY[case]
+    h = EngineHarness(temp_home, **settings)
+    for num in (1, 2, 3):
+        h.seed(num, f"user{num}@example.com")
+    h.make_live("user1@example.com", 1)
+    h.engine = h._make_engine(dry_run=True)
+    entries = {}
+    for num, reading in zip("123", readings):
+        if reading == "api":
+            data = h.switcher._get_sequence_data()
+            data["accounts"][num]["kind"] = "api_key"
+            h.switcher._write_json(h.switcher.sequence_file, data)
+            entries[num] = UsageEntry(sentinel=USAGE_API_KEY)
+        elif reading == "none":
+            entries[num] = UsageEntry()
+        elif reading == "blind":
+            entries[num] = UsageEntry(
+                last_good=_usage(30.0), fetched_at=h.clock.now - 3600,
+                age_s=3600.0, last_error="http-429", consecutive_failures=1,
+                trust_extended=True,
+            )
+        else:
+            pct5, pct7, days = map(float, reading.split("/"))
+            reset = _iso_at(h.clock.now + days * 86400)
+            entries[num] = _entry_for(_usage7(pct5, pct7, reset), h.clock.now)
+    h.switcher.set_account_priority("3", 100)
+    state: dict = {}
+    if case == "own-line":
+        h.switcher.set_account_threshold("1", 50)
+    elif case == "disabled-peer":
+        h.switcher.set_account_disabled("3", True)
+    elif case == "quarantined-peer":
+        state = {"quarantine": {"3": {"reason": "invalid_grant"}}}
+    elif case == "ended-login-peer":
+        ended = int((min(time.time(), h.clock.now) - 86400) * 1000)
+        h.switcher._write_account_credentials(
+            "3", "user3@example.com",
+            json.dumps({"claudeAiOauth": {
+                "accessToken": "sk-3", "refreshToken": "rt-3",
+                "refreshTokenExpiresAt": ended,
+            }}),
+        )
+    elif case in ("just-left", "bar-leaves-nothing"):
+        # Left "2" at what it holds now ("just-left"), or at less, so it has
+        # recovered and the bar lifts once nothing else ranks.
+        state = {
+            "lastSwitchFrom": 2, "lastSwitchTo": "1", "lastSwitchAt": 0,
+            "leftTrigger": "consume-first",
+            "leftHeadroom": 90.0 if case == "just-left" else 50.0,
+            "leftRecoveryAt": h.clock.now + 3600,
+        }
+    (h.switcher.backup_dir / "autoswitch_state.json").write_text(json.dumps(state))
+
+    with patch.object(h.switcher, "_collect_usage_entries", return_value=entries):
+        snap = h.switcher.accounts_snapshot(fetch=set())
+    ordered, _note = tui_data.rank_switch_candidates(
+        snap, h.settings, h.clock.now, snap.active_number,
+        state=tui_data.read_engine_state(h.switcher.backup_dir),
+    )
+    h.tick_with_entries(entries)
+
+    picked = [str(e.to_ref["number"]) for e in h.events if isinstance(e, SwitchEvent)]
+    assert picked == [expected], h.events
+    assert ordered[:1] == picked, ordered
+
+
+# id: (settings, the active account's own line, its (5h, 7d, Fable) figures as
+#      they are, and with it at its line)
+_FOLLOWS = {
+    "5h": ({}, None, (50, 20), (90, 20)),
+    "7d": ({}, None, (20, 50), (20, 90)),
+    "own-line": ({"weekly_threshold": 95}, 70, (60, 20), (70, 20)),
+    "weekly-line": ({"weekly_threshold": 95}, 70, (20, 60), (20, 95)),
+    "model-binds-without-a-5h-figure": (
+        {"model": "Fable"}, None, (None, 10, 50), (None, 10, 90)),
+}
+
+
+def _who_follows(
+    temp_home: Path, strategy: str, settings: dict, own_line: int | None,
+    figures: tuple, at_line: tuple, peer_figures: tuple,
+) -> tuple[list[str], list[str]]:
+    """``(ordered, picked)``: the screen's rows while "1" stays on ``figures``,
+    and whom a check takes once it reads ``at_line``. The peers are "2" up, and
+    the weekly resets run in number order."""
+    h = EngineHarness(temp_home, strategy=strategy, **settings)
+    for num in range(1, len(peer_figures) + 2):
+        h.seed(num, f"user{num}@example.com")
+    h.make_live("user1@example.com", 1)
+    h.engine = h._make_engine(dry_run=True)
+    h.switcher.set_account_priority("1", 100)
+    h.switcher.set_account_priority("2", 50)
+    if own_line:
+        h.switcher.set_account_threshold("1", own_line)
+
+    def entry(days: int, pct5, pct7, fable=None) -> UsageEntry:
+        usage = _usage7(pct5, pct7, _iso_at(h.clock.now + days * 86400))
+        if fable is not None:
+            usage["scoped"] = [{"name": "Fable", "pct": fable}]
+        return _entry_for(usage, h.clock.now)
+
+    peers = {str(num): entry(num, *pcts) for num, pcts in enumerate(peer_figures, 2)}
+    entries = {"1": entry(1, *figures), **peers}
+
+    with patch.object(h.switcher, "_collect_usage_entries", return_value=entries):
+        snap = h.switcher.accounts_snapshot(fetch=set())
+    ordered, note = tui_data.rank_switch_candidates(
+        snap, h.settings, h.clock.now, snap.active_number, state={},
+    )
+    assert note == tui_data.STAYING
+    h.tick_with_entries(entries)
+    assert not [e for e in h.events if isinstance(e, SwitchEvent)], h.events
+    h.tick_with_entries({"1": entry(1, *at_line), **peers})
+
+    picked = [str(e.to_ref["number"]) for e in h.events if isinstance(e, SwitchEvent)]
+    return ordered, picked
+
+
+@pytest.mark.parametrize("case", _FOLLOWS)
+@pytest.mark.parametrize(
+    ("strategy", "expected"),
+    [("best", "4"), ("weekly-first", "3"), ("consume-first", "3"),
+     ("priority-consume-first", "3")],
+)
+def test_next_best_names_who_follows(
+    temp_home: Path, strategy: str, expected: str, case: str
+):
+    """While the engine stays, the first row is whom a check takes once the
+    active account is at its line. Under ``best`` the rows go by headroom."""
+    # Headroom 4, 3, 2. "2" is over its line.
+    ordered, picked = _who_follows(
+        temp_home, strategy, *_FOLLOWS[case], ((95, 10), (40, 20), (10, 30))
+    )
+
+    assert picked == [expected]
+    assert ordered[:1] == ([] if strategy == "best" else picked), ordered
+
+
+@pytest.mark.parametrize("strategy", ["consume-first", "weekly-first"])
+def test_next_best_names_who_follows_a_model_window(temp_home: Path, strategy: str):
+    """A per-model window binds the active account under a weekly line, and each
+    peer is over one of its lines with a few points left."""
+    ordered, picked = _who_follows(
+        temp_home, strategy, {"model": "Fable", "weekly_threshold": 97}, None,
+        (10, 20, 80), (10, 20, 97), ((10, 98), (94, 10)),
+    )
+
+    assert picked == ["3"]
+    assert ordered[:1] == picked, ordered
