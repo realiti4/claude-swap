@@ -9839,6 +9839,74 @@ class TestUsageAwareSwitch:
     def _usage(pct: float) -> dict:
         return {"five_hour": {"pct": pct}, "seven_day": {"pct": 0.0}}
 
+    @pytest.mark.parametrize(
+        ("strategy", "capped", "pcts", "lands", "said"),
+        [
+            ("best", "2", (50, None, 40), 3, ""),
+            ("best", "1", (None, 50, 40), 3, ""),
+            ("best", "1", (None, 100, 100), 1, "usage limits or session caps"),
+            ("best", "2", (103, None, 100), 3, ""),
+            ("next-available", "2", (0, None, 40), 3, "Account-2 (at session cap)"),
+            ("next-available", "23", (0, None, None), 1, "limit or session cap"),
+        ],
+    )
+    def test_a_strategy_never_picks_an_account_at_its_session_cap(
+        self, temp_home: Path, capsys, strategy, capped, pcts, lands, said
+    ):
+        """A ``None`` pct is an account with five-hour usage at 55%."""
+        s = self._setup(temp_home)
+        for num in (1, 2, 3):
+            self._seed(s, num, f"{num}@example.com")
+        self._make_live(temp_home, "1@example.com", 1)
+        for num in capped:
+            s.set_account_session_cap(num, 50)
+        at_cap = {"five_hour": {"pct": 55.0}, "seven_day": {"pct": 0.0}}
+        usage = {
+            str(num): at_cap if pct is None else self._usage(pct)
+            for num, pct in enumerate(pcts, 1)
+        }
+        with patch.object(s, "_usage_by_account", return_value=usage), \
+             patch.object(s, "list_accounts"):
+            s.switch(strategy=strategy)
+
+        assert s._get_sequence_data()["activeAccountNumber"] == lands
+        assert said in "".join(capsys.readouterr())
+
+    @pytest.mark.parametrize("json_output", [False, True])
+    @pytest.mark.parametrize("how", ["direct", "rotation", "no-live-login"])
+    def test_a_switch_onto_a_capped_account_is_made_and_warned_about(
+        self, temp_home: Path, capsys, json_output, how
+    ):
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com")
+        if how == "no-live-login":
+            s.set_account_disabled("1", True)
+        else:
+            self._make_live(temp_home, "a@example.com", 1)
+        s.set_account_session_cap("2", 90)
+        stored = {"2": UsageEntry(
+            last_good={"five_hour": {"pct": 92.0}}, fetched_at=0.0, age_s=0.0
+        )}
+        with patch.object(
+            s, "usage_entries_by_account", return_value=stored
+        ) as read, patch.object(s, "list_accounts"):
+            result = (
+                s.switch_to("2", json_output=json_output) if how == "direct"
+                else s.switch(json_output=json_output)
+            )
+
+        assert s._get_sequence_data()["activeAccountNumber"] == 2
+        note = (
+            "Account-2 is at its session cap (5h 92% >= 90%); a running "
+            "auto-switch leaves it at its next check."
+        )
+        if json_output:
+            assert note in result["warnings"]
+        else:
+            assert note in capsys.readouterr().err
+        assert read.call_args.kwargs == {"fetch": set()}
+
     def test_best_switches_to_more_headroom(self, temp_home: Path):
         s = self._setup(temp_home)
         self._seed(s, 1, "a@example.com")

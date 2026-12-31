@@ -18,6 +18,8 @@ from claude_swap.models import (
     ACCOUNT_PRIORITY_MAX,
     ACCOUNT_THRESHOLD_MAX,
     ACCOUNT_THRESHOLD_MIN,
+    ACCOUNT_SESSION_CAP_MAX,
+    ACCOUNT_SESSION_CAP_MIN,
 )
 from claude_swap.printer import (
     abbreviate_path,
@@ -1180,7 +1182,7 @@ Examples:
 
 
 def _threshold_command(argv: list[str]) -> None:
-    """Handle `cswap threshold [NUM|EMAIL|ALIAS] [PCT] [--unset]`.
+    """Handle `cswap threshold [NUM|EMAIL|ALIAS] [PCT] [--unset] [--session-cap]`.
 
     With no arguments, prints the global `autoswitch.threshold` and every
     per-account override. Otherwise sets (or, with --unset, removes) one
@@ -1188,8 +1190,8 @@ def _threshold_command(argv: list[str]) -> None:
     for the same reason as `alias`: the main parser's required
     mutually-exclusive group cannot hold a positional subcommand.
 
-    The value is validated inside `set_account_threshold`, before any file is
-    touched, so a rejected value leaves `sequence.json` byte-identical.
+    The value is validated inside the setter, before any file is touched, so a
+    rejected value leaves `sequence.json` byte-identical.
     """
     parser = argparse.ArgumentParser(
         prog="cswap threshold",
@@ -1205,9 +1207,11 @@ Examples:
   cswap threshold 2 85
   cswap threshold user@example.com 99.9
   cswap threshold 2 --unset           # back to the global default
+  cswap threshold 2 80 --session-cap   # rotate away at 80% five-hour usage
   cswap threshold                     # list the global default and overrides
 
 Valid range: {ACCOUNT_THRESHOLD_MIN:g}-{ACCOUNT_THRESHOLD_MAX:g} (percent used).
+With --session-cap: {ACCOUNT_SESSION_CAP_MIN:g}-{ACCOUNT_SESSION_CAP_MAX:g}, where {ACCOUNT_SESSION_CAP_MAX:g} is no cap.
         """,
     )
     parser.add_argument(
@@ -1228,6 +1232,10 @@ Valid range: {ACCOUNT_THRESHOLD_MIN:g}-{ACCOUNT_THRESHOLD_MAX:g} (percent used).
     parser.add_argument(
         "--unset", action="store_true", help="Remove the account's override"
     )
+    parser.add_argument(
+        "--session-cap", action="store_true",
+        help="Set or unset the ceiling on the account's five-hour window instead",
+    )
     parser.add_argument("--debug", action="store_true", help="Enable debug logging")
     args = parser.parse_args(argv)
 
@@ -1246,11 +1254,14 @@ Valid range: {ACCOUNT_THRESHOLD_MIN:g}-{ACCOUNT_THRESHOLD_MAX:g} (percent used).
             _print_threshold_table(switcher)
             return
 
-        switcher.set_account_threshold(
-            args.account, None if args.unset else args.threshold
+        setter = (
+            switcher.set_account_session_cap
+            if args.session_cap
+            else switcher.set_account_threshold
         )
+        setter(args.account, None if args.unset else args.threshold)
     except ValueError as e:
-        # normalize_account_threshold's message; it always names the range.
+        # The validator's message; it always names the range.
         error(f"Error: {e}")
         sys.exit(1)
     except ClaudeSwitchError as e:
@@ -1262,7 +1273,7 @@ Valid range: {ACCOUNT_THRESHOLD_MIN:g}-{ACCOUNT_THRESHOLD_MAX:g} (percent used).
 
 
 def _print_threshold_table(switcher: ClaudeAccountSwitcher) -> None:
-    """Print the global switch-away threshold and every per-account override.
+    """Print the global switch-away threshold, the overrides and the session caps.
 
     The global line is printed unconditionally: an operator reading a list of
     overrides needs to know what the accounts *without* one are using.
@@ -1273,19 +1284,20 @@ def _print_threshold_table(switcher: ClaudeAccountSwitcher) -> None:
     print(bolded("Switch-away thresholds:"))
     print(f"  {dimmed('global default')}  {default:g}%")
 
-    rows = sorted(
-        (
-            (num, policy.threshold)
-            for num, policy in switcher.account_policies().items()
-            if policy.threshold is not None
-        ),
+    policies = sorted(
+        switcher.account_policies().items(),
         key=lambda row: (not row[0].isdigit(), int(row[0]) if row[0].isdigit() else 0),
     )
+    rows = [(n, p.threshold) for n, p in policies if p.threshold is not None]
     if not rows:
         print(dimmed("  No per-account overrides set"))
-        return
     for num, value in rows:
         print(f"  Account-{num}  {value:g}%")
+    caps = [(n, p.session_cap) for n, p in policies if p.session_cap is not None]
+    if caps:
+        print(bolded("Session caps:"))
+        for num, value in caps:
+            print(f"  Account-{num}  {value:g}%")
 
 
 def _priority_command(argv: list[str]) -> None:
@@ -2253,6 +2265,7 @@ Commands:
   %(prog)s disable <num|email>        hold an account out of auto-rotation
   %(prog)s enable <num|email>         return a disabled account to rotation
   %(prog)s threshold <num|email> <pct>  set one account's switch-away point
+  %(prog)s threshold <num|email> <pct> --session-cap  cap its five-hour window
   %(prog)s threshold <num|email> --unset  clear it (use the global default)
   %(prog)s threshold                  list the global default and overrides
   %(prog)s priority <num|email> <tier>  set priority (higher first; default 0)
