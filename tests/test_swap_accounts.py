@@ -275,6 +275,39 @@ class TestSwapAccounts:
         # Clean rollback: no staged copies left behind either.
         assert not list(switcher.credentials_dir.glob(".swap-staging-*"))
 
+    def _same_email_slots(self, switcher, data) -> str:
+        """Two slots sharing one email, each with a marked session profile."""
+        self._write(switcher, data)
+        email = "user@example.com"
+        switcher._write_account_credentials("1", email, "creds-org")
+        switcher._write_account_credentials("2", email, "creds-personal")
+        for num in ("1", "2"):
+            profile = switcher._session_dir(num, email)
+            profile.mkdir(parents=True, exist_ok=True)
+            (profile / "marker").write_text(f"SLOT-{num}-HISTORY")
+        return email
+
+    def _marker(self, switcher, num: str, email: str) -> str:
+        return (switcher._session_dir(num, email) / "marker").read_text()
+
+    def test_swap_aborted_in_staging_touches_neither_slot(
+        self, temp_home: Path, sample_sequence_data_with_org: dict
+    ):
+        """Staging can fail with nothing to roll back: no profile has moved,
+        and each key still holds its own slot's login.
+        """
+        switcher = ClaudeAccountSwitcher()
+        email = self._same_email_slots(switcher, sample_sequence_data_with_org)
+
+        # A leftover staging file is what makes staging refuse.
+        (switcher.credentials_dir / ".swap-staging-creds-1.json").write_text("{}")
+
+        with pytest.raises(ConfigError):
+            switcher.swap_accounts("1", "2")
+
+        assert self._marker(switcher, "1", email) == "SLOT-1-HISTORY"
+        assert self._marker(switcher, "2", email) == "SLOT-2-HISTORY"
+
     def test_write_json_publishes_only_after_chmod(
         self, temp_home: Path, sample_sequence_data: dict
     ):
@@ -786,6 +819,36 @@ class TestSwapSessionProfileKeychain:
         assert macos_keychain.get_password(services["2"], account) is None
 
 
+def test_a_session_that_starts_before_the_cleanup_keeps_its_title_off_the_log(
+    temp_home: Path, sample_sequence_data: dict, caplog
+):
+    switcher = ClaudeAccountSwitcher()
+    switcher._setup_directories()
+    switcher._write_json(switcher.sequence_file, sample_sequence_data)
+    # Migrate now, so that the only roster write left is the swap's.
+    switcher._get_sequence_data_migrated()
+    records = switcher._session_dir("1", "account1@example.com") / "sessions"
+    write_json = switcher._write_json
+
+    def write_then_start(path, data):
+        write_json(path, data)
+        records.mkdir(parents=True, exist_ok=True)
+        (records / f"{os.getpid()}.json").write_text(json.dumps(
+            {"pid": os.getpid(), "name": "a private title", "cwd": "/a/private/dir"}
+        ))
+
+    with patch.object(switcher, "_write_json", write_then_start):
+        switcher.swap_accounts("1", "2")
+
+    (line,) = [
+        r.getMessage() for r in caplog.records
+        if r.getMessage().startswith("Stale backup left")
+    ]
+    assert "live session-mode Claude instance" in line
+    assert "a private title" not in line
+    assert "/a/private/dir" not in line
+
+
 def _creds(token: str, expires_at: int) -> str:
     return json.dumps(
         {
@@ -875,9 +938,10 @@ class TestSwapAdoptsSessionCredentials:
             profile=_creds("fresh-2", 9999999999999),
         )
 
-        with pytest.raises(SessionError, match="could not be adopted"):
+        with pytest.raises(SessionError, match="could not be adopted") as raised:
             switcher.swap_accounts("1", "2")
 
+        assert "cswap login 1" in str(raised.value)
         data = switcher._get_sequence_data()
         assert data["accounts"]["1"]["email"] == "account1@example.com"
         assert data["accounts"]["2"]["email"] == "account2@example.com"

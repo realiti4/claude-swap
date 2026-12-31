@@ -29,6 +29,7 @@ batch, not one request.
 from __future__ import annotations
 
 import json
+import logging
 import time
 import uuid
 from collections.abc import Callable, Iterable
@@ -38,15 +39,22 @@ from pathlib import Path
 from claude_swap.locking import FileLock
 from claude_swap import oauth
 from claude_swap.poll_policy import (
+    ATTEMPT_WINDOW_S,
+    ATTEMPTS_PER_HOUR_MAX,
     EDGE_BACKOFF_S,
     EXHAUSTED_INTERVAL_S,
     JITTER_FRAC,
+    NO_PLAN_BACKOFF_S,
+    NO_PLAN_ERROR,
+    POST_429_MIN_INTERVAL_S,
     RECENT_429_WINDOW_S,
     RESET_SLACK_S,
     SERVE_TTL_S,
     parse_reset_ts,
 )
 from claude_swap.settings import atomic_write_json
+
+_logger = logging.getLogger("claude-swap")
 
 SCHEMA_VERSION = 2
 
@@ -247,14 +255,17 @@ class FetchRecord:
       None when the response carried no window data);
     - failure: ``error`` set (with optional ``retry_after_s``);
     - sentinel: ``sentinel`` set — a derived state ("token expired" with an
-      owner present, ...), recorded as a no-op: sentinels are re-derived every
-      pass and never persisted.
+      owner present, ...): sentinels are re-derived every pass and never
+      persisted.
     """
 
     usage: dict | None = None
     error: str | None = None
     retry_after_s: float | None = None
     sentinel: str | None = None
+    # On a sentinel: did the pass send a request for this account? One that
+    # sent none gives its attempt back to the hourly cap.
+    sent: bool = False
     # Fingerprint of the credential whose refresh token was POSTed when a
     # permanent auth error came back. Strikes bind to it: token_dead() holds
     # only while the stored credential still fingerprints to the struck
@@ -305,12 +316,18 @@ class UsageEntry:
     rejected_fingerprint: str | None = None
     # Staleness past STALE_OK_S is still decision-trusted when it is
     # *deliberate*: the server is refusing fresher data (failure state), or the
-    # scheduler itself chose the cadence (within nextPollAt). Capped at
-    # TRUST_MAX_AGE_S. Computed by UsageStore.entries().
+    # scheduler itself chose the cadence (within nextPollAt, or the due poll
+    # not yet attempted). Capped at TRUST_MAX_AGE_S. Computed by
+    # UsageStore.entries().
     trust_extended: bool = False
     # Appended to preserve positional compatibility for the older read-model
     # fields while exposing whether a fetch lease is currently live.
     claim_until: float | None = None
+    # Attempts still inside the trailing ATTEMPT_WINDOW_S (the same pruned
+    # count _row_eligible refuses reserve() on at ATTEMPTS_PER_HOUR_MAX).
+    # Exposed so a read-model consumer like due_candidate can honor the same
+    # cap without a second copy of the count.
+    attempts_in_window: int = 0
     # Until when a reading adopted from another machine (``cswap
     # import-usage``) keeps every collector off this slot. Appended for the
     # same positional compatibility as ``claim_until``.
@@ -437,21 +454,16 @@ def plan_oversleeps_interval(entry: UsageEntry, now: float) -> bool:
     )
 
 
-def due_candidate(
+def due_candidates(
     candidates: list[str], entries: dict[str, UsageEntry], now: float
-) -> str | None:
-    """The due candidate least recently attempted or measured, or None.
+) -> list[str]:
+    """Every due candidate, least recently attempted or measured first.
 
-    Due = past its ``nextPollAt``, not in failure backoff and not held for
-    another machine's reading (``UsageStore.adopt``). Sentinel
-    accounts (api-key / no credentials) have nothing to fetch. A
-    perpetually failing account can't monopolize the slot: its backoff
-    removes it from the due set between attempts.
-
-    The auto engine's one-alternate-per-tick pick. Poll plans
-    (``nextPollAt``/``pollIntervalS``) are written by whichever collector
-    fetched (see the plan persistence in ``_collect_usage_entries``), so
-    every surface inherits the same adaptive cadence.
+    Due = past its ``nextPollAt``, and not sentinelled, in backoff, held
+    (``UsageStore.adopt``), at its hourly attempt cap or struck: ``reserve()``
+    would refuse it. ``token_dead()`` is asked unbound (no ``stored_fp``), since
+    the collector has already healed or sentinelled what it could decide. The
+    auto engine polls every due alternate once per pass.
     """
     due: list[tuple[float, str]] = []
     for num in candidates:
@@ -461,8 +473,10 @@ def due_candidate(
             continue
         if entry.sentinel is not None:
             continue
+        if entry.attempts_in_window >= ATTEMPTS_PER_HOUR_MAX:
+            continue  # reserve() would refuse it too; don't waste the pass
         if entry.token_dead():
-            continue  # dead refresh-token: quarantined, needs a re-login
+            continue  # quarantined
         if entry.in_backoff(now):
             continue
         if entry.held(now):
@@ -477,19 +491,24 @@ def due_candidate(
         # it on every claim) or the last measurement, whichever is later. A
         # fetch-path sentinel -- a live session's expired or refused
         # credential -- records no measurement, plan or backoff, so keyed on
-        # ``fetchedAt`` alone that slot stayed the stalest due row and took
-        # this pick every tick while the other alternates went unpolled;
-        # keyed on the attempt, a no-op pick rotates to the back and only
-        # fills ticks nothing else is due on, where re-deriving it costs no
-        # request. An adopted reading (``adopt``) moves ``fetchedAt`` with no
-        # attempt, hence the later of the two. A never-touched row keys 0.
+        # ``fetchedAt`` alone that slot would stay the stalest due row and
+        # take every one-row pick (``due_candidate``, the disabled accounts)
+        # while the other rows went unpolled; keyed on the attempt, it
+        # rotates to the back. An adopted reading (``adopt``) moves
+        # ``fetchedAt`` with no attempt, hence the later of the two. A
+        # never-touched row keys 0.
         due.append(
             (max(entry.fetched_at or 0.0, entry.last_attempt_at or 0.0), num)
         )
-    if not due:
-        return None
     due.sort()
-    return due[0][1]
+    return [num for *_, num in due]
+
+
+def due_candidate(
+    candidates: list[str], entries: dict[str, UsageEntry], now: float
+) -> str | None:
+    """The first of ``due_candidates``, or None."""
+    return next(iter(due_candidates(candidates, entries, now)), None)
 
 
 def _earliest_reset(last_good: dict | None, models: tuple[str, ...] = ()) -> float | None:
@@ -957,14 +976,18 @@ class UsageStore:
             age_s = (now - fetched_at) if fetched_at is not None else None
             consecutive_failures = int(row.get("consecutiveFailures") or 0)
             next_poll_at = _num_or_none(row.get("nextPollAt"))
+            poll_interval_s = _num_or_none(row.get("pollIntervalS"))
             last_attempt_at = _num_or_none(row.get("lastAttemptAt"))
             claim_until = _num_or_none(row.get("claimUntil"))
             held_until = _num_or_none(row.get("heldUntil"))
-            # Strict < mirrors due_candidate: at nextPollAt the entry is due,
-            # its staleness no longer scheduler-chosen. A live claim keeps the
-            # trust bridge up: when another collector just won the fetch, this
-            # reader must not flip trusted → unknown (and e.g. count an
-            # unhealthy tick) for the seconds the result is in flight.
+            # At nextPollAt the entry is due (strict <, as in due_candidate),
+            # but a tick can be minutes away: its staleness stays scheduler-
+            # chosen until the poll was attempted or one poll interval has
+            # passed (at least POST_429_MIN_INTERVAL_S), so a declined row does
+            # not hold off the unknown-path takeover. A live
+            # claim keeps the trust bridge up: when another collector just won
+            # the fetch, this reader must not flip trusted → unknown (and e.g.
+            # count an unhealthy tick) for the seconds the result is in flight.
             # A usage-endpoint 429 throttles polling without moving the
             # account's real windows. Usage is monotone within a window, so
             # last_good is a valid lower bound until that window resets: trust it
@@ -986,11 +1009,18 @@ class UsageStore:
             # polls this account and hands its readings over, so between two
             # hand-overs the last one is what decisions should run on.
             held = held_until is not None and now < held_until
+            poll_grace_s = max(poll_interval_s or 0.0, POST_429_MIN_INTERVAL_S)
+            poll_untried = (
+                next_poll_at is not None
+                and now < next_poll_at + poll_grace_s
+                and (last_attempt_at is None or last_attempt_at < next_poll_at)
+            )
             trust_extended = (
                 within_ceiling
                 and (
                     consecutive_failures > 0
                     or (next_poll_at is not None and now < next_poll_at)
+                    or poll_untried
                     or live_claim
                     or held
                 )
@@ -1004,13 +1034,14 @@ class UsageStore:
                 last_error=row.get("lastError"),
                 backoff_until=_num_or_none(row.get("backoffUntil")),
                 next_poll_at=next_poll_at,
-                poll_interval_s=_num_or_none(row.get("pollIntervalS")),
+                poll_interval_s=poll_interval_s,
                 last_429_at=_num_or_none(row.get("last429At")),
                 auth_dead_strikes=int(row.get("authDeadStrikes") or 0),
                 struck_fingerprint=row.get("struckFingerprint"),
                 rejected_fingerprint=row.get("rejectedFingerprint"),
                 trust_extended=trust_extended,
                 claim_until=claim_until,
+                attempts_in_window=len(_pruned_attempts(row, now)),
                 held_until=held_until,
             )
         return out
@@ -1071,7 +1102,11 @@ class UsageStore:
         fetch; the re-check under the lock closes that window. Eligibility:
         not quarantined (dead token), not in failure backoff, not held for
         another machine's reading (:meth:`adopt`), not claimed within
-        ``CLAIM_TTL_S``, and then by caller mode —
+        ``CLAIM_TTL_S``, not already holding ``ATTEMPTS_PER_HOUR_MAX``
+        attempts inside the trailing ``ATTEMPT_WINDOW_S`` (the row's own
+        ``attempts`` ledger, pruned and stamped with ``now`` here on a win;
+        binds in every caller mode below, forced or scheduled), and then by
+        caller mode:
 
         - ``respect_plans=True`` (on-demand callers: list/status/switch,
           dashboards): the entry must be stale (older than ``SERVE_TTL_S``)
@@ -1117,6 +1152,7 @@ class UsageStore:
                         continue
                 claim_id = uuid.uuid4().hex
                 row["lastAttemptAt"] = now
+                row["attempts"] = _pruned_attempts(row, now) + [now]
                 row["claimId"] = claim_id
                 row["claimUntil"] = now + CLAIM_TTL_S
                 won[num] = claim_id
@@ -1137,9 +1173,10 @@ class UsageStore:
         without touching the newer row. Success and failure are mutually
         exclusive writers: success resets the failure fields, failure never
         touches ``lastGood``/``fetchedAt``. A supplied success plan commits
-        in the same transaction as its measurement. Sentinel records clear
-        only the claim and are otherwise never persisted, save the refused
-        credential stamp one may carry. Unfenced callers
+        in the same transaction as its measurement. A sentinel record clears
+        the claim and persists nothing but the refused credential stamp it
+        may carry; a fenced one that sent no request also takes its attempt
+        back from the hourly ledger. Unfenced callers
         (no ``claims``) defer to a live lease but never to an expired one.
         Returns the accepted slots.
         """
@@ -1156,6 +1193,14 @@ class UsageStore:
             if rec.sentinel is not None:
                 if rec.rejected_fp is not None:
                     row["rejectedFingerprint"] = rec.rejected_fp
+                # The cap is on requests. A fenced outcome that sent none
+                # takes back the stamp its ``reserve`` wrote.
+                if claims is not None and not rec.sent:
+                    row["attempts"] = [
+                        t
+                        for t in _pruned_attempts(row, now)
+                        if t != row.get("lastAttemptAt")
+                    ]
                 return
             row["lastAttemptAt"] = now
             if rec.error is None:
@@ -1181,10 +1226,14 @@ class UsageStore:
                     # Kept across later successes: the poll planner floors the
                     # cadence while a 429 is recent (see UsageEntry.last_429_at).
                     row["last429At"] = now
-                row["backoffUntil"] = now + _failure_backoff_s(
-                    failures,
-                    rec.retry_after_s,
-                    rate_limited=rec.error == "http-429",
+                row["backoffUntil"] = now + (
+                    NO_PLAN_BACKOFF_S
+                    if rec.error == NO_PLAN_ERROR
+                    else _failure_backoff_s(
+                        failures,
+                        rec.retry_after_s,
+                        rate_limited=rec.error == "http-429",
+                    )
                 )
                 # Only a permanent-auth failure advances the dead-token count; a
                 # transient error (429/timeout) leaves it as-is — it is no
@@ -1319,14 +1368,23 @@ class UsageStore:
         nums: Iterable[str],
         identities: dict[str, Identity],
         *,
+        strike_only: bool = False,
+        expected_fingerprints: dict[str, str | None] | None = None,
         claims: dict[str, str] | None = None,
     ) -> set[str]:
         """Lift the dead-token quarantine for slots whose credential was refreshed.
 
         Called after a re-login/add rewrites a slot's stored credential: the
-        strike count (and the failure/backoff state riding with it) no longer
-        reflects reality, and the account must become fetch-eligible again so the
-        next pass can prove the new token good. A no-op for rows with no strikes.
+        strike count (and, for the default full clear, the failure/backoff
+        state riding with it) no longer reflects reality, and the account
+        must become fetch-eligible again so the next pass can prove the new
+        token good. A no-op for rows with no strikes.
+
+        ``strike_only=True`` keeps ``consecutiveFailures``/``lastError``/
+        ``backoffUntil``: a fingerprint that stopped matching is no evidence
+        the server's 429 throttle lifted. ``expected_fingerprints`` re-checks
+        ``struckFingerprint`` UNDER THIS METHOD'S LOCK against what a
+        lock-free read saw; a row that no longer matches is left alone.
 
         Without ``claims`` the row's lease goes with the strike: the caller
         replaced the credential itself, and a fetch still in flight on the old
@@ -1354,6 +1412,11 @@ class UsageStore:
         cleared: set[str] = set()
 
         def apply(num: str, row: dict) -> None:
+            if (
+                expected_fingerprints is not None
+                and row.get("struckFingerprint") != expected_fingerprints.get(num)
+            ):
+                return  # the row moved since the caller's lock-free read
             if claims is None:
                 row["claimId"] = None
                 row["claimUntil"] = 0.0
@@ -1366,12 +1429,28 @@ class UsageStore:
                 now,
             ):
                 return
+            # Only a struck row speaks: every re-login and add calls this on
+            # unstruck rows, and a line per call would bury the transitions.
+            if int(row.get("authDeadStrikes") or 0) >= AUTH_DEAD_STRIKES:
+                # STORE-FACT WORDING (transfer.py's own rule): this method
+                # never reads a credential and only the collector path passes a
+                # fingerprint, so a comparison claim is one it did not make,
+                # and false outright for a forced import of the byte-identical
+                # generation (`same_generation`).
+                _logger.info(
+                    "Account %s (%s) is out of quarantine: its dead-token "
+                    "strike was cleared, so it can be fetched again once any "
+                    "backoff ends.",
+                    num,
+                    identities[num][0],  # _mutate already indexed it
+                )
             cleared.add(num)
             row["authDeadStrikes"] = 0
             row["struckFingerprint"] = None
-            row["consecutiveFailures"] = 0
-            row["lastError"] = None
-            row["backoffUntil"] = None
+            if not strike_only:
+                row["consecutiveFailures"] = 0
+                row["lastError"] = None
+                row["backoffUntil"] = None
 
         self._mutate(identities, nums, apply)
         return cleared
@@ -1379,6 +1458,21 @@ class UsageStore:
 
 def _num_or_none(value: object) -> float | None:
     return float(value) if isinstance(value, (int, float)) else None
+
+
+def _pruned_attempts(row: dict, now: float) -> list[float]:
+    """The row's ``attempts`` ledger, filtered to timestamps still inside
+    ``ATTEMPT_WINDOW_S``. A row with no ledger (stored without one,
+    or never fetched) reads as empty rather than refusing it."""
+    ledger = row.get("attempts")
+    if not isinstance(ledger, list):
+        return []
+    cutoff = now - ATTEMPT_WINDOW_S
+    # ``<= now``: a stamp from a clock that ran ahead does not count.
+    return [
+        t for t in ledger
+        if isinstance(t, (int, float)) and cutoff < t <= now
+    ]
 
 
 def _row_eligible(
@@ -1392,6 +1486,11 @@ def _row_eligible(
     """Fetch eligibility of a stored row, evaluated under the write lock
     (see :meth:`UsageStore.reserve` for the two caller modes and
     ``struck_ok``)."""
+    # The hourly attempt cap binds in every mode, forced or scheduled: a row
+    # that already spent its budget this trailing hour is ineligible however
+    # due or stale it looks.
+    if len(_pruned_attempts(row, now)) >= ATTEMPTS_PER_HOUR_MAX:
+        return False
     if not struck_ok and int(row.get("authDeadStrikes") or 0) >= AUTH_DEAD_STRIKES:
         return False
     backoff_until = _num_or_none(row.get("backoffUntil"))
