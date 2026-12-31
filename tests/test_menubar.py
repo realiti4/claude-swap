@@ -540,6 +540,18 @@ class _FakeEntry:
         self.fetched_at = fetched_at
 
 
+def test_menu_account_session_cap():
+    from tests.test_tui import make_account, make_entry
+    from tests.test_tui_policy_display import with_policy
+
+    account = with_policy(make_account(2, entry=make_entry(81)), session_cap=80)
+    snapshot = menubar._adapt_snapshot(_FakeSnap([account]))
+    label = menubar.format_account_label(
+        2, account.email, None, cap_badge=snapshot["cap_badges"]["2"]
+    )
+    assert "at 5h cap 80%" in label
+
+
 class _FakeAcct:
     def __init__(
         self, number, email, is_active, usage, alias="", disabled=False, login_expires_at=None
@@ -551,6 +563,9 @@ class _FakeAcct:
         self.alias = alias
         self.disabled = disabled
         self.login_expires_at = login_expires_at
+        from claude_swap.models import AccountPolicy
+
+        self.policy = AccountPolicy()
         self.row = {"email": email}
 
 

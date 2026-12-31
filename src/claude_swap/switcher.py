@@ -104,7 +104,7 @@ from claude_swap.paths import (
 )
 from claude_swap.process_detection import ClaudeSession, get_running_instances
 from claude_swap import poll_policy
-from claude_swap.lines import session_capped
+from claude_swap.lines import session_cap_badge, session_capped
 from claude_swap.settings import (
     UsageSettings,
     load_settings,
@@ -375,9 +375,11 @@ def _usable_in(avail: oauth.Availability | None, now: float) -> str | None:
 
 def _with_own_line(layout: BarLayout | None, policy: AccountPolicy) -> BarLayout | None:
     """``layout`` with one account's own switch threshold, where it has one."""
-    if layout is None or policy.threshold is None:
+    if layout is None or (policy.threshold is None and policy.session_cap is None):
         return layout
-    return dataclasses.replace(layout, threshold=policy.threshold)
+    return dataclasses.replace(
+        layout, threshold=policy.threshold or layout.threshold, session_cap=policy.session_cap
+    )
 
 
 def _usage_entry_lines(
@@ -8874,6 +8876,8 @@ class ClaudeAccountSwitcher:
         print(bolded("Accounts:"))
         for i, (num, email, org_name, org_uuid, is_active, creds, alias) in enumerate(accounts_info):
             disabled = self._disabled_from_data(seq_data, str(num))
+            policy = self._policy_from_data(seq_data, str(num))
+            badge = session_cap_badge(policy.session_cap, entries[str(num)].decision_value())
             plan = plans.get(str(num))
             usable_in = _usable_in(availability.get(str(num)), self._usage_store.clock())
             if layout is not None:
@@ -8892,7 +8896,7 @@ class ClaudeAccountSwitcher:
                     disabled=disabled,
                     plan=plan["plan"] if plan else None,
                     plan_age=plan_age,
-                    usable_in=usable_in,
+                    usable_in=usable_in, cap_badge=badge,
                 )
                 print(list_view.to_ansi(header))
             else:
@@ -8903,12 +8907,14 @@ class ClaudeAccountSwitcher:
                     markers += f" {bold_accent('(active)')}"
                 if disabled:
                     markers += f" {muted('(disabled)')}"
+                if badge:
+                    markers += f" {accent(badge)}"
                 markers += _plan_marker(plan, self._usage_store.clock())
                 if usable_in is not None:
                     markers += f" {muted(f'· usable in {usable_in}')}"
                 print(f"  {num}: {label}{tag}{markers}")
             login_expires_at = oauth.login_expires_at_epoch(creds)
-            own = _with_own_line(layout, self._policy_from_data(seq_data, str(num)))
+            own = _with_own_line(layout, policy)
             for line in _usage_entry_lines(entries[str(num)], login_expires_at, num, own):
                 print(f"     {line}")
 
@@ -9130,9 +9136,12 @@ class ClaudeAccountSwitcher:
             entry, login_expires_at = self._active_account_usage(
                 account_num, email, org_uuid, live
             )
+            policy = self._policy_from_data(data, account_num)
+            if badge := session_cap_badge(policy.session_cap, entry.decision_value()):
+                print(f"  {accent(badge)}")
             layout = _with_own_line(
                 self._bar_layout(indent=2, blocks=[(entry, login_expires_at)]),
-                self._policy_from_data(data, account_num),
+                policy,
             )
             for line in _usage_entry_lines(entry, login_expires_at, account_num, layout):
                 print(f"  {line}")

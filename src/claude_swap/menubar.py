@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import ClassVar
 
 from claude_swap import launch_agent, oauth, pace
+from claude_swap.lines import session_cap_badge
 from claude_swap.exceptions import ClaudeSwitchError, CredentialReadError
 from claude_swap.fsutil import atomic_write_text
 from claude_swap.printer import warning
@@ -417,6 +418,7 @@ def format_account_label(
     fetched_at: float | None = None,
     login_expires_at: float | None = None,
     quarantined: bool = False,
+    cap_badge: str = "",
 ) -> str:
     """Build one account row's menu label.
 
@@ -427,6 +429,8 @@ def format_account_label(
     """
     label = f"{alias}  ({email})" if alias else email
     marker = "  (disabled)" if disabled else ""
+    if cap_badge:
+        marker += f"  {cap_badge}"
     row = f"{num}  {label}{marker}  {usage_summary(usage, now, fetched_at)}"
     note = oauth.format_login_expiry(login_expires_at, quarantined, now)
     return f"{row} · {note}" if note else row
@@ -628,6 +632,7 @@ def _account_display_usage(entry, account_num: str | int | None = None) -> dict 
 EMPTY_SNAPSHOT: dict = {
     "accounts": [],
     "rows": {},
+    "cap_badges": {},
     "active_email": None,
     "active_usage": None,
     "active_alias": None,
@@ -666,6 +671,10 @@ def _adapt_snapshot(snap) -> dict:
     return {
         "accounts": accounts,
         "rows": {acc.number: acc.row for acc in snap.accounts},
+        "cap_badges": {
+            acc.number: session_cap_badge(acc.policy.session_cap, acc.usage.decision_value())
+            for acc in snap.accounts if acc.policy.session_cap is not None
+        },
         "active_email": active_email,
         "active_usage": active_usage,
         "active_alias": active_alias,
@@ -1140,6 +1149,7 @@ def run(switcher) -> int:
                     format_account_label(
                         num, email, display, alias=alias, disabled=disabled, fetched_at=fetched_at,
                         login_expires_at=login_expires_at, quarantined=quarantined,
+                        cap_badge=self.snapshot["cap_badges"].get(num, ""),
                     ),
                     callback=self._make_switch_to(num),
                 )

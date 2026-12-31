@@ -31,7 +31,7 @@ from claude_swap.autoswitch import (
     AutoSwitchEvent,
     pct_label,
 )
-from claude_swap.lines import binding_window
+from claude_swap.lines import binding_window, session_cap_badge, session_capped
 from claude_swap.models import AccountSnapshot, AccountsSnapshot
 from claude_swap.settings import SETTING_SPECS, load_settings, parse_model_names
 from claude_swap.tui import data
@@ -354,6 +354,7 @@ class AutoScreen(Screen):
         ]
         ranked: list[tuple[float, str]] = []  # (sort key: -policy headroom, number)
         lines: dict[str, tuple[AccountSnapshot, Text, Text]] = {}  # (acc, name, the rest)
+        held: list[str] = []
         for acc in candidates:
             line = (
                 acc.policy.threshold if acc.policy.threshold is not None else threshold
@@ -367,7 +368,11 @@ class AutoScreen(Screen):
             head, entry = Text(), Text()
             head.append(f"\n  {acc.number:>2}  ", style=palette.foreground)
             head.append(acc.email, style=palette.foreground)
-            if acc.usage.sentinel is not None:
+            cap = acc.policy.session_cap
+            usage = acc.usage.decision_value()
+            if session_capped(cap, usage):
+                held.append(acc.number)
+            elif acc.usage.sentinel is not None:
                 entry.append(
                     f"  {data.sentinel_label(acc.usage.sentinel, acc.number)}",
                     style=palette.muted,
@@ -393,14 +398,16 @@ class AutoScreen(Screen):
                         f" (line {pct_label(binding.line)}%)", style=palette.muted
                     )
                 ranked.append((-binding.line_headroom, acc.number))
+            if badge := session_cap_badge(cap, usage):
+                entry.append(f"  {badge}", style=palette.accent)
             lines[acc.number] = (acc, head, entry)
 
         text = Text()
         text.append("Next best", style=palette.muted)
         if not ranked:
             text.append("\n  no other switchable accounts", style=palette.muted)
-            return text
         order = [lines[number] for _pct, number in sorted(ranked)]
+        order.extend(lines[number] for number in held)
         # The box has no width before its first layout; its CSS padding is 2 a side.
         budget = self.query_one("#candidates", Static).size.width or self.app.size.width - 4
         for row in fit_login(

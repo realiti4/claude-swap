@@ -53,6 +53,14 @@ def session_capped(
     return None
 
 
+def session_cap_badge(cap: float | None, usage: dict | str | None) -> str:
+    """Show the configured cap even when there is no trusted usage reading."""
+    if cap is None:
+        return ""
+    prefix = "at " if session_capped(cap, usage) else ""
+    return f"{prefix}5h cap {cap:g}%"
+
+
 def window_line(label: str, threshold: float, weekly_threshold: float | None) -> float:
     """The switch line for one window: ``weekly_threshold`` for every window
     that resets weekly (7d and per-model), ``threshold`` for the 5h window and

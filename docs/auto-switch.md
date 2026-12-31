@@ -31,6 +31,8 @@ One threshold compared against the busiest window forces the same number on wind
 
 `cswap threshold <num|email> <pct> --session-cap` (50–100; 100 is no cap, `--unset` clears it) applies only to the five-hour window. Weekly and model-specific usage do not count toward this cap. Under every strategy auto-switch never lands on an account at its cap, and leaves one at once, without waiting for the cooldown, while another can take over. With no account that can serve, it moves to the one at its limit that resets soonest, so work pauses there instead of going on past the cap; an account already at its own limit stays, its work paused where it is. With none of those either it stays, and the log names each capped account (when every account is at 100% it may report only that all are exhausted).
 
+The account rows in `list`, `watch`, the dashboard and the menu bar show `5h cap 80%` for a configured cap and `at 5h cap 80%` when a trusted reading reaches it. `status` shows the active account’s cap. The five-hour bar marks the earlier of the switch threshold and the cap. Weekly bars keep their own lines. “Next best” lists capped accounts last with the reason.
+
 The cap is checked when the account's usage is read, so what is used between two checks can pass it. A manual `cswap switch <num|email>` or plain `cswap switch` still lands on a capped account and says so; `--strategy best` and `next-available` skip it. The cap is independent of both switch lines: setting one leaves the others alone.
 
 ## Account priority tiers

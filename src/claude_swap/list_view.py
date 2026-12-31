@@ -81,6 +81,7 @@ class BarLayout:
     weekly_threshold: float | None
     label_width: int
     tail_width: int
+    session_cap: float | None = None
 
     @property
     def bar_width(self) -> int:
@@ -224,7 +225,9 @@ def usage_row_text(row: UsageRow, layout: BarLayout, *, stale: bool = False) -> 
             row.pct,
             layout.bar_width,
             stale=stale,
-            threshold=switch_line(row.label, layout.threshold, layout.weekly_threshold),
+            threshold=switch_line(
+                row.label, layout.threshold, layout.weekly_threshold, layout.session_cap
+            ),
             palette=palette,
         )
     )
@@ -280,6 +283,7 @@ def account_header(
     plan: dict | None,
     plan_age: str | None,
     usable_in: str | None = None,
+    cap_badge: str = "",
 ) -> Text:
     """`` 1  mujo  mujo@example.com  [Org]   ACTIVE   · Ultra``: the number
     dim, the alias bold in the accent, the email muted (bold when there is
@@ -305,6 +309,8 @@ def account_header(
             text.append("[ACTIVE]")
     if disabled:
         text.append("  (disabled)", style=palette.muted)
+    if cap_badge:
+        text.append(f"  {cap_badge}", style=palette.accent)
     if plan:
         text.append("  · ", style=palette.muted)
         text.append(subscription.plan_label(plan) or "", style=plan_style(plan, palette))

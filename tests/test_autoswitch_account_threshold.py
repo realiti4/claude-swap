@@ -731,6 +731,18 @@ class TestEscalationBandUsesActiveThreshold:
 class TestPollEventCarriesTheActiveThreshold:
     """The number the UI renders equals the number the gate used."""
 
+    def test_session_caps_are_separate_from_the_soft_threshold(self, temp_home):
+        h = _fleet(temp_home)
+        h.switcher.set_account_session_cap("1", 80)
+        h.switcher.set_account_session_cap("2", 75.5)
+        h.tick_with_usage({"1": _usage(40), "2": _usage(30), "3": _usage(10)})
+        poll = _polls(h)[0]
+        assert poll.threshold == GLOBAL
+        assert poll.to_json()["sessionCaps"] == {"1": 80, "2": 75.5}
+        active, peers = poll.human().split(" | others: ")
+        assert "5h cap 80%" in active
+        assert "5h cap 75.5%" in peers
+
     def test_it_carries_the_active_accounts_override(self, temp_home):
         h = _fleet(temp_home)
         h.switcher.set_account_threshold("1", 55.0)

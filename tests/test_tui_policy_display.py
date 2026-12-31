@@ -220,3 +220,47 @@ class TestNextBestRanksEachAccountOnItsOwnLine:
                 "user2@example.com"
             )
             assert "5h  50% used (line 60%)" in self._row(plain, "user2@example.com")
+
+    async def test_capped_account_is_explained_after_eligible_accounts(
+        self, tmp_path, fake_engine
+    ):
+        from textual.widgets import Static
+
+        app = make_app(FakeSwitcher([
+            make_account(1, active=True),
+            with_policy(make_account(2, entry=make_entry(50)), session_cap=50),
+            make_account(3, entry=make_entry(70)),
+        ], tmp_path))
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            plain = app.screen.query_one("#candidates", Static).render().plain
+            assert plain.index("user3@example.com") < plain.index("user2@example.com")
+            assert "at 5h cap 50%" in self._row(plain, "user2@example.com")
+
+
+@pytest.mark.parametrize("render", [card, mini])
+def test_session_cap_badge(render):
+    acc = with_policy(make_account(2, entry=make_entry(80, 99)),
+                      threshold=90, session_cap=80.5)
+    assert "th 90%" in render(acc)
+    assert "5h cap 80.5%" in render(acc)
+    assert "at 5h cap" not in render(acc)
+    assert "at 5h cap 80.5%" in render(dataclasses.replace(acc, usage=make_entry(80.5)))
+
+
+@pytest.mark.asyncio
+async def test_watch_screen_shows_caps_on_active_and_inactive_cards(tmp_path):
+    from claude_swap.tui.widgets import AccountCard
+
+    app = make_app(FakeSwitcher([
+        with_policy(make_account(1, active=True), session_cap=80),
+        with_policy(make_account(2, entry=make_entry(85)), session_cap=75),
+    ], tmp_path))
+    async with app.run_test(size=(100, 40)) as pilot:
+        await settle(pilot)
+        await pilot.press("w")
+        await settle(pilot)
+        first, second = app.screen.query(AccountCard)
+        assert "5h cap 80%" in first.render().plain
+        assert "at 5h cap 75%" in second.render().plain

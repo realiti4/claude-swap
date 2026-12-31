@@ -310,6 +310,7 @@ class PollEvent(AutoSwitchEvent):
     # only when set. Every pct above stays RAW: the lines are applied where
     # the engine compares, never to the numbers it logs.
     weekly_threshold: float | None = None
+    session_caps: dict[str, float] = field(default_factory=dict)
 
     def _fields(self) -> dict:
         fields = {
@@ -323,7 +324,13 @@ class PollEvent(AutoSwitchEvent):
             fields["windowsPct"] = self.windows
         if self.weekly_threshold is not None:
             fields["weeklyThreshold"] = self.weekly_threshold
+        if self.session_caps:
+            fields["sessionCaps"] = self.session_caps
         return fields
+
+    def _cap_note(self, num: str) -> str:
+        cap = self.session_caps.get(num)
+        return f" · 5h cap {cap:g}%" if cap is not None else ""
 
     def _describe(self, num: str) -> str:
         wins = self.windows.get(num)
@@ -360,14 +367,15 @@ class PollEvent(AutoSwitchEvent):
             err = self.fetch_errors.get(str(num))
             used = f"usage unknown ({err})" if err else "usage unknown"
         others = ", ".join(
-            f"#{n}: {self._describe(n)}"
+            f"#{n}: {self._describe(n)}{self._cap_note(n)}"
             for n in self.headroom
             if n != str(num)
         )
         tail = f" | others: {others}" if others else ""
+        label = "soft line" if str(num) in self.session_caps else "switch at"
         return (
             f"Account-{num} ({self.active.get('email')}): {used} "
-            f"(switch at {pct_label(line)}%){tail}"
+            f"({label} {pct_label(line)}%){self._cap_note(str(num))}{tail}"
         )
 
 
@@ -1598,6 +1606,10 @@ class AutoSwitchEngine:
                 # gate below actually used, or the UI contradicts the engine.
                 threshold=thresholds[current],
                 weekly_threshold=settings.weekly_threshold,
+                session_caps={
+                    num: policy.session_cap for num, policy in policies.items()
+                    if policy.session_cap is not None
+                },
                 fetch_errors={
                     num: entry.last_error
                     for num, entry in entries.items()
