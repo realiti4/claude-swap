@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 from claude_swap import macos_keychain
+from claude_swap.credentials import SECURITY_SERVICE
 from claude_swap.exceptions import MigrationIncomplete
 from claude_swap.fsutil import atomic_write_text
 from claude_swap.models import Platform, get_timestamp
@@ -259,9 +260,18 @@ def migrate_macos_keyring_to_security(switcher: "ClaudeAccountSwitcher") -> bool
         # --- write + verify before deleting the source ------------------------
         # Keychain-only helpers: this migration targets the security service, so
         # it must not be diverted to .enc files by the transparent backup methods.
+        # A login too long for the Keychain's stdin limit is the exception: its
+        # backup lives in ``.enc``, and one already there is newer than this.
+        fits = macos_keychain.fits_stdin(SECURITY_SERVICE, canonical, creds)
+        if not fits and switcher._store._backup_enc_path(account_num, email).exists():
+            continue
         try:
-            switcher._kc_write_backup(account_num, email, creds)
-            readback = switcher._kc_read_backup(account_num, email)
+            if fits:
+                switcher._kc_write_backup(account_num, email, creds)
+                readback = switcher._kc_read_backup(account_num, email)
+            else:
+                switcher._write_backup_enc(account_num, email, creds)
+                readback = switcher.read_account_credentials(account_num, email)
         except Exception as e:  # noqa: BLE001
             switcher._logger.warning(
                 f"macos_keyring_to_security: write/read-back for {canonical} failed: {e}"

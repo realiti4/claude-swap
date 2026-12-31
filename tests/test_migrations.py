@@ -17,7 +17,11 @@ import pytest
 
 from claude_swap import migrations
 from claude_swap.exceptions import MigrationIncomplete
-from claude_swap.macos_keychain import KeychainError, KeychainTimeout
+from claude_swap.macos_keychain import (
+    SECURITY_STDIN_LINE_LIMIT,
+    KeychainError,
+    KeychainTimeout,
+)
 from claude_swap.migrations import run_migrations
 from claude_swap.models import Platform
 from claude_swap.switcher import KEYRING_SERVICE, ClaudeAccountSwitcher
@@ -169,6 +173,24 @@ class TestMacosKeyringToSecurity:
         # …and the legacy item is gone, deleted only after the verified copy.
         assert block_real_keychain.get_password(KEYRING_SERVICE, LEGACY_USER) is None
         assert "migrated 1 macOS credential" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("newer", [None, "newer login"])
+    def test_a_login_too_long_for_the_keychain_moves_to_its_file(
+        self, temp_home, block_real_keychain, newer
+    ):
+        switcher = _make_switcher(temp_home, Platform.MACOS)
+        _seed_sequence(switcher, {"1": {"email": EMAIL}})
+        login = "v" * SECURITY_STDIN_LINE_LIMIT
+        block_real_keychain.data[(KEYRING_SERVICE, LEGACY_USER)] = login
+        if newer:
+            switcher._write_backup_enc("1", EMAIL, newer)
+
+        assert migrations.migrate_macos_keyring_to_security(switcher) is True
+
+        assert switcher._read_account_credentials("1", EMAIL) == (newer or login)
+        # A copy that was not moved stays where it is.
+        legacy = block_real_keychain.get_password(KEYRING_SERVICE, LEGACY_USER)
+        assert legacy == (login if newer else None)
 
     def test_canonical_wins_and_the_stale_none_duplicate_is_removed(
         self, temp_home, block_real_keychain
