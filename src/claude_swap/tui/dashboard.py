@@ -114,6 +114,8 @@ class DashboardScreen(Screen):
         entries: MenuEntries = []
         for acc in (snap.accounts if snap else ()):
             name = f"{acc.alias} ({acc.email})" if acc.alias else acc.email
+            if self.app.tag_shown(acc):
+                name += f"  [{acc.display_tag}]"
             action = "→ enable" if acc.disabled else "→ disable"
             state = "  (disabled)" if acc.disabled else ""
             entries.append(

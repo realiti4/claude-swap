@@ -1530,6 +1530,33 @@ class TestDashboard:
             await settle(pilot)
             assert ("set_disabled", "2", False) in fake.calls
 
+    async def test_disable_menu_tells_accounts_with_a_shared_email_apart(self, tmp_path):
+        from textual.widgets import ListView, Static
+
+        from claude_swap.tui.widgets import MenuItem
+
+        accounts = [
+            dataclasses.replace(make_account(n, active=n == 1, email=email), org_name=org)
+            for n, email, org in (
+                (1, "dup@example.com", "orgA"),
+                (2, "dup@example.com", "orgB"),
+                (3, "solo@example.com", "solo"),
+            )
+        ]
+        app = make_app(FakeSwitcher(accounts, tmp_path))
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            await menu_select(pilot, "disable-menu")
+            menu = app.screen.query_one("#menu", ListView)
+            labels = [
+                item.query_one(Static).render().plain for item in menu.query(MenuItem)
+            ]
+            assert labels[:3] == [
+                "1  dup@example.com  [orgA]   → disable",
+                "2  dup@example.com  [orgB]   → disable",
+                "3  solo@example.com   → disable",
+            ]
+
     async def test_modal_arrow_keys_choose_button(self, tmp_path):
         fake = FakeSwitcher(
             [make_account(1, active=True), make_account(2)], tmp_path
