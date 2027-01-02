@@ -1585,6 +1585,23 @@ def relevant_windows(
     return windows
 
 
+def spend_only(usage: object) -> dict | None:
+    """The ``spend`` entry of a reading that reports no rate-limit window.
+
+    Judged by the reading's keys, not by :func:`relevant_windows`: a window
+    without a figure, or one an incomplete header reading holds back, still
+    belongs to an account that has limits. None without a numeric ``pct``.
+    """
+    if not isinstance(usage, dict) or any(
+        key in usage for key in ("five_hour", "seven_day", "scoped", "rejected")
+    ):
+        return None
+    spend = usage.get("spend")
+    if isinstance(spend, dict) and isinstance(spend.get("pct"), (int, float)):
+        return spend
+    return None
+
+
 def account_headroom(
     usage: dict | None, models: Sequence[str] = ()
 ) -> float | None:

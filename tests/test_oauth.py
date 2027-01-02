@@ -200,6 +200,24 @@ class TestAccountHeadroom:
         assert oauth.account_headroom(None) is None
         assert oauth.account_headroom("no credentials") is None
 
+    def test_a_reading_with_no_window_gives_its_spend(self):
+        spend = {"used": 0.0, "limit": 466.0, "pct": 0.0, "currency": "USD"}
+        assert oauth.spend_only({"spend": spend}) == spend
+
+    @pytest.mark.parametrize("usage", [
+        None,
+        "token expired",
+        {},
+        {"spend": {"used": 1.0}},
+        {"spend": {"pct": None}},
+        {"spend": {"pct": 1.0}, "five_hour": {"pct": None}},
+        {"spend": {"pct": 1.0}, "seven_day": {"pct": 1.0}},
+        {"spend": {"pct": 1.0}, "scoped": [{"name": "Fable", "pct": 1.0}]},
+        {"spend": {"pct": 1.0}, "rejected": {}},
+    ])
+    def test_a_reading_with_a_window_or_no_figure_gives_no_spend(self, usage):
+        assert oauth.spend_only(usage) is None
+
     def test_malformed_pct_is_ignored(self):
         assert oauth.account_headroom({"five_hour": {"pct": None}}) is None
 
