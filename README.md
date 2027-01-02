@@ -75,6 +75,7 @@ cswap switch dev                # or by alias, once set with `cswap alias 2 dev`
 Not sure which one? `cswap list` shows every account's plan, 5-hour and 7-day usage and reset times at a glance, and `cswap watch` keeps that view live in the [dashboard](#interactive-dashboard-tui):
 
 ```bash
+cswap list --codex  # also fetch live limits for the current Codex CLI login
 cswap list     # one-off snapshot
 cswap watch    # live view, stays open
 ```
