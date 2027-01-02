@@ -129,6 +129,7 @@ def _freeze_real_store_specs() -> tuple[tuple[Path, bool], ...]:
     def _resolve() -> tuple[tuple[Path, bool], ...]:
         return (
             (_paths.get_backup_root(), True),
+            (_paths.get_backup_root().with_name(_paths.get_backup_root().name + "-codex-profiles"), True),
             (_paths.get_legacy_backup_root(), True),
             (_paths.get_claude_config_home(), False),
             (_paths.get_default_claude_config_home(), False),

@@ -2160,6 +2160,11 @@ def main() -> None:
     force_utf8_output()
     _use_native_tls()
     argv = sys.argv[1:]
+    if argv[:1] == ["codex"]:
+        from claude_swap.codex_cli import main as codex_main
+
+        sys.exit(codex_main(argv[1:]))
+        return
     # Ahead of the theme: loading a damaged settings file warns, and
     # `pin --ensure` is silent.
     if argv[:1] == ["pin"] and "--ensure" in argv:
@@ -2257,6 +2262,7 @@ Commands:
   %(prog)s threshold                  list the global default and overrides
   %(prog)s priority <num|email> <tier>  set priority (higher first; default 0)
   %(prog)s priority                   list account priorities
+  %(prog)s codex --help                manage separate Codex CLI profiles
   %(prog)s run <num|email> [-- ...]   run as an account, this terminal only
   %(prog)s run                        run the current dir's mapped account
   %(prog)s rc <num|email> [name]      Remote Control as an account

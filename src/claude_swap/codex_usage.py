@@ -28,9 +28,9 @@ def _stop_windows_tree(proc):
         proc.kill()
 
 
-async def _request(binary: str) -> dict:
+async def _request(binary: str, env: dict[str, str] | None = None) -> dict:
     proc = await asyncio.create_subprocess_exec(
-        binary, "app-server", cwd=Path.home(), start_new_session=os.name == "posix",
+        binary, "app-server", env=env, cwd=Path.home(), start_new_session=os.name == "posix",
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
     )
@@ -95,22 +95,24 @@ def _normalize(raw: dict, now: float) -> dict | None:
     return {"windows": windows, "creditBalance": balance}
 
 
-def read() -> dict | None:
+def read(*, env: dict[str, str] | None = None) -> dict | None:
     """A failed optional lookup must not erase the Claude list or leak CLI errors."""
     try:
         binary = shutil.which("codex")
         if binary:
-            raw = asyncio.run(asyncio.wait_for(_request(binary), timeout=5))
+            raw = asyncio.run(asyncio.wait_for(_request(binary, env), timeout=5))
             return _normalize(raw, time.time())
     except Exception:
         return None
     return None
 
 
-def format_usage(data: dict | None) -> str:
+def format_usage(data: dict | None, *, profile: str | None = None) -> str:
+    if profile and not data:
+        return f"{profile}: usage unavailable. Check `cswap codex status {profile}`."
     if not data:
         return "Codex usage unavailable. Check `codex login status` and retry."
-    lines = ["Codex (current login):"]
+    lines = [f"{profile}:" if profile else "Codex (current login):"]
     for name in ("5h", "7d"):
         window = data["windows"].get(name)
         if window:

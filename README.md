@@ -72,6 +72,8 @@ cswap switch user@example.com
 cswap switch dev                # or by alias, once set with `cswap alias 2 dev`
 ```
 
+Manage [separate Codex CLI profiles](docs/codex.md) with `cswap codex add work`, `cswap codex list` and `cswap codex run work`.
+
 Not sure which one? `cswap list` shows every account's plan, 5-hour and 7-day usage and reset times at a glance, and `cswap watch` keeps that view live in the [dashboard](#interactive-dashboard-tui):
 
 ```bash
