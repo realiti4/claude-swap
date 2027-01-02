@@ -6845,7 +6845,7 @@ class TestDeadTokenQuarantine:
 
         switcher = ClaudeAccountSwitcher()
         switcher._setup_directories()
-        switcher._poll_inputs_override = (90.0, None, ("Fable",))
+        switcher.set_poll_policy_inputs(90.0, None, ("Fable",))
         store = switcher._usage_store
         now = time.time()
 
@@ -9873,6 +9873,57 @@ class TestUsageAwareSwitch:
             s.switch(strategy="best")
 
         assert s._get_sequence_data()["activeAccountNumber"] == landed
+
+    @pytest.mark.parametrize(
+        ("strategy", "current", "said"),
+        [
+            (
+                "next-available",
+                50,
+                [
+                    "Skipping Account-2 (at spend limit)",
+                    "All other accounts are at their usage limits",
+                ],
+            ),
+            ("best", 100, ["All accounts are at their usage limits"]),
+        ],
+    )
+    @pytest.mark.parametrize("json_output", [False, True])
+    def test_a_spent_billed_account_is_not_said_to_be_at_5h_7d(
+        self, temp_home, capsys, strategy, current, said, json_output
+    ):
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com")
+        self._make_live(temp_home, "a@example.com", 1)
+        set_setting(s.backup_dir, "autoswitch.includeUsageBilledAccounts", "true")
+        spend = {"used": 466.0, "limit": 466.0, "pct": 100.0, "currency": "USD"}
+        usage = {"1": self._usage(current), "2": {"spend": spend}}
+        with patch(
+            "claude_swap.oauth.try_fetch_usage_for_account",
+            side_effect=lambda num, *a, **k: oauth.UsageOutcome(dict(usage[num])),
+        ), patch("claude_swap.oauth.fetch_oauth_profile", return_value=None), \
+             patch.object(s, "list_accounts"):
+            result = s.switch(strategy=strategy, json_output=json_output)
+
+        out = capsys.readouterr().out
+        if json_output:
+            out = "\n".join([*result.get("warnings", []), result["message"]])
+            out = out.replace("Skipped Account", "Skipping Account")
+        for line in said:
+            assert line in out
+        assert "5h/7d" not in out
+
+    def test_a_pin_landing_during_the_read_still_answers(self, temp_home):
+        s = self._setup(temp_home)
+        read = s._poll_policy_inputs
+
+        def pinned_meanwhile():
+            s.set_poll_policy_inputs(90.0, None, (), include_usage_billed=True)
+            return read()
+
+        with patch.object(s, "_poll_policy_inputs", side_effect=pinned_meanwhile):
+            assert s._counts_usage_billed()
 
     def test_a_hosted_engines_pin_decides_whether_spend_is_counted(self, temp_home):
         s = self._setup(temp_home)
@@ -20132,7 +20183,7 @@ class TestPollPolicyInputsCarryTheWeeklyLine:
 
         switcher = ClaudeAccountSwitcher()
         switcher._setup_directories()
-        switcher._poll_inputs_override = (85.0, 97.0, ("Fable",))
+        switcher.set_poll_policy_inputs(85.0, 97.0, ("Fable",))
         info = {"2": (2, "test@example.com", "Org", "", True, "", "")}
         record = FetchRecord(usage={"five_hour": {"pct": 5.0}, "seven_day": {"pct": 93.0}})
         with patch.object(

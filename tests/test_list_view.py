@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from claude_swap import list_view, printer
+from claude_swap import list_view, oauth, printer
 from claude_swap.json_output import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED
 from claude_swap.switcher import (
     ClaudeAccountSwitcher,
@@ -140,6 +140,19 @@ class TestRows:
             layout,
         )
         assert five.index(BAR_TICK) < seven.index(BAR_TICK)
+
+    def test_a_counted_spend_ticks_at_the_weekly_line(self):
+        printer._colors_enabled = False
+        layout = _layout(threshold=80.0, weekly_threshold=95.0)
+        spend = {"used": 5.0, "limit": 10.0, "pct": 50.0, "currency": "USD"}
+
+        def tick(usage):
+            entry = UsageEntry(last_good=usage, fetched_at=time.time())
+            (row,) = _usage_entry_lines(entry, None, 1, layout)
+            return row.index(BAR_TICK)
+
+        counted = oauth.with_spend_window({"spend": spend}, time.time())
+        assert tick(counted) > tick({"spend": spend})
 
     def test_passed_window_draws_an_empty_bar(self):
         printer._colors_enabled = False
