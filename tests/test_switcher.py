@@ -9854,6 +9854,35 @@ class TestUsageAwareSwitch:
 
         assert s._get_sequence_data()["activeAccountNumber"] == 3
 
+    @pytest.mark.parametrize("value, landed", [("true", 2), ("false", 1)])
+    def test_best_takes_a_usage_billed_account_only_when_included(
+        self, temp_home: Path, value, landed
+    ):
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com")
+        self._make_live(temp_home, "a@example.com", 1)
+        set_setting(s.backup_dir, "autoswitch.includeUsageBilledAccounts", value)
+        spend = {"used": 0.0, "limit": 466.0, "pct": 0.0, "currency": "USD"}
+        usage = {"1": self._usage(50), "2": {"spend": spend}}
+        with patch(
+            "claude_swap.oauth.try_fetch_usage_for_account",
+            side_effect=lambda num, *a, **k: oauth.UsageOutcome(dict(usage[num])),
+        ), patch("claude_swap.oauth.fetch_oauth_profile", return_value=None), \
+             patch.object(s, "list_accounts"):
+            s.switch(strategy="best")
+
+        assert s._get_sequence_data()["activeAccountNumber"] == landed
+
+    def test_a_hosted_engines_pin_decides_whether_spend_is_counted(self, temp_home):
+        s = self._setup(temp_home)
+        set_setting(s.backup_dir, "autoswitch.includeUsageBilledAccounts", "true")
+        assert s._counts_usage_billed()
+        s.set_poll_policy_inputs(90.0, None, ())
+        assert not s._counts_usage_billed()
+        s.clear_poll_policy_inputs()
+        assert s._counts_usage_billed()
+
     def test_best_stays_when_current_is_already_best(self, temp_home: Path, capsys):
         """Regression: strategy "best" must NOT move you onto a worse account when you
         already hold the most headroom (real-world bug: 89% current vs 100% other)."""

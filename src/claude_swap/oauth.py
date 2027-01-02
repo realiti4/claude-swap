@@ -1506,6 +1506,10 @@ FIVE_HOUR_LABEL = "5h"
 REJECTED_LABEL = "rejected"
 
 
+# Label of the window a counted spend adds (see with_spend_window).
+SPEND_LABEL = "spend"
+
+
 def _header_reading_complete(usage: dict, models: Sequence[str]) -> bool:
     """Whether a header-probe reading carries every window a decision needs.
 
@@ -1545,8 +1549,9 @@ def relevant_windows(
     canonical window source for decisions, scheduling, and reset math — so a
     window that binds a decision can never be invisible to the scheduler.
     ``spend`` (pay-as-you-go extra-usage credits) is a separate axis and is
-    deliberately excluded. ``resets_at`` is the ISO string as fetched, or
-    ``None`` when the API sent none.
+    deliberately excluded, except as the ``spend_window`` that
+    :func:`with_spend_window` derives from it. ``resets_at`` is the ISO string
+    as fetched, or ``None`` when the API sent none.
 
     A header-probe reading (``source: headers``) missing any window the
     decision needs (:func:`_header_reading_complete`) yields none of its
@@ -1582,6 +1587,9 @@ def relevant_windows(
     rejected = usage.get("rejected")
     if isinstance(rejected, dict):
         windows.append((REJECTED_LABEL, 100.0, rejected.get("resets_at")))
+    spend = usage.get("spend_window")
+    if isinstance(spend, dict):
+        windows.append((SPEND_LABEL, spend["pct"], spend["resets_at"]))
     return windows
 
 
@@ -1600,6 +1608,27 @@ def spend_only(usage: object) -> dict | None:
     if isinstance(spend, dict) and isinstance(spend.get("pct"), (int, float)):
         return spend
     return None
+
+
+def with_spend_window(usage: dict | None, fetched_at: float | None) -> dict | None:
+    """A spend-only reading as a copy with its spend as its one window, under
+    ``spend_window``; any other reading is returned as it is.
+
+    For ``autoswitch.includeUsageBilledAccounts``, and derived on each read:
+    the key is never stored or sent. A spend without its own ``resets_at``
+    resets at the start of the month after the reading was fetched (UTC).
+    """
+    spend = spend_only(usage)
+    if spend is None or fetched_at is None:
+        return usage
+    resets_at = spend.get("resets_at")
+    if not resets_at:
+        at = datetime.fromtimestamp(fetched_at, tz=timezone.utc)
+        resets_at = datetime(
+            at.year + at.month // 12, at.month % 12 + 1, 1, tzinfo=timezone.utc
+        ).isoformat()
+    window = {"pct": float(spend["pct"]), "resets_at": resets_at}
+    return {**usage, "spend_window": window}
 
 
 def account_headroom(

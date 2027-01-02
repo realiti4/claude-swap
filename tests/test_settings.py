@@ -411,6 +411,11 @@ class TestSetUnsetSetting:
         with pytest.raises(ConfigError, match="true or false"):
             set_setting(tmp_path, "autoswitch.includeApiKeyAccounts", "falsy")
 
+    def test_usage_billed_accounts_round_trip(self, tmp_path: Path):
+        assert load_settings(tmp_path).include_usage_billed_accounts is False
+        set_setting(tmp_path, "autoswitch.includeUsageBilledAccounts", "true")
+        assert load_settings(tmp_path).include_usage_billed_accounts is True
+
     def test_set_on_corrupt_file_raises_and_preserves_it(self, tmp_path: Path):
         settings_path(tmp_path).write_text("{not json")
         with pytest.raises(ConfigError, match="not valid JSON"):

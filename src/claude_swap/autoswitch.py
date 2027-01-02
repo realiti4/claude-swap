@@ -563,7 +563,8 @@ def _seven_day_reset_ts(usage: dict | str | None, now: float) -> float | None:
     imminent reset into a false reset-unknown hold.
     """
     if isinstance(usage, dict):
-        window = usage.get("seven_day")
+        # An account billed by use has its spend as its one window.
+        window = usage.get("seven_day") or usage.get("spend_window")
         if isinstance(window, dict):
             ts = _parse_reset_ts(window.get("resets_at"))
             if ts is not None and ts > now:
@@ -821,7 +822,10 @@ class AutoSwitchEngine:
         # the minimum can only make collection earlier, never lazier — the
         # safe direction when accounts disagree about where their line is.
         switcher.set_poll_policy_inputs(
-            self._min_effective_threshold(), settings.weekly_threshold, self._models
+            self._min_effective_threshold(),
+            settings.weekly_threshold,
+            self._models,
+            settings.include_usage_billed_accounts,
         )
         self.on_event = on_event
         self.dry_run = dry_run
@@ -1434,6 +1438,7 @@ class AutoSwitchEngine:
             self._min_effective_threshold(thresholds),
             self.settings.weekly_threshold,
             self._models,
+            self.settings.include_usage_billed_accounts,
         )
 
     def _load_health_counters(self, state: dict, current: str) -> None:
@@ -3476,6 +3481,7 @@ class AutoSwitchEngine:
             self._min_effective_threshold(),
             self.settings.weekly_threshold,
             self._models,
+            self.settings.include_usage_billed_accounts,
         )
 
     def _next_delay(self, outcome: TickOutcome) -> float:

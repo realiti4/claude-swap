@@ -651,14 +651,20 @@ class ClaudeAccountSwitcher:
         self.credentials_dir = self.backup_dir / "credentials"
         self.lock_file = self.backup_dir / ".lock"
         self._logger = setup_logging(self.backup_dir, debug=debug)
-        self._usage_store = UsageStore(self.backup_dir / "cache")
-        # (settings mtimes, (threshold, weekly_threshold, models)) — see
-        # _poll_policy_inputs.
+        self._usage_store = UsageStore(
+            self.backup_dir / "cache", usage_billed=self._counts_usage_billed
+        )
+        # (settings mtimes, (threshold, weekly_threshold, models),
+        # include_usage_billed_accounts), see _poll_policy_inputs.
         self._poll_inputs_cache: tuple[
             tuple[float | None, float | None],
             tuple[float, float | None, tuple[str, ...]],
+            bool,
         ] | None = None
         self._poll_inputs_override: tuple[float, float | None, tuple[str, ...]] | None = None
+        # The hosted engine's include_usage_billed_accounts, read only while
+        # _poll_inputs_override is set.
+        self._usage_billed_override = False
         # (settings mtimes, the usage section), see _usage_settings.
         self._usage_settings_cache: tuple[
             tuple[float | None, float | None], UsageSettings
@@ -2545,10 +2551,13 @@ class ClaudeAccountSwitcher:
         threshold: float,
         weekly_threshold: float | None,
         models: tuple[str, ...],
+        include_usage_billed: bool = False,
     ) -> None:
-        """Pin the switch lines/models poll planning keys on (set by a hosted
-        auto engine so cadence follows its effective, CLI-merged settings
-        instead of the settings file)."""
+        """Pin the switch lines/models poll planning keys on, and whether
+        spend-only accounts are counted (set by a hosted auto engine so both
+        follow its effective, CLI-merged settings instead of the settings
+        file)."""
+        self._usage_billed_override = include_usage_billed
         self._poll_inputs_override = (threshold, weekly_threshold, models)
 
     def clear_poll_policy_inputs(self) -> None:
@@ -2574,8 +2583,16 @@ class ClaudeAccountSwitcher:
             loaded.weekly_threshold,
             parse_model_names(loaded.model),
         )
-        self._poll_inputs_cache = (mtime, inputs)
+        self._poll_inputs_cache = (mtime, inputs, loaded.include_usage_billed_accounts)
         return inputs
+
+    def _counts_usage_billed(self) -> bool:
+        """``autoswitch.includeUsageBilledAccounts``, from the same source as
+        :meth:`_poll_policy_inputs`."""
+        if self._poll_inputs_override is not None:
+            return self._usage_billed_override
+        self._poll_policy_inputs()
+        return self._poll_inputs_cache[2]
 
     def _usage_settings(self) -> UsageSettings:
         """The ``usage`` section of the settings files (reloaded only when
@@ -8416,16 +8433,20 @@ class ClaudeAccountSwitcher:
         """
         now = self._usage_store.clock()
         threshold, weekly_threshold, models = self._poll_policy_inputs()
+        billed = self._counts_usage_billed()
         plans: dict[str, tuple[float | None, float | None]] = {}
         for num, rec in records.items():
             if rec.sentinel is not None or rec.error is not None:
                 continue
             before = pre.get(num)
             recent_429 = before is not None and before.recent_429(now)
+            new_usage = (
+                oauth.with_spend_window(rec.usage, now) if billed else rec.usage
+            )
             plans[num] = poll_policy.plan_after_fetch(
                 prev_interval_s=before.poll_interval_s if before else None,
                 prev_usage=before.last_good if before else None,
-                new_usage=rec.usage,
+                new_usage=new_usage,
                 is_active=bool(info_by_num[num][4]),
                 threshold=threshold,
                 weekly_threshold=weekly_threshold,

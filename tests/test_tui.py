@@ -230,7 +230,8 @@ class FakeSwitcher:
         print("Added Account 9: signed-in@example.com")
 
     def set_poll_policy_inputs(
-        self, threshold: float, weekly_threshold: float | None, models: tuple[str, ...]
+        self, threshold: float, weekly_threshold: float | None, models: tuple[str, ...],
+        include_usage_billed: bool = False,
     ) -> None:
         self._poll_inputs_override = (threshold, weekly_threshold, models)
 
