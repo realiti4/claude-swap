@@ -2758,6 +2758,22 @@ class TestActiveStaleLanding:
         assert [e.reason for e in hold] == ["no-verified-target"]
         assert hold[0].detail.startswith(f"{known}, usage refresh rate-limited")
 
+    def test_a_blind_spend_only_account_is_not_held_on_its_spend(self, temp_home):
+        h = self._harness(temp_home, unhealthy_ticks=3)
+        now = h.clock.now
+        entries = {
+            "1": self._blind(_spend(0.0), now),
+            "2": self._read(_usage(10), now),
+        }
+        for _ in range(2):
+            assert h.tick_with_entries(entries) is TickOutcome.NO_ACTION
+        holds = [e.reason for e in h.events if isinstance(e, NoSwitchEvent)]
+        assert holds == ["active-usage-stale"] * 2
+        assert h.tick_with_entries(entries) is TickOutcome.SWITCHED
+        switch = next(e for e in h.events if isinstance(e, SwitchEvent))
+        assert switch.trigger == "active-stale"
+        assert h.active_number() == 2
+
     def test_an_api_key_account_is_not_a_landing(self, temp_home):
         # The last resort is for an account that must be left. A blind one
         # last read below its line is not that.
@@ -2965,11 +2981,13 @@ class TestSpendOnlyActive:
         assert harness.engine._unhealthy_ticks == 1
         assert harness.active_number() == 1
 
+    @pytest.mark.parametrize("strategy", AUTOSWITCH_STRATEGIES)
     @pytest.mark.parametrize("reading", [
         _spend(100.0),
         {**_spend(0.0), "five_hour": {"pct": None}},
     ])
-    def test_spent_or_windowed_still_fails_over(self, harness, reading):
+    def test_spent_or_windowed_still_fails_over(self, harness, strategy, reading):
+        harness.engine.settings = replace(harness.settings, strategy=strategy)
         outcomes = [
             harness.tick_with_usage({"1": reading, **self.PEERS}) for _ in range(3)
         ]
