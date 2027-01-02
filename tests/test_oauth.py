@@ -200,6 +200,52 @@ class TestAccountHeadroom:
         assert oauth.account_headroom(None) is None
         assert oauth.account_headroom("no credentials") is None
 
+    def test_a_reading_with_no_window_gives_its_spend(self):
+        spend = {"used": 0.0, "limit": 466.0, "pct": 0.0, "currency": "USD"}
+        assert oauth.spend_only({"spend": spend}) == spend
+
+    @pytest.mark.parametrize("usage", [
+        None,
+        "token expired",
+        {},
+        {"spend": {"used": 1.0}},
+        {"spend": {"pct": None}},
+        {"spend": {"pct": 1.0}, "five_hour": {"pct": None}},
+        {"spend": {"pct": 1.0}, "seven_day": {"pct": 1.0}},
+        {"spend": {"pct": 1.0}, "scoped": [{"name": "Fable", "pct": 1.0}]},
+        {"spend": {"pct": 1.0}, "rejected": {}},
+    ])
+    def test_a_reading_with_a_window_or_no_figure_gives_no_spend(self, usage):
+        assert oauth.spend_only(usage) is None
+
+    @pytest.mark.parametrize("fetched, reset", [
+        ("2027-03-15T12:00:00", "2027-04-01"),
+        ("2027-01-31T23:59:59", "2027-02-01"),
+        ("2027-12-31T23:59:59", "2028-01-01"),
+        ("2028-02-29T10:00:00", "2028-03-01"),
+    ])
+    def test_spend_window_resets_with_the_month_it_was_fetched_in(self, fetched, reset):
+        spend = {"pct": 40.0}
+        at = datetime.fromisoformat(fetched + "+00:00").timestamp()
+        marked = oauth.with_spend_window({"spend": spend}, at)
+        assert marked["spend"] == spend
+        assert oauth.relevant_windows(marked) == [
+            ("spend", 40.0, reset + "T00:00:00+00:00")
+        ]
+
+    def test_spend_window_keeps_its_own_reset(self):
+        spend = {"pct": 40.0, "resets_at": "2027-03-09T00:00:00Z"}
+        marked = oauth.with_spend_window({"spend": spend}, 0.0)
+        assert marked["spend_window"]["resets_at"] == "2027-03-09T00:00:00Z"
+
+    @pytest.mark.parametrize("usage", [
+        None,
+        {"spend": {"used": 1.0}},
+        {"five_hour": {"pct": 1.0}, "seven_day": {"pct": 2.0}, "spend": {"pct": 100.0}},
+    ])
+    def test_no_spend_window_beside_windows_or_without_a_figure(self, usage):
+        assert oauth.with_spend_window(usage, 0.0) is usage
+
     def test_malformed_pct_is_ignored(self):
         assert oauth.account_headroom({"five_hour": {"pct": None}}) is None
 

@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from claude_swap import pin
+from claude_swap import oauth, pin
 from claude_swap.autoswitch import ConfigWarningEvent, NoSwitchEvent, SwitchEvent
 from claude_swap.json_output import USAGE_API_KEY, USAGE_TOKEN_EXPIRED
 from claude_swap.models import AccountPolicy, AccountSnapshot, AccountsSnapshot
@@ -230,7 +230,8 @@ class FakeSwitcher:
         print("Added Account 9: signed-in@example.com")
 
     def set_poll_policy_inputs(
-        self, threshold: float, weekly_threshold: float | None, models: tuple[str, ...]
+        self, threshold: float, weekly_threshold: float | None, models: tuple[str, ...],
+        include_usage_billed: bool = False,
     ) -> None:
         self._poll_inputs_override = (threshold, weekly_threshold, models)
 
@@ -2557,6 +2558,34 @@ class TestAutoScreen:
             assert rows[0].endswith("user3@example.com  5h  42% used")
             assert rows[1].endswith("user2@example.com  $$ 95%")
 
+    async def test_candidates_rank_a_counted_spend_among_the_others(
+        self, tmp_path, fake_engine
+    ):
+        billed = make_entry(None, None, spend=_spend(95.0))
+        billed = dataclasses.replace(
+            billed, last_good=oauth.with_spend_window(billed.last_good, time.time())
+        )
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True),
+                make_account(2, entry=make_entry(97.0, 10.0)),
+                make_account(3, entry=billed),
+                make_account(4, entry=make_entry(42.0, 10.0)),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            from textual.widgets import Static
+
+            plain = app.screen.query_one("#candidates", Static).render().plain
+            rows = plain.splitlines()[1:]
+            assert rows[0].endswith("user4@example.com  5h  42% used")
+            assert rows[1].endswith("user3@example.com  spend  95% used")
+            assert rows[2].endswith("user2@example.com  5h  97% used")
+
 
 class _ContendedFakeEngine:
     """An engine that always starts demoted, as one does while another holds
@@ -2832,6 +2861,28 @@ class TestWeeklyTick:
         assert with_weekly["Fable"] == with_weekly["7d"]
         without = ticks(threshold=85.0)
         assert without["5h"] == without["7d"] == without["Fable"] == with_weekly["5h"]
+
+    def test_a_counted_spend_ticks_at_the_weekly_line(self):
+        from claude_swap.tui.widgets import account_card_text
+        from claude_swap.usage_bars import BAR_TICK
+
+        plain_entry = make_entry(None, None, spend=_spend(50.0))
+        counted = oauth.with_spend_window(plain_entry.last_good, time.time())
+
+        def tick(last_good, **lines):
+            acc = make_account(
+                1, active=True, entry=dataclasses.replace(plain_entry, last_good=last_good)
+            )
+            card = account_card_text(acc, 100, **lines).plain
+            (row,) = [ln for ln in card.splitlines() if ln.strip().startswith("$$")]
+            return row.index(BAR_TICK)
+
+        at_threshold = tick(plain_entry.last_good, threshold=85.0)
+        assert tick(plain_entry.last_good, threshold=85.0, weekly_threshold=97.0) == (
+            at_threshold
+        )
+        assert tick(counted, threshold=85.0) == at_threshold
+        assert tick(counted, threshold=85.0, weekly_threshold=97.0) > at_threshold
 
 
 @pytest.mark.asyncio
