@@ -856,6 +856,9 @@ class AutoSwitchEngine:
         # interrupt the thread that holds it.
         self._stop_lock = threading.RLock()
         self._unhealthy_ticks = 0
+        # The active account's number while auto-switch is paused on it, as of
+        # the last check; the auto view reads it.
+        self.held_out_active: str | None = None
         # Set once the network cause of an expired active token is logged;
         # cleared when the outage ends so the next one is logged again.
         self._network_outage_logged = False
@@ -1510,6 +1513,12 @@ class AutoSwitchEngine:
         )
 
         current = self.switcher.current_account_number()
+        # Held out of rotation, and not disabled while in use: the user put
+        # this account on, so auto-switch is paused. Each is read once, so the
+        # collection, the decision and the view agree.
+        disabled = current is not None and self.switcher.is_account_disabled(current)
+        disabled_in_use = self.switcher.was_disabled_in_use(current)
+        self.held_out_active = current if disabled and not disabled_in_use else None
         # A tick with no managed active account keeps the current context;
         # a different account reseeds from the state file so its counts are
         # never inherited from the previous one.
@@ -1558,14 +1567,13 @@ class AutoSwitchEngine:
         # Cadence follows the same snapshot, and does so BEFORE collection is
         # planned below — see `_refresh_poll_policy_inputs`.
         self._refresh_poll_policy_inputs(thresholds)
-        # Read once, so the collection and the decision agree on it.
-        disabled_in_use = self.switcher.was_disabled_in_use(current)
         entries, usage, headroom = self._collect_scheduled_usage(
             current,
             quarantined,
             threshold=thresholds[current],
             weekly_threshold=settings.weekly_threshold,
             disabled_in_use=disabled_in_use,
+            paused=self.held_out_active is not None,
         )
         # An ended login is no target. The live one is not judged by its copy.
         # Ended logins are still polled: a poll takes over one renewed in a session.
@@ -1596,6 +1604,23 @@ class AutoSwitchEngine:
 
         if not self._model_check_done:
             self._check_model_names(quarantined, usage)
+
+        # Ahead of every trigger, so that none needs its own exemption.
+        if self.held_out_active is not None:
+            # Nothing counted so far may fail over once the pause ends.
+            self._unhealthy_ticks = 0
+            self._idle_hold_since = None
+            self._emit(
+                NoSwitchEvent(
+                    reason="active-held-out",
+                    detail=(
+                        f"auto-switch is paused: account {current} is held out "
+                        f"of rotation; 'cswap enable {current}' or a switch to "
+                        "an account in rotation ends the pause"
+                    ),
+                )
+            )
+            return TickOutcome.NO_ACTION
 
         # The setting is about API-key accounts as targets; a disabled one
         # is still left.
@@ -3034,6 +3059,7 @@ class AutoSwitchEngine:
         threshold: float | None = None,
         weekly_threshold: float | None = None,
         disabled_in_use: bool = False,
+        paused: bool = False,
     ) -> tuple[dict, dict[str, dict | str | None], dict[str, float | None]]:
         """Two-phase usage collection with a due-only baseline.
 
@@ -3050,7 +3076,7 @@ class AutoSwitchEngine:
         on stale candidate data). Not while the active account is blind below its
         lines (``_active_reading_blind``): its reading cannot move, and the
         tick reads the landings itself once it may leave. An active account to
-        be left for being disabled always escalates.
+        be left for being disabled always escalates, and a paused one never does.
         At-limit, proactive, and ordinary unknown-usage failover selection
         never runs on the pre-escalation snapshot — those triggers imply the
         escalation condition (the deliberate exception: an owned-and-expired
@@ -3185,7 +3211,7 @@ class AutoSwitchEngine:
             pct >= window_line(label, threshold, weekly_threshold)
             for label, pct, _ in active_windows
         )
-        escalate = bool(candidates) and not waiting_blind and (
+        escalate = bool(candidates) and not (paused or waiting_blind) and (
             (active_headroom is None and active_value != USAGE_TOKEN_EXPIRED)
             or (active_headroom is not None and near_a_line)
         )

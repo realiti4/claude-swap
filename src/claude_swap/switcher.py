@@ -2918,9 +2918,9 @@ class ClaudeAccountSwitcher:
                 "if another account can take over."
             ))
             print(dimmed(
-                f"  To go on using it: cswap switch {account_num}, then only the "
-                "usual rules move off it. Without auto-switch it stays until "
-                "you switch away."
+                f"  To go on using it: cswap switch {account_num}; auto-switch "
+                "is then paused while you are on it. Without auto-switch it "
+                "stays until you switch away."
             ))
         elif not disabled:
             print(dimmed("  It is back in the rotation."))

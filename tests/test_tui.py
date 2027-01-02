@@ -1927,6 +1927,7 @@ class _FakeEngine:
     """Stands in for AutoSwitchEngine: records construction, blocks until stop."""
 
     instances: list["_FakeEngine"] = []
+    held_out_active = None
 
     def __init__(self, switcher, settings, on_event, *, dry_run=False, **kwargs):
         self.settings = settings
@@ -2347,6 +2348,66 @@ class TestAutoScreen:
 
             assert badge.has_class("live")
 
+    async def test_a_paused_engine_says_so_where_it_would_say_live(
+        self, tmp_path
+    ):
+        """The real engine on an account held out of rotation, at 80 columns."""
+        from textual.widgets import RichLog, Static
+
+        class HeldOut(FakeSwitcher):
+            held_out = True
+
+            def account_email(self, num):
+                return f"user{num}@example.com"
+
+            def is_account_disabled(self, num):
+                return self.held_out
+
+            def was_disabled_in_use(self, num):
+                return False
+
+            def disabled_account_numbers(self):
+                return []
+
+            def ended_login_numbers(self):
+                return set()
+
+            def account_kind_for(self, num):
+                return "oauth"
+
+            def usage_entries_by_account(self, fetch=None, **kwargs):
+                return {"1": make_entry()}
+
+        fake = HeldOut([make_account(1, active=True)], tmp_path)
+        app = make_app(fake)
+
+        async def until(done):
+            for _ in range(200):
+                if done():
+                    break
+                await asyncio.sleep(0.01)
+            assert done()
+
+        async with app.run_test(size=(80, 24)) as pilot:
+            await self._open(pilot)
+            badge = app.screen.query_one("#mode-badge", Static)
+            log = app.screen.query_one("#event-log", RichLog)
+            await until(lambda: "no switch" in "".join(l.text for l in log.lines))
+            assert str(badge.render()) == " DRY-RUN "
+
+            await pilot.press("l")
+            await pilot.pause()
+            await pilot.press("y")
+            paused = " PAUSED: account 1 held out "
+            await until(lambda: str(badge.render()) == paused)
+            await pilot.pause()
+            assert badge.region.width == len(paused)
+            assert badge.region.right <= 80
+
+            fake.held_out = False
+            app.screen._engine.wake()
+            await until(lambda: str(badge.render()) == " LIVE ")
+
     async def test_a_dead_engine_does_not_keep_the_live_badge(
         self, tmp_path, monkeypatch
     ):
@@ -2563,6 +2624,7 @@ class _ContendedFakeEngine:
     the LIVE lock; setting ``promote`` makes it take over from its worker."""
 
     instances: list["_ContendedFakeEngine"] = []
+    held_out_active = None
 
     def __init__(self, switcher, settings, on_event, *, dry_run=False, **kwargs):
         self.settings = settings
