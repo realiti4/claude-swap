@@ -44,7 +44,11 @@ from claude_swap.menubar import should_surface_engine_error
 from claude_swap.usage_store import BACKOFF_CAP_S, FetchRecord, UsageEntry
 from claude_swap.models import Platform
 from claude_swap.process_detection import ClaudeSession
-from claude_swap.settings import AutoSwitchSettings, settings_path
+from claude_swap.settings import (
+    AUTOSWITCH_STRATEGIES,
+    AutoSwitchSettings,
+    settings_path,
+)
 from claude_swap.switcher import ClaudeAccountSwitcher
 
 
@@ -1126,6 +1130,17 @@ class TestAdaptiveScheduler:
         assert counts == {"1": 1, "2": 1, "3": 1}
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 2
+
+    def test_a_healthy_spend_only_active_does_not_poll_its_peers(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(temp_home, monkeypatch)
+        usage = {"1": _spend(0.0), "2": _usage(10), "3": _usage(20)}
+        counts: dict[str, int] = {}
+        self._tick(h, counts, usage)  # every account read once
+        h.clock.advance(200)  # past the serve TTL, inside the peers' plans
+        self._tick(h, counts, usage)
+        assert counts == {"1": 2, "2": 1, "3": 1}
 
     def test_active_cadence_floor_and_decay(self, temp_home, monkeypatch):
         # The active account polls at MIN_INTERVAL_S first; unmoved usage
@@ -2743,6 +2758,22 @@ class TestActiveStaleLanding:
         assert [e.reason for e in hold] == ["no-verified-target"]
         assert hold[0].detail.startswith(f"{known}, usage refresh rate-limited")
 
+    def test_a_blind_spend_only_account_is_not_held_on_its_spend(self, temp_home):
+        h = self._harness(temp_home, unhealthy_ticks=3)
+        now = h.clock.now
+        entries = {
+            "1": self._blind(_spend(0.0), now),
+            "2": self._read(_usage(10), now),
+        }
+        for _ in range(2):
+            assert h.tick_with_entries(entries) is TickOutcome.NO_ACTION
+        holds = [e.reason for e in h.events if isinstance(e, NoSwitchEvent)]
+        assert holds == ["active-usage-stale"] * 2
+        assert h.tick_with_entries(entries) is TickOutcome.SWITCHED
+        switch = next(e for e in h.events if isinstance(e, SwitchEvent))
+        assert switch.trigger == "active-stale"
+        assert h.active_number() == 2
+
     def test_an_api_key_account_is_not_a_landing(self, temp_home):
         # The last resort is for an account that must be left. A blind one
         # last read below its line is not that.
@@ -2922,6 +2953,53 @@ class TestApiKeyAccounts:
         assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)] == [
             "active-api-key"
         ]
+
+
+def _spend(pct: float) -> dict:
+    """The reading of an account billed by use: no rate-limit window at all."""
+    return {"spend": {"used": 0.0, "limit": 466.0, "pct": pct, "currency": "USD"}}
+
+
+class TestSpendOnlyActive:
+    PEERS = {"2": _usage(10), "3": _usage(20)}
+
+    @pytest.mark.parametrize("strategy", AUTOSWITCH_STRATEGIES)
+    @pytest.mark.parametrize("pct", [0.0, 50.0, 99.0])
+    def test_stays_under_its_limit(self, harness, strategy, pct):
+        harness.engine.settings = replace(harness.settings, strategy=strategy)
+        for _ in range(2):
+            harness.tick_with_usage({"1": None, **self.PEERS})
+        harness.events.clear()
+        for _ in range(4):  # past unhealthy_ticks (3)
+            outcome = harness.tick_with_usage({"1": _spend(pct), **self.PEERS})
+            assert outcome is TickOutcome.NO_ACTION
+        stays = [e for e in harness.events if isinstance(e, NoSwitchEvent)]
+        assert [e.reason for e in stays] == ["active-spend-only"] * 4
+        assert f"{pct:.0f}% of its spend limit" in stays[0].detail
+        # Unknown ticks from before the stay do not add up with later ones.
+        harness.tick_with_usage({"1": None, **self.PEERS})
+        assert harness.engine._unhealthy_ticks == 1
+        assert harness.active_number() == 1
+
+    @pytest.mark.parametrize("strategy", AUTOSWITCH_STRATEGIES)
+    @pytest.mark.parametrize("reading", [
+        _spend(100.0),
+        {**_spend(0.0), "five_hour": {"pct": None}},
+    ])
+    def test_spent_or_windowed_still_fails_over(self, harness, strategy, reading):
+        harness.engine.settings = replace(harness.settings, strategy=strategy)
+        outcomes = [
+            harness.tick_with_usage({"1": reading, **self.PEERS}) for _ in range(3)
+        ]
+        assert outcomes[-1] is TickOutcome.SWITCHED
+        assert [e.reason for e in harness.events if isinstance(e, NoSwitchEvent)] == [
+            "active-usage-unknown"
+        ] * 2
+
+    def test_spend_beside_windows_is_judged_by_the_windows(self, harness):
+        reading = {**_usage(95), **_spend(0.0)}
+        outcome = harness.tick_with_usage({"1": reading, **self.PEERS})
+        assert outcome is TickOutcome.SWITCHED
 
 
 class TestFreshening:
