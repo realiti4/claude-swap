@@ -14,6 +14,8 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 
 **Surfaces.** They parse input and render output, and hold no account logic.
 
+- `codex_cli.py` and `codex_views.py`: named Codex launches, usage, keyboard picker and macOS menu. `codex_profiles.py` owns the separate registry; no Codex process runs under its lock.
+- `codex_usage.py`: optional live Codex CLI usage for `list --codex`, outside the Claude account store and switch logic.
 - `cli.py`: argument parsing and one function per command. `printer.py` styles the output; `json_output.py` owns the shapes of `--json` for list, status and switch.
 - `list_view.py`: the terminal layout of `cswap list` and `cswap status`, with a usage bar per window. Piped or captured output keeps the plain layout. `usage_rows.py` walks a measurement into the rows both layouts print, and `usage_bars.py` holds the bar and the palette that this layout and the TUI paint with.
 - `tui/`: the Textual dashboard. Blocking work runs in thread workers, never on the UI loop.

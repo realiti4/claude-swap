@@ -2160,6 +2160,11 @@ def main() -> None:
     force_utf8_output()
     _use_native_tls()
     argv = sys.argv[1:]
+    if argv[:1] == ["codex"]:
+        from claude_swap.codex_cli import main as codex_main
+
+        sys.exit(codex_main(argv[1:]))
+        return
     # Ahead of the theme: loading a damaged settings file warns, and
     # `pin --ensure` is silent.
     if argv[:1] == ["pin"] and "--ensure" in argv:
@@ -2257,6 +2262,7 @@ Commands:
   %(prog)s threshold                  list the global default and overrides
   %(prog)s priority <num|email> <tier>  set priority (higher first; default 0)
   %(prog)s priority                   list account priorities
+  %(prog)s codex --help                manage separate Codex CLI profiles
   %(prog)s run <num|email> [-- ...]   run as an account, this terminal only
   %(prog)s run                        run the current dir's mapped account
   %(prog)s rc <num|email> [name]      Remote Control as an account
@@ -2323,6 +2329,10 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         "--token-status",
         action="store_true",
         help="Show source-labelled OAuth token diagnostics (use with 'list')",
+    )
+    parser.add_argument(
+        "--codex", action="store_true",
+        help="Include live usage for the current Codex CLI login (use with 'list')",
     )
     parser.add_argument(
         "--usable-first",
@@ -2659,6 +2669,9 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     if args.tui_auto and not args.tui:
         parser.error("--auto can only be used with 'tui'")
 
+    if args.codex and not args.list:
+        parser.error("--codex can only be used with 'list'")
+
     if args.json and not (args.list or args.status or args.switch or args.switch_to):
         parser.error("--json can only be used with 'list', 'status', or 'switch'")
 
@@ -2789,11 +2802,20 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         elif args.enable_account is not None:
             switcher.set_account_disabled(args.enable_account, False)
         elif args.list:
-            payload = switcher.list_accounts(
-                show_token_status=args.token_status,
-                json_output=args.json,
-                usable_first=args.usable_first,
-            )
+            if not (args.codex and not args.json and not switcher.sequence_file.exists()):
+                payload = switcher.list_accounts(
+                    show_token_status=args.token_status,
+                    json_output=args.json,
+                    usable_first=args.usable_first,
+                )
+            if args.codex:
+                from claude_swap import codex_usage
+
+                reading = codex_usage.read()
+                if args.json:
+                    payload["codex"] = reading
+                else:
+                    print(codex_usage.format_usage(reading))
         elif args.switch:
             from claude_swap.settings import load_settings, parse_model_names
 
