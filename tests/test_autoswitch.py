@@ -10414,13 +10414,22 @@ class TestDisabledWhileInUse:
         # no switch can come of it, though this one is over its line.
         assert read.call_count == 2
 
-    def test_enabled_again_the_next_check_decides_as_usual(self, harness):
+    @pytest.mark.parametrize("read_fails", [False, True])
+    def test_enabled_again_the_next_check_decides_as_usual(
+        self, harness, read_fails
+    ):
         unreadable = {**self.LOW, "1": None}
         for _ in range(2):
             harness.tick_with_usage(unreadable)
         harness.switcher.set_account_disabled("1", True)
         harness.switcher.switch_to("1", json_output=True)
-        harness.tick_with_usage(unreadable)
+        if read_fails:
+            with patch.object(
+                harness.switcher, "usage_entries_by_account", side_effect=OSError
+            ):
+                assert harness.engine.tick() is TickOutcome.ERROR
+        else:
+            harness.tick_with_usage(unreadable)
         harness.switcher.set_account_disabled("1", False)
 
         # Counted from one again.

@@ -317,12 +317,14 @@ class AutoScreen(Screen):
         # Demotion read first: a promotion clears `dry_run` before it.
         standby = engine is not None and engine.demoted_from_live
         live = engine is not None and not engine.dry_run
-        if live and engine.held_out_active is None:
+        # Read once: the worker thread writes it.
+        held = engine.held_out_active if live else None
+        if held is not None:
+            badge.update(f" PAUSED: account {held} held out ")
+            badge.set_classes("dry")
+        elif live:
             badge.update(" LIVE ")
             badge.set_classes("live")
-        elif live:
-            badge.update(f" PAUSED: account {engine.held_out_active} held out ")
-            badge.set_classes("dry")
         else:
             badge.update(" STANDBY " if standby else " DRY-RUN ")
             badge.set_classes("dry")

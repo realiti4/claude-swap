@@ -2354,31 +2354,15 @@ class TestAutoScreen:
         """The real engine on an account held out of rotation, at 80 columns."""
         from textual.widgets import RichLog, Static
 
-        class HeldOut(FakeSwitcher):
-            held_out = True
-
-            def account_email(self, num):
-                return f"user{num}@example.com"
-
-            def is_account_disabled(self, num):
-                return self.held_out
-
-            def was_disabled_in_use(self, num):
-                return False
-
-            def disabled_account_numbers(self):
-                return []
-
-            def ended_login_numbers(self):
-                return set()
-
-            def account_kind_for(self, num):
-                return "oauth"
-
-            def usage_entries_by_account(self, fetch=None, **kwargs):
-                return {"1": make_entry()}
-
-        fake = HeldOut([make_account(1, active=True)], tmp_path)
+        held_out = [True]
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        fake.account_email = "user{}@example.com".format
+        fake.is_account_disabled = lambda num: held_out[0]
+        fake.was_disabled_in_use = lambda num: False
+        fake.disabled_account_numbers = list
+        fake.ended_login_numbers = set
+        fake.account_kind_for = lambda num: "oauth"
+        fake.usage_entries_by_account = lambda **kwargs: {"1": make_entry()}
         app = make_app(fake)
 
         async def until(done):
@@ -2404,7 +2388,7 @@ class TestAutoScreen:
             assert badge.region.width == len(paused)
             assert badge.region.right <= 80
 
-            fake.held_out = False
+            held_out[0] = False
             app.screen._engine.wake()
             await until(lambda: str(badge.render()) == " LIVE ")
 

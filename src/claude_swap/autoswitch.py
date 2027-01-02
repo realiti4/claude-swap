@@ -1525,6 +1525,10 @@ class AutoSwitchEngine:
         if current is not None and current != self._health_account:
             self._load_health_counters(state, current)
             self._health_account = current
+        if self.held_out_active is not None:
+            # Nothing counted so far may fail over once the pause ends.
+            self._unhealthy_ticks = 0
+            self._idle_hold_since = None
         if current is None:
             self._emit(
                 PollEvent(
@@ -1607,9 +1611,6 @@ class AutoSwitchEngine:
 
         # Ahead of every trigger, so that none needs its own exemption.
         if self.held_out_active is not None:
-            # Nothing counted so far may fail over once the pause ends.
-            self._unhealthy_ticks = 0
-            self._idle_hold_since = None
             self._emit(
                 NoSwitchEvent(
                     reason="active-held-out",
